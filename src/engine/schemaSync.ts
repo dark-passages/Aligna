@@ -1,0 +1,842 @@
+import {
+  CamundaTypeRef,
+  DatabaseColumn,
+  DatabaseColumnType,
+  DatabaseSampleRow,
+  DatabaseSource,
+  DmnDecisionTable,
+  FlattenedSchemaVariable,
+  ProcessSchema,
+  SchemaField,
+  SchemaFieldType,
+  VariableSourceKind,
+} from '../types/model';
+import { generateMeaningfulId } from './idGenerator';
+
+export function toCamundaTypeRef(type: SchemaFieldType): CamundaTypeRef {
+  switch (type) {
+    case 'integer':
+      return 'integer';
+    case 'double':
+      return 'double';
+    case 'boolean':
+      return 'boolean';
+    case 'date':
+      return 'date';
+    case 'enum':
+    case 'string':
+    case 'object':
+    case 'array':
+    default:
+      return 'string';
+  }
+}
+
+export function humanizeVariableName(name: string): string {
+  const leaf = name.split('.').pop() || name;
+  return leaf
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\w/, (c) => c.toUpperCase());
+}
+
+export function flattenSchemaVariables(
+  schema: ProcessSchema,
+  databaseSources: DatabaseSource[] = [],
+  decisionNamesById: Record<string, string> = {}
+): FlattenedSchemaVariable[] {
+  const result: FlattenedSchemaVariable[] = [];
+  const seenPaths = new Set<string>();
+  const mappedDbColumns = new Set<string>();
+
+  const getSourceLabel = (field: SchemaField): string => {
+    if (field.sourceKind === 'database') {
+      const db = databaseSources.find((d) => d.id === field.sourceRef);
+      return db ? `DB · ${db.tableName}` : 'Database';
+    }
+    if (field.sourceKind === 'dmnOutput') {
+      const decName = field.sourceRef ? decisionNamesById[field.sourceRef] : undefined;
+      return decName ? `DMN · ${decName}` : 'DMN Output';
+    }
+    return 'Process';
+  };
+
+  const walk = (
+    fields: SchemaField[],
+    prefix: string,
+    inheritedSourceKind?: VariableSourceKind,
+    inheritedLabel?: string,
+    parentFriendly?: string
+  ) => {
+    for (const field of fields) {
+      if (!field.name.trim()) continue;
+      const path = prefix ? `${prefix}.${field.name.trim()}` : field.name.trim();
+      const sourceKind = prefix && inheritedSourceKind ? inheritedSourceKind : field.sourceKind;
+      const sourceLabel = prefix && inheritedLabel ? inheritedLabel : getSourceLabel(field);
+      const ownFriendly = field.friendlyName?.trim() || humanizeVariableName(field.name);
+      const friendlyName = parentFriendly ? `${parentFriendly} · ${ownFriendly}` : ownFriendly;
+
+      seenPaths.add(path);
+      if (field.sourceKind === 'database' && field.sourceRef) {
+        mappedDbColumns.add(`${field.sourceRef}::${field.dbColumn || field.name}`);
+      }
+
+      if ((field.type === 'object' || field.type === 'array') && field.children && field.children.length > 0) {
+        // Also expose the container itself for singleResult / list mappings
+        result.push({
+          path,
+          friendlyName,
+          field,
+          type: field.type,
+          camundaType: toCamundaTypeRef(field.type),
+          sourceKind,
+          sourceLabel,
+          required: field.required,
+          defaultValue: field.defaultValue,
+        });
+        walk(field.children, path, sourceKind, sourceLabel, ownFriendly);
+      } else {
+        result.push({
+          path,
+          friendlyName,
+          field,
+          type: field.type,
+          camundaType: toCamundaTypeRef(field.type),
+          sourceKind,
+          sourceLabel,
+          enumValues: field.enumValues,
+          required: field.required,
+          defaultValue: field.defaultValue,
+        });
+      }
+    }
+  };
+
+  walk(schema.fields, '');
+
+  // Automatically expose all columns defined in Database Sources
+  for (const db of databaseSources) {
+    const { columns, rows } = deriveDatabaseTableData(db);
+    const tableKey = db.tableName.trim() || db.id;
+    const firstRow = rows[0];
+
+    for (const col of columns) {
+      const colName = col.name.trim();
+      if (!colName) continue;
+      if (mappedDbColumns.has(`${db.id}::${colName}`)) continue;
+
+      const path = `${tableKey}.${colName}`;
+      if (seenPaths.has(path)) continue;
+      seenPaths.add(path);
+
+      const rawVal = firstRow?.values[col.id];
+      const defaultValue =
+        rawVal !== undefined && rawVal !== ''
+          ? coerceValueToType(rawVal, col.type)
+          : col.name in (db.sampleRecord || {})
+          ? db.sampleRecord[col.name]
+          : undefined;
+
+      const syntheticField: SchemaField = {
+        id: `dbcol_${col.id}`,
+        name: colName,
+        friendlyName: humanizeVariableName(colName),
+        type: col.type,
+        sourceKind: 'database',
+        sourceRef: db.id,
+        dbColumn: colName,
+        required: true,
+        defaultValue:
+          defaultValue !== undefined
+            ? (defaultValue as string | number | boolean)
+            : undefined,
+      };
+
+      result.push({
+        path,
+        friendlyName: `${db.name || tableKey} · ${humanizeVariableName(colName)}`,
+        field: syntheticField,
+        type: col.type,
+        camundaType: toCamundaTypeRef(col.type),
+        sourceKind: 'database',
+        sourceLabel: `DB · ${tableKey}`,
+        required: true,
+        defaultValue,
+      });
+    }
+  }
+
+  return result;
+}
+
+export function resolveSchemaVariable(
+  path: string,
+  variables: FlattenedSchemaVariable[]
+): FlattenedSchemaVariable | undefined {
+  const clean = path.trim();
+  return variables.find((v) => v.path === clean);
+}
+
+export function buildDefaultPayload(
+  schema: ProcessSchema,
+  databaseSources: DatabaseSource[]
+): Record<string, unknown> {
+  const mappedDbColumns = new Set<string>();
+
+  const buildFromFields = (fields: SchemaField[]): Record<string, unknown> => {
+    const obj: Record<string, unknown> = {};
+    for (const field of fields) {
+      if (!field.name.trim()) continue;
+      if (field.sourceKind === 'database') {
+        const db = databaseSources.find((d) => d.id === field.sourceRef);
+        const colName = field.dbColumn || field.name;
+        if (field.sourceRef) {
+          mappedDbColumns.add(`${field.sourceRef}::${colName}`);
+        }
+        if (db && colName in db.sampleRecord) {
+          obj[field.name] = db.sampleRecord[colName];
+          continue;
+        }
+      }
+      if (field.type === 'object') {
+        obj[field.name] = buildFromFields(field.children || []);
+      } else if (field.type === 'array') {
+        obj[field.name] = [];
+      } else if (field.defaultValue !== undefined && field.defaultValue !== '') {
+        obj[field.name] = coerceValueToType(field.defaultValue, field.type);
+      } else if (field.type === 'enum' && field.enumValues && field.enumValues.length > 0) {
+        obj[field.name] = field.enumValues[0];
+      } else if (field.type === 'integer' || field.type === 'double') {
+        obj[field.name] = 0;
+      } else if (field.type === 'boolean') {
+        obj[field.name] = false;
+      } else if (field.type === 'date') {
+        obj[field.name] = '2026-01-15';
+      } else {
+        obj[field.name] = '';
+      }
+    }
+    return obj;
+  };
+
+  const payload = buildFromFields(schema.fields);
+
+  for (const db of databaseSources) {
+    const { columns, rows } = deriveDatabaseTableData(db);
+    const tableKey = db.tableName.trim() || db.id;
+    const firstRow = rows[0];
+
+    for (const col of columns) {
+      const colName = col.name.trim();
+      if (!colName) continue;
+      if (mappedDbColumns.has(`${db.id}::${colName}`)) continue;
+
+      const rawVal = firstRow?.values[col.id];
+      const val =
+        rawVal !== undefined && rawVal !== ''
+          ? coerceValueToType(rawVal, col.type)
+          : colName in (db.sampleRecord || {})
+          ? db.sampleRecord[colName]
+          : col.type === 'integer' || col.type === 'double'
+          ? 0
+          : col.type === 'boolean'
+          ? false
+          : col.type === 'date'
+          ? '2026-01-15'
+          : '';
+
+      if (
+        !payload[tableKey] ||
+        typeof payload[tableKey] !== 'object' ||
+        Array.isArray(payload[tableKey])
+      ) {
+        payload[tableKey] = {};
+      }
+      (payload[tableKey] as Record<string, unknown>)[colName] = val;
+    }
+  }
+
+  return payload;
+}
+
+export function coerceValueToType(raw: unknown, type: SchemaFieldType): unknown {
+  if (raw === null || raw === undefined) return raw;
+  if (type === 'integer') {
+    const n = parseInt(String(raw), 10);
+    return Number.isNaN(n) ? 0 : n;
+  }
+  if (type === 'double') {
+    const n = parseFloat(String(raw));
+    return Number.isNaN(n) ? 0 : n;
+  }
+  if (type === 'boolean') {
+    if (typeof raw === 'boolean') return raw;
+    return String(raw).toLowerCase() === 'true';
+  }
+  return String(raw);
+}
+
+export function inferDatabaseColumnType(value: unknown): DatabaseColumnType {
+  if (typeof value === 'boolean') return 'boolean';
+  if (typeof value === 'number') {
+    return Number.isInteger(value) ? 'integer' : 'double';
+  }
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+    return 'date';
+  }
+  return 'string';
+}
+
+export function deriveDatabaseTableData(db: DatabaseSource): {
+  columns: DatabaseColumn[];
+  rows: DatabaseSampleRow[];
+} {
+  const sampleEntries = Object.entries(db.sampleRecord || {});
+  const columns: DatabaseColumn[] =
+    db.columns && db.columns.length > 0
+      ? db.columns
+      : sampleEntries.length > 0
+      ? sampleEntries.map(([name, val], idx) => {
+          const type = inferDatabaseColumnType(val);
+          return {
+            id: `dbc_${db.id}_${idx}_${name}`,
+            name,
+            type,
+            sampleValue: coerceValueToType(val, type) as string | number | boolean,
+          };
+        })
+      : [
+          {
+            id: `dbc_${db.id}_0`,
+            name: '',
+            type: 'string',
+          },
+        ];
+
+  const rows: DatabaseSampleRow[] =
+    db.rows && db.rows.length > 0
+      ? db.rows
+      : [
+          {
+            id: `dbr_${db.id}_0`,
+            values: Object.fromEntries(
+              columns.map((col) => {
+                const raw =
+                  col.sampleValue !== undefined
+                    ? col.sampleValue
+                    : col.name && col.name in (db.sampleRecord || {})
+                    ? db.sampleRecord[col.name]
+                    : '';
+                return [
+                  col.id,
+                  raw === undefined || raw === null
+                    ? ''
+                    : (raw as string | number | boolean),
+                ];
+              })
+            ),
+          },
+        ];
+
+  return { columns, rows };
+}
+
+export function buildSampleRecordFromTable(
+  columns: DatabaseColumn[],
+  rows: DatabaseSampleRow[]
+): Record<string, unknown> {
+  const record: Record<string, unknown> = {};
+  const firstRow = rows[0];
+  if (!firstRow) return record;
+  for (const col of columns) {
+    const key = col.name.trim();
+    if (!key) continue;
+    const raw = firstRow.values[col.id];
+    if (raw === undefined || raw === '') continue;
+    record[key] = coerceValueToType(raw, col.type);
+  }
+  return record;
+}
+
+export function getValueAtPath(obj: Record<string, unknown>, path: string): unknown {
+  if (!path) return undefined;
+  if (path in obj) return obj[path];
+  const parts = path.split('.');
+  let curr: unknown = obj;
+  for (const part of parts) {
+    if (curr && typeof curr === 'object' && !Array.isArray(curr) && part in (curr as Record<string, unknown>)) {
+      curr = (curr as Record<string, unknown>)[part];
+    } else {
+      return undefined;
+    }
+  }
+  return curr;
+}
+
+export function setValueAtPath(obj: Record<string, unknown>, path: string, value: unknown): Record<string, unknown> {
+  const clone = structuredClone(obj);
+  const parts = path.split('.');
+  let curr: Record<string, unknown> = clone;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const part = parts[i];
+    if (!curr[part] || typeof curr[part] !== 'object' || Array.isArray(curr[part])) {
+      curr[part] = {};
+    }
+    curr = curr[part] as Record<string, unknown>;
+  }
+  curr[parts[parts.length - 1]] = value;
+  return clone;
+}
+
+function fieldToJsonSchemaNode(field: SchemaField): Record<string, unknown> {
+  const base: Record<string, unknown> = {};
+  if (field.friendlyName) base.title = field.friendlyName;
+  if (field.description) base.description = field.description;
+  if (field.sourceKind !== 'process') {
+    base['x-source-kind'] = field.sourceKind;
+  }
+  if (field.sourceRef) base['x-source-ref'] = field.sourceRef;
+  if (field.dbColumn) base['x-db-column'] = field.dbColumn;
+
+  if (field.generatedOutput) {
+    base['x-generated-output'] = true;
+  }
+
+  switch (field.type) {
+    case 'integer':
+      base.type = 'integer';
+      break;
+    case 'double':
+      base.type = 'number';
+      break;
+    case 'boolean':
+      base.type = 'boolean';
+      break;
+    case 'date':
+      base.type = 'string';
+      base.format = 'date';
+      break;
+    case 'enum':
+      base.type = 'string';
+      base.enum = field.enumValues && field.enumValues.length > 0 ? field.enumValues : ['OPTION_A'];
+      break;
+    case 'array': {
+      base.type = 'array';
+      if (field.itemType === 'object' || (field.children && field.children.length > 0)) {
+        const props: Record<string, unknown> = {};
+        const req: string[] = [];
+        for (const child of field.children || []) {
+          if (!child.name.trim()) continue;
+          props[child.name] = fieldToJsonSchemaNode(child);
+          if (child.required) req.push(child.name);
+        }
+        base.items = {
+          type: 'object',
+          properties: props,
+          ...(req.length > 0 ? { required: req } : {}),
+        };
+      } else {
+        base.items = {
+          type:
+            field.itemType === 'integer'
+              ? 'integer'
+              : field.itemType === 'double'
+              ? 'number'
+              : field.itemType === 'boolean'
+              ? 'boolean'
+              : 'string',
+        };
+      }
+      break;
+    }
+    case 'object': {
+      base.type = 'object';
+      const props: Record<string, unknown> = {};
+      const req: string[] = [];
+      for (const child of field.children || []) {
+        if (!child.name.trim()) continue;
+        props[child.name] = fieldToJsonSchemaNode(child);
+        if (child.required) req.push(child.name);
+      }
+      base.properties = props;
+      if (req.length > 0) base.required = req;
+      break;
+    }
+    case 'string':
+    default:
+      base.type = 'string';
+      break;
+  }
+
+  if (field.defaultValue !== undefined && field.defaultValue !== '' && field.type !== 'object' && field.type !== 'array') {
+    base.default = field.defaultValue;
+  }
+
+  return base;
+}
+
+export function schemaToJsonSchema(schema: ProcessSchema): string {
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+
+  for (const field of schema.fields) {
+    if (!field.name.trim()) continue;
+    properties[field.name] = fieldToJsonSchemaNode(field);
+    if (field.required) required.push(field.name);
+  }
+
+  const doc: Record<string, unknown> = {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    title: schema.title || 'ProcessDataModel',
+    type: 'object',
+    'x-version': schema.version || '1.0.0',
+    properties,
+    required,
+  };
+
+  return JSON.stringify(doc, null, 2);
+}
+
+function makeFieldId(): string {
+  return `fld_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function jsonSchemaPropToField(
+  name: string,
+  node: Record<string, unknown>,
+  requiredSet: Set<string>,
+  existingByName: Map<string, SchemaField>
+): SchemaField {
+  const existing = existingByName.get(name);
+  const id = existing?.id || makeFieldId();
+  const sourceKind: VariableSourceKind =
+    node['x-source-kind'] === 'database' || node['x-source-kind'] === 'dmnOutput'
+      ? (node['x-source-kind'] as VariableSourceKind)
+      : existing?.sourceKind || 'process';
+
+  let type: SchemaFieldType = 'string';
+  let enumValues: string[] | undefined;
+  let children: SchemaField[] | undefined;
+  let itemType: SchemaFieldType | undefined;
+
+  if (Array.isArray(node.enum)) {
+    type = 'enum';
+    enumValues = node.enum.map((v) => String(v));
+  } else if (node.type === 'integer') {
+    type = 'integer';
+  } else if (node.type === 'number') {
+    type = 'double';
+  } else if (node.type === 'boolean') {
+    type = 'boolean';
+  } else if (node.type === 'array') {
+    type = 'array';
+    const items = node.items as Record<string, unknown> | undefined;
+    if (items?.type === 'object' || (items?.properties && typeof items.properties === 'object')) {
+      itemType = 'object';
+      const childReq = new Set<string>(Array.isArray(items?.required) ? items.required.map(String) : []);
+      const childExisting = new Map<string, SchemaField>((existing?.children || []).map((c) => [c.name, c]));
+      const props = ((items?.properties || {}) as Record<string, Record<string, unknown>>);
+      children = Object.entries(props).map(([cName, cNode]) =>
+        jsonSchemaPropToField(cName, cNode, childReq, childExisting)
+      );
+    } else if (items?.type === 'integer') itemType = 'integer';
+    else if (items?.type === 'number') itemType = 'double';
+    else if (items?.type === 'boolean') itemType = 'boolean';
+    else itemType = 'string';
+  } else if (node.type === 'object' || (node.properties && typeof node.properties === 'object')) {
+    type = 'object';
+    const childReq = new Set<string>(Array.isArray(node.required) ? node.required.map(String) : []);
+    const childExisting = new Map<string, SchemaField>((existing?.children || []).map((c) => [c.name, c]));
+    const props = (node.properties || {}) as Record<string, Record<string, unknown>>;
+    children = Object.entries(props).map(([cName, cNode]) =>
+      jsonSchemaPropToField(cName, cNode, childReq, childExisting)
+    );
+  } else if (node.type === 'string' && node.format === 'date') {
+    type = 'date';
+  } else {
+    type = 'string';
+  }
+
+  return {
+    id,
+    name,
+    friendlyName:
+      typeof node.title === 'string'
+        ? node.title
+        : existing?.friendlyName || humanizeVariableName(name),
+    type,
+    sourceKind,
+    sourceRef: typeof node['x-source-ref'] === 'string' ? node['x-source-ref'] : existing?.sourceRef,
+    dbColumn: typeof node['x-db-column'] === 'string' ? node['x-db-column'] : existing?.dbColumn,
+    required: requiredSet.has(name),
+    description: typeof node.description === 'string' ? node.description : existing?.description,
+    enumValues,
+    itemType,
+    children,
+    generatedOutput:
+      typeof node['x-generated-output'] === 'boolean'
+        ? node['x-generated-output']
+        : existing?.generatedOutput,
+    defaultValue:
+      node.default !== undefined
+        ? (node.default as string | number | boolean)
+        : existing?.defaultValue,
+  };
+}
+
+export function jsonSchemaToProcessSchema(
+  jsonText: string,
+  currentSchema: ProcessSchema
+): { ok: true; schema: ProcessSchema } | { ok: false; error: string } {
+  try {
+    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'Root JSON Schema must be an object.' };
+    }
+    if (parsed.type && parsed.type !== 'object') {
+      return { ok: false, error: 'Root schema "type" must be "object".' };
+    }
+    const properties = (parsed.properties || {}) as Record<string, Record<string, unknown>>;
+    const requiredSet = new Set<string>(Array.isArray(parsed.required) ? parsed.required.map(String) : []);
+    const existingByName = new Map<string, SchemaField>(currentSchema.fields.map((f) => [f.name, f]));
+
+    const fields = Object.entries(properties).map(([name, node]) =>
+      jsonSchemaPropToField(name, node || {}, requiredSet, existingByName)
+    );
+
+    return {
+      ok: true,
+      schema: {
+        title: typeof parsed.title === 'string' ? parsed.title : currentSchema.title,
+        version: typeof parsed['x-version'] === 'string' ? parsed['x-version'] : currentSchema.version,
+        fields,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON syntax' };
+  }
+}
+
+export function addVariableToSchema(
+  schema: ProcessSchema,
+  path: string,
+  config: {
+    friendlyName?: string;
+    type: SchemaFieldType;
+    sourceKind: VariableSourceKind;
+    sourceRef?: string;
+    dbColumn?: string;
+    enumValues?: string[];
+    required?: boolean;
+    description?: string;
+    defaultValue?: string | number | boolean;
+    inferred?: boolean;
+  }
+): ProcessSchema {
+  const parts = path.split('.').map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return schema;
+
+  const insertInto = (fields: SchemaField[], idx: number): SchemaField[] => {
+    const key = parts[idx];
+    const isLeaf = idx === parts.length - 1;
+    const existingIdx = fields.findIndex((f) => f.name === key);
+
+    if (isLeaf) {
+      const leaf: SchemaField = {
+        id: existingIdx >= 0 ? fields[existingIdx].id : makeFieldId(),
+        name: key,
+        friendlyName: config.friendlyName?.trim() || humanizeVariableName(key),
+        type: config.type,
+        sourceKind: config.sourceKind,
+        sourceRef: config.sourceRef,
+        dbColumn: config.dbColumn,
+        enumValues: config.type === 'enum' ? config.enumValues || ['VALUE_1', 'VALUE_2'] : undefined,
+        required: config.required ?? true,
+        description: config.description,
+        defaultValue: config.defaultValue,
+        inferred: config.inferred,
+      };
+      if (existingIdx >= 0) {
+        const next = [...fields];
+        next[existingIdx] = { ...fields[existingIdx], ...leaf };
+        return next;
+      }
+      return [...fields, leaf];
+    }
+
+    if (existingIdx >= 0) {
+      const existing = fields[existingIdx];
+      const next = [...fields];
+      next[existingIdx] = {
+        ...existing,
+        type: 'object',
+        children: insertInto(existing.children || [], idx + 1),
+      };
+      return next;
+    }
+
+    const parentObj: SchemaField = {
+      id: makeFieldId(),
+      name: key,
+      friendlyName: humanizeVariableName(key),
+      type: 'object',
+      sourceKind: config.sourceKind,
+      sourceRef: config.sourceRef,
+      required: true,
+      children: insertInto([], idx + 1),
+      inferred: config.inferred,
+    };
+    return [...fields, parentObj];
+  };
+
+  return {
+    ...schema,
+    fields: insertInto(schema.fields, 0),
+  };
+}
+
+export function isGeneratedOutputObject(field: SchemaField): boolean {
+  return Boolean(
+    field.generatedOutput || (field.sourceKind === 'dmnOutput' && field.type === 'object')
+  );
+}
+
+function camundaTypeToSchemaType(
+  typeRef: CamundaTypeRef,
+  allowedValues?: string[]
+): SchemaFieldType {
+  if (allowedValues && allowedValues.length > 0) return 'enum';
+  switch (typeRef) {
+    case 'integer':
+    case 'long':
+      return 'integer';
+    case 'double':
+      return 'double';
+    case 'boolean':
+      return 'boolean';
+    case 'date':
+      return 'date';
+    default:
+      return 'string';
+  }
+}
+
+/**
+ * Ensures a DMN Decision Table or Expression has a corresponding generated Output object
+ * in ProcessSchema, and all of the decision's outputs are children of that Output object.
+ */
+export function syncDecisionOutputObject(
+  schema: ProcessSchema,
+  decision: DmnDecisionTable
+): { schema: ProcessSchema; decision: DmnDecisionTable } {
+  const existingIdx = schema.fields.findIndex(
+    (f) => f.sourceKind === 'dmnOutput' && f.sourceRef === decision.id && f.type === 'object'
+  );
+
+  const existingObj = existingIdx >= 0 ? schema.fields[existingIdx] : undefined;
+  const siblingTopNames = schema.fields
+    .filter((f) => f.id !== existingObj?.id)
+    .map((f) => f.name);
+
+  const objectName =
+    existingObj?.name ||
+    generateMeaningfulId(
+      `${decision.name || decision.decisionKey} Output`,
+      siblingTopNames,
+      'decisionOutput'
+    );
+
+  const existingChildren = existingObj?.children || [];
+  const nextChildren: SchemaField[] = [];
+  const updatedOutputs = decision.outputs.map((out, idx) => {
+    const childKey =
+      (out.name && out.name.trim()) ||
+      (out.schemaPath ? out.schemaPath.split('.').pop() || '' : '') ||
+      `output${idx + 1}`;
+    const targetPath = `${objectName}.${childKey}`;
+    const matchChild = existingChildren.find(
+      (c) => c.name === childKey || c.id === `fld_out_${out.id}`
+    );
+
+    const resolvedType: SchemaFieldType =
+      matchChild?.type === 'enum' || (out.allowedValues && out.allowedValues.length > 0)
+        ? 'enum'
+        : matchChild?.type || camundaTypeToSchemaType(out.typeRef, out.allowedValues);
+
+    const childField: SchemaField = {
+      id: matchChild?.id || `fld_out_${out.id}`,
+      name: childKey,
+      friendlyName: out.label?.trim() || matchChild?.friendlyName || humanizeVariableName(childKey),
+      type: resolvedType,
+      sourceKind: 'dmnOutput',
+      sourceRef: decision.id,
+      required: matchChild?.required ?? false,
+      enumValues:
+        resolvedType === 'enum'
+          ? out.allowedValues || matchChild?.enumValues || ['OPTION_A', 'OPTION_B']
+          : undefined,
+      defaultValue: matchChild?.defaultValue,
+      description: matchChild?.description,
+    };
+
+    nextChildren.push(childField);
+
+    return {
+      ...out,
+      name: childKey,
+      label: out.label || childField.friendlyName || childKey,
+      schemaPath:
+        !out.schemaPath ||
+        out.schemaPath.startsWith(`${objectName}.`) ||
+        !out.schemaPath.includes('.')
+          ? targetPath
+          : targetPath,
+      allowedValues: childField.enumValues,
+    };
+  });
+
+  const nextObj: SchemaField = {
+    id: existingObj?.id || `fld_out_${decision.id}`,
+    name: objectName,
+    friendlyName:
+      existingObj?.friendlyName ||
+      `${decision.name || decision.decisionKey} Output`,
+    type: 'object',
+    sourceKind: 'dmnOutput',
+    sourceRef: decision.id,
+    generatedOutput: true,
+    required: false,
+    description:
+      existingObj?.description ||
+      `Auto-generated outputs from ${decision.decisionKind === 'literalExpression' ? 'Expression' : 'DMN'} "${decision.name}"`,
+    children: nextChildren,
+  };
+
+  const nextFields =
+    existingIdx >= 0
+      ? schema.fields.map((f, i) => (i === existingIdx ? nextObj : f))
+      : [...schema.fields, nextObj];
+
+  return {
+    schema: { ...schema, fields: nextFields },
+    decision: {
+      ...decision,
+      outputs: updatedOutputs,
+    },
+  };
+}
+
+export function removeDecisionOutputObject(
+  schema: ProcessSchema,
+  decisionId: string
+): ProcessSchema {
+  return {
+    ...schema,
+    fields: schema.fields.filter(
+      (f) => !(f.sourceKind === 'dmnOutput' && f.sourceRef === decisionId && isGeneratedOutputObject(f))
+    ),
+  };
+}
+

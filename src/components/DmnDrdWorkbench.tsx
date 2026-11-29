@@ -1,0 +1,5217 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  Copy,
+  Database,
+  GitBranch,
+  GripVertical,
+  Link2,
+  Maximize2,
+  MessageSquarePlus,
+  Minimize2,
+  Plus,
+  SlidersHorizontal,
+  Trash2,
+  Wand2,
+} from 'lucide-react';
+import {
+  createDecisionItem,
+  createEmptyInputColumn,
+  createEmptyOutputColumn,
+  createEmptyRule,
+  ensureDecisionMinimumStructure,
+  ensureDmnDrds,
+} from '../engine/dmnDefaults';
+import { evaluateFeelExpression } from '../engine/dmnEvaluator';
+import {
+  clearModelerDrag,
+  getActiveModelerDragPayload,
+  readModelerDragPayload,
+} from '../engine/dragDrop';
+import {
+  connectDrdNodesAndSyncInputs,
+  syncDrdSourceVariablesToConnectedDecisions,
+  syncInputBindingToDrd,
+} from '../engine/drdSync';
+import { generatePrefixedId } from '../engine/idGenerator';
+import { validateUnaryTest } from '../engine/juel';
+import { getObjectColorPreset } from '../engine/objectColors';
+import {
+  addVariableToSchema,
+  buildDefaultPayload,
+  humanizeVariableName,
+  removeDecisionOutputObject,
+  syncDecisionOutputObject,
+  toCamundaTypeRef,
+} from '../engine/schemaSync';
+import { clampSvgSingleLine, wrapSvgTextLines } from '../engine/svgTextWrap';
+import {
+  CamundaMapDecisionResult,
+  CamundaTypeRef,
+  DatabaseSource,
+  DiagramPoint,
+  DmnCollectAggregator,
+  DmnDecisionKind,
+  DmnDecisionTable,
+  DmnHitPolicy,
+  DmnInputData,
+  DmnKnowledgeSource,
+  DmnModel,
+  DmnRequirementEdge,
+  DmnRuleRow,
+  EngineTargetProfile,
+  FlattenedSchemaVariable,
+  ObjectBackgroundColor,
+  ProcessSchema,
+  SchemaField,
+  ValidationDiagnostic,
+} from '../types/model';
+import { CanvasMinimap, MinimapEdge, MinimapItem } from './CanvasMinimap';
+import { ObjectColorPickerButton } from './ObjectColorPicker';
+import { ObjectDiagnosticsPanel } from './ObjectDiagnosticsPanel';
+import {
+  ParameterPropertiesDraft,
+  ParameterPropertiesModal,
+} from './ParameterPropertiesModal';
+import { RenameReferenceRequest } from './SchemaWorkbench';
+import {
+  CanvasDecisionGlyph,
+  DmnTableIcon,
+  ExpressionBracesIcon,
+} from './TaskIcons';
+import { NewVariableInput, VariablePicker } from './VariablePicker';
+import { DrdAddCommand } from './WorkspaceSidebar';
+
+interface DmnDrdWorkbenchProps {
+  dmnModel: DmnModel;
+  engineProfile?: EngineTargetProfile;
+  activeDecisionId: string;
+  schema: ProcessSchema;
+  schemaVariables: FlattenedSchemaVariable[];
+  databaseSources: DatabaseSource[];
+  diagnostics: ValidationDiagnostic[];
+  pendingAddCommand?: DrdAddCommand | null;
+  onChangeDmnModel: (next: DmnModel) => void;
+  onChangeDmnAndSchema: (nextDmn: DmnModel, nextSchema: ProcessSchema) => void;
+  onSelectDecision: (id: string) => void;
+  onCreateVariable: (input: NewVariableInput) => void;
+  onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
+}
+
+const HIT_POLICIES: DmnHitPolicy[] = [
+  'UNIQUE',
+  'FIRST',
+  'PRIORITY',
+  'ANY',
+  'COLLECT',
+  'RULE ORDER',
+];
+
+type DrdNodeKind =
+  | 'decision'
+  | 'inputData'
+  | 'knowledgeSource'
+  | 'bkm'
+  | 'decisionService';
+
+type DrdSelectedItem =
+  | { kind: DrdNodeKind; id: string }
+  | { kind: 'requirement'; id: string }
+  | { kind: 'annotation'; id: string }
+  | { kind: 'association'; id: string }
+  | null;
+
+type EditingParamTarget =
+  | {
+      role: 'input' | 'output';
+      decisionId: string;
+      colId: string;
+      oldPath: string;
+      draft: ParameterPropertiesDraft;
+      isDbReadonlyPath: boolean;
+    }
+  | null;
+
+function findFieldInSchema(fields: SchemaField[], path: string): SchemaField | undefined {
+  const parts = path.split('.').filter(Boolean);
+  let currFields = fields;
+  for (let i = 0; i < parts.length; i++) {
+    const found = currFields.find((f) => f.name === parts[i]);
+    if (!found) return undefined;
+    if (i === parts.length - 1) return found;
+    currFields = found.children || [];
+  }
+  return undefined;
+}
+
+function updateFieldByPath(
+  fields: SchemaField[],
+  path: string,
+  updater: (f: SchemaField) => SchemaField
+): SchemaField[] {
+  const parts = path.split('.').filter(Boolean);
+  if (parts.length === 0) return fields;
+  const walk = (list: SchemaField[], idx: number): SchemaField[] =>
+    list.map((f) => {
+      if (f.name !== parts[idx]) return f;
+      if (idx === parts.length - 1) return updater(f);
+      return {
+        ...f,
+        children: walk(f.children || [], idx + 1),
+      };
+    });
+  return walk(fields, 0);
+}
+
+export function DmnDrdWorkbench({
+  dmnModel,
+  engineProfile = 'operaton',
+  activeDecisionId,
+  schema,
+  schemaVariables,
+  databaseSources,
+  diagnostics,
+  pendingAddCommand = null,
+  onChangeDmnModel,
+  onChangeDmnAndSchema,
+  onSelectDecision,
+  onCreateVariable,
+  onRequestReferenceCheck,
+}: DmnDrdWorkbenchProps) {
+  const [viewMode, setViewMode] = useState<'table' | 'drd'>('table');
+  const [drdSelected, setDrdSelected] = useState<DrdSelectedItem>({
+    kind: 'decision',
+    id: activeDecisionId,
+  });
+  const [drdDropHint, setDrdDropHint] = useState<string | null>(null);
+
+  const diagnosticsByTarget = useMemo(() => {
+    const map = new Map<string, ValidationDiagnostic[]>();
+    for (const d of diagnostics) {
+      if (d.scope === 'dmn' || d.scope === 'drd') {
+        const list = map.get(d.targetId) || [];
+        list.push(d);
+        map.set(d.targetId, list);
+      }
+    }
+    return map;
+  }, [diagnostics]);
+  const [connectingFrom, setConnectingFrom] = useState<{
+    kind: 'decision' | 'inputData' | 'knowledgeSource';
+    id: string;
+  } | null>(null);
+  const [editingDrdAnnotationKey, setEditingDrdAnnotationKey] = useState<string | null>(null);
+  const [draggingNode, setDraggingNode] = useState<{
+    kind: DrdNodeKind | 'annotation';
+    id: string;
+    offsetX: number;
+    offsetY: number;
+  } | null>(null);
+  const [draggingRuleId, setDraggingRuleId] = useState<string | null>(null);
+  const [dragOverRuleId, setDragOverRuleId] = useState<string | null>(null);
+  const [editingParam, setEditingParam] = useState<EditingParamTarget>(null);
+  const [newDrdNaming, setNewDrdNaming] = useState(false);
+  const [newDrdNameInput, setNewDrdNameInput] = useState('');
+
+  const svgRef = useRef<SVGSVGElement>(null);
+  const drdScrollRef = useRef<HTMLDivElement>(null);
+  const exprTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const didDragRef = useRef(false);
+  const autoIdSessionRef = useRef<string | null>(null);
+  const focusBaselineRef = useRef<Record<string, string>>({});
+  const lastHandledCommandIdRef = useRef<number>(0);
+
+  const { drds, activeDrdId } = useMemo(() => ensureDmnDrds(dmnModel), [dmnModel]);
+  const defaultDrdId = drds[0]?.id || 'drd_main';
+
+  const activeDecision = useMemo(
+    () =>
+      dmnModel.decisions.find((d) => d.id === activeDecisionId) ||
+      dmnModel.decisions[0],
+    [dmnModel.decisions, activeDecisionId]
+  );
+
+  const isActiveExpression = activeDecision?.decisionKind === 'literalExpression';
+
+  const drdDecisions = useMemo(
+    () => dmnModel.decisions.filter((d) => (d.drdId || defaultDrdId) === activeDrdId),
+    [dmnModel.decisions, defaultDrdId, activeDrdId]
+  );
+  const drdInputData = useMemo(
+    () => dmnModel.inputData.filter((i) => (i.drdId || defaultDrdId) === activeDrdId),
+    [dmnModel.inputData, defaultDrdId, activeDrdId]
+  );
+  const drdKnowledgeSources = useMemo(
+    () => dmnModel.knowledgeSources.filter((k) => (k.drdId || defaultDrdId) === activeDrdId),
+    [dmnModel.knowledgeSources, defaultDrdId, activeDrdId]
+  );
+  const drdBkms = useMemo(
+    () =>
+      (dmnModel.businessKnowledgeModels || []).filter(
+        (b) => (b.drdId || defaultDrdId) === activeDrdId
+      ),
+    [dmnModel.businessKnowledgeModels, defaultDrdId, activeDrdId]
+  );
+  const drdDecisionServices = useMemo(
+    () =>
+      (dmnModel.decisionServices || []).filter(
+        (s) => (s.drdId || defaultDrdId) === activeDrdId
+      ),
+    [dmnModel.decisionServices, defaultDrdId, activeDrdId]
+  );
+  const drdAnnotations = useMemo(
+    () =>
+      (dmnModel.textAnnotations || []).filter(
+        (a) => (a.drdId || defaultDrdId) === activeDrdId
+      ),
+    [dmnModel.textAnnotations, defaultDrdId, activeDrdId]
+  );
+  const drdVisibleNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    drdDecisions.forEach((d) => ids.add(d.id));
+    drdInputData.forEach((i) => ids.add(i.id));
+    drdKnowledgeSources.forEach((k) => ids.add(k.id));
+    drdBkms.forEach((b) => ids.add(b.id));
+    drdDecisionServices.forEach((s) => ids.add(s.id));
+    drdAnnotations.forEach((a) => ids.add(a.id));
+    return ids;
+  }, [
+    drdDecisions,
+    drdInputData,
+    drdKnowledgeSources,
+    drdBkms,
+    drdDecisionServices,
+    drdAnnotations,
+  ]);
+  const drdRequirements = useMemo(
+    () =>
+      dmnModel.requirements.filter(
+        (r) =>
+          (r.drdId ? r.drdId === activeDrdId : true) &&
+          drdVisibleNodeIds.has(r.sourceId) &&
+          drdVisibleNodeIds.has(r.targetDecisionId)
+      ),
+    [dmnModel.requirements, activeDrdId, drdVisibleNodeIds]
+  );
+  const drdAssociations = useMemo(
+    () =>
+      (dmnModel.associations || []).filter(
+        (a) =>
+          (a.drdId ? a.drdId === activeDrdId : true) &&
+          drdVisibleNodeIds.has(a.sourceId) &&
+          drdVisibleNodeIds.has(a.targetId)
+      ),
+    [dmnModel.associations, activeDrdId, drdVisibleNodeIds]
+  );
+
+  const varByPath = useMemo(
+    () => new Map(schemaVariables.map((v) => [v.path, v])),
+    [schemaVariables]
+  );
+
+  useEffect(() => {
+    if (viewMode !== 'table' || !activeDecision) return;
+    if (activeDecision.decisionKind === 'literalExpression') {
+      if (activeDecision.outputs.length === 0) {
+        const normalized = ensureDecisionMinimumStructure(activeDecision);
+        onChangeDmnModel({
+          ...dmnModel,
+          decisions: dmnModel.decisions.map((d) =>
+            d.id === activeDecision.id ? normalized : d
+          ),
+        });
+      }
+      return;
+    }
+    if (
+      activeDecision.inputs.length === 0 ||
+      activeDecision.outputs.length === 0 ||
+      activeDecision.rules.length === 0
+    ) {
+      const normalized = ensureDecisionMinimumStructure(activeDecision);
+      onChangeDmnModel({
+        ...dmnModel,
+        decisions: dmnModel.decisions.map((d) =>
+          d.id === activeDecision.id ? normalized : d
+        ),
+      });
+    }
+  }, [viewMode, activeDecision, dmnModel, onChangeDmnModel]);
+
+  useEffect(() => {
+    if (!draggingRuleId) return;
+    document.body.classList.add('select-none');
+    const handleMouseUp = () => {
+      if (activeDecision && dragOverRuleId && draggingRuleId !== dragOverRuleId) {
+        const fromIdx = activeDecision.rules.findIndex((r) => r.id === draggingRuleId);
+        const toIdx = activeDecision.rules.findIndex((r) => r.id === dragOverRuleId);
+        if (fromIdx !== -1 && toIdx !== -1) {
+          const nextRules = [...activeDecision.rules];
+          const [moved] = nextRules.splice(fromIdx, 1);
+          nextRules.splice(toIdx, 0, moved);
+          onChangeDmnModel({
+            ...dmnModel,
+            decisions: dmnModel.decisions.map((d) =>
+              d.id === activeDecision.id ? { ...d, rules: nextRules } : d
+            ),
+          });
+        }
+      }
+      setDraggingRuleId(null);
+      setDragOverRuleId(null);
+    };
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      document.body.classList.remove('select-none');
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [draggingRuleId, dragOverRuleId, activeDecision, dmnModel, onChangeDmnModel]);
+
+  const feelPreview = useMemo(() => {
+    if (!activeDecision || activeDecision.decisionKind !== 'literalExpression') return null;
+    const text = (activeDecision.expressionText || '').trim();
+    if (!text) return { ok: true as const, empty: true as const, value: undefined };
+    try {
+      const scope = buildDefaultPayload(schema, databaseSources);
+      for (const inp of activeDecision.inputs) {
+        if (inp.inputVariable && !(inp.inputVariable in scope)) {
+          const vMeta = varByPath.get(inp.schemaPath);
+          scope[inp.inputVariable] = vMeta?.defaultValue ?? 0;
+        }
+      }
+      const val = evaluateFeelExpression(text, scope);
+      return { ok: true as const, empty: false as const, value: val };
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : 'Invalid FEEL syntax',
+      };
+    }
+  }, [activeDecision, schema, databaseSources, varByPath]);
+
+  const updateDecision = (
+    decisionId: string,
+    updater: (d: DmnDecisionTable) => DmnDecisionTable
+  ) => {
+    onChangeDmnModel({
+      ...dmnModel,
+      decisions: dmnModel.decisions.map((d) => (d.id === decisionId ? updater(d) : d)),
+    });
+  };
+
+  const triggerRenameCheck = (
+    kind: 'decisionKey' | 'variablePath',
+    oldValue: string,
+    newValue: string,
+    label: string,
+    onRevert: () => void,
+    onCommit?: (updateAllRefs: boolean) => void
+  ) => {
+    if (!oldValue.trim() || !newValue.trim() || oldValue.trim() === newValue.trim()) return;
+    if (!onRequestReferenceCheck) {
+      onCommit?.(false);
+      return;
+    }
+    onRequestReferenceCheck({
+      kind,
+      oldValue: oldValue.trim(),
+      newValue: newValue.trim(),
+      label,
+      onRevert,
+      onCommit,
+    });
+  };
+
+  const handleBindInputColumn = (
+    colId: string,
+    path: string,
+    pickedVar?: FlattenedSchemaVariable
+  ) => {
+    if (!activeDecision) return;
+    const variable = pickedVar || varByPath.get(path);
+    const nextTypeRef: CamundaTypeRef = variable ? variable.camundaType : 'string';
+
+    const producerDecision = dmnModel.decisions.find(
+      (d) => d.id !== activeDecision.id && d.outputs.some((o) => o.schemaPath === path)
+    );
+
+    const updatedCol = {
+      ...(activeDecision.inputs.find((i) => i.id === colId) || createEmptyInputColumn(1)),
+      schemaPath: path,
+      label: variable?.friendlyName || path.split('.').pop() || path,
+      inputVariable: path.split('.').pop() || path,
+      typeRef: nextTypeRef,
+      sourceKind: producerDecision
+        ? ('dmnOutput' as const)
+        : variable?.sourceKind || ('process' as const),
+      requiredDecisionId: producerDecision?.id,
+    };
+
+    const nextDmnBase: DmnModel = {
+      ...dmnModel,
+      decisions: dmnModel.decisions.map((d) =>
+        d.id === activeDecision.id
+          ? {
+              ...d,
+              inputs: d.inputs.map((inp) => (inp.id === colId ? updatedCol : inp)),
+            }
+          : d
+      ),
+    };
+
+    const nextVariables =
+      pickedVar && !varByPath.has(path) ? [...schemaVariables, pickedVar] : schemaVariables;
+
+    const syncedDmn = syncInputBindingToDrd(
+      nextDmnBase,
+      activeDecision.id,
+      updatedCol,
+      nextVariables,
+      databaseSources
+    );
+    onChangeDmnModel(syncedDmn);
+  };
+
+  const handleBindOutputColumn = (
+    colId: string,
+    path: string,
+    pickedVar?: FlattenedSchemaVariable
+  ) => {
+    if (!activeDecision) return;
+    const variable = pickedVar || varByPath.get(path);
+    const nextTypeRef: CamundaTypeRef = variable ? variable.camundaType : 'string';
+    const shortName = path.split('.').pop() || path;
+
+    const updatedDec: DmnDecisionTable = {
+      ...activeDecision,
+      outputs: activeDecision.outputs.map((out) =>
+        out.id === colId
+          ? {
+              ...out,
+              schemaPath: path,
+              name: shortName,
+              label: variable?.friendlyName || shortName,
+              typeRef: nextTypeRef,
+              allowedValues: variable?.enumValues,
+            }
+          : out
+      ),
+    };
+
+    const { schema: nextSchema, decision: syncedDec } = syncDecisionOutputObject(
+      schema,
+      updatedDec
+    );
+    onChangeDmnAndSchema(
+      {
+        ...dmnModel,
+        decisions: dmnModel.decisions.map((d) =>
+          d.id === activeDecision.id ? syncedDec : d
+        ),
+      },
+      nextSchema
+    );
+  };
+
+  const addInputColumn = () => {
+    if (!activeDecision) return;
+    const col = createEmptyInputColumn(activeDecision.inputs.length + 1);
+    updateDecision(activeDecision.id, (d) => ({
+      ...d,
+      inputs: [...d.inputs, col],
+      rules: d.rules.map((r) => ({
+        ...r,
+        inputEntries: { ...r.inputEntries, [col.id]: '' },
+      })),
+    }));
+  };
+
+  const addOutputColumn = () => {
+    if (!activeDecision) return;
+    const col = createEmptyOutputColumn(activeDecision.outputs.length + 1);
+    const nextDec: DmnDecisionTable = {
+      ...activeDecision,
+      outputs: [...activeDecision.outputs, col],
+      rules: activeDecision.rules.map((r) => ({
+        ...r,
+        outputEntries: { ...r.outputEntries, [col.id]: '' },
+      })),
+    };
+    const { schema: nextSchema, decision: syncedDec } = syncDecisionOutputObject(
+      schema,
+      nextDec
+    );
+    onChangeDmnAndSchema(
+      {
+        ...dmnModel,
+        decisions: dmnModel.decisions.map((d) =>
+          d.id === activeDecision.id ? syncedDec : d
+        ),
+      },
+      nextSchema
+    );
+  };
+
+  const addRuleRow = () => {
+    if (!activeDecision) return;
+    const row = createEmptyRule(activeDecision.inputs, activeDecision.outputs);
+    updateDecision(activeDecision.id, (d) => ({
+      ...d,
+      rules: [...d.rules, row],
+    }));
+  };
+
+  const duplicateRuleRow = (ruleId: string) => {
+    if (!activeDecision) return;
+    updateDecision(activeDecision.id, (d) => {
+      const idx = d.rules.findIndex((r) => r.id === ruleId);
+      if (idx === -1) return d;
+      const source = d.rules[idx];
+      const copy: DmnRuleRow = {
+        id: `rule_${Math.random().toString(36).slice(2, 8)}`,
+        inputEntries: { ...source.inputEntries },
+        outputEntries: { ...source.outputEntries },
+        annotation: source.annotation,
+      };
+      const nextRules = [...d.rules];
+      nextRules.splice(idx + 1, 0, copy);
+      return { ...d, rules: nextRules };
+    });
+  };
+
+  const openEditParamModal = (role: 'input' | 'output', colId: string) => {
+    if (!activeDecision) return;
+    if (role === 'input') {
+      const col = activeDecision.inputs.find((c) => c.id === colId);
+      if (!col) return;
+      const vMeta = varByPath.get(col.schemaPath);
+      const schemaField = col.schemaPath
+        ? findFieldInSchema(schema.fields, col.schemaPath)
+        : undefined;
+      setEditingParam({
+        role: 'input',
+        decisionId: activeDecision.id,
+        colId,
+        oldPath: col.schemaPath,
+        isDbReadonlyPath: vMeta?.sourceKind === 'database' && !schemaField,
+        draft: {
+          friendlyName: vMeta?.friendlyName || col.label || humanizeVariableName(col.inputVariable),
+          path: col.schemaPath || col.inputVariable || `input${activeDecision.inputs.length}`,
+          type:
+            schemaField?.type ||
+            vMeta?.type ||
+            (col.typeRef === 'long' ? 'integer' : (col.typeRef as SchemaField['type'])) ||
+            'string',
+          enumValues: schemaField?.enumValues || vMeta?.enumValues || [],
+          defaultValue:
+            vMeta?.defaultValue !== undefined ? String(vMeta.defaultValue) : '',
+          required: schemaField?.required ?? true,
+          description: schemaField?.description || '',
+        },
+      });
+    } else {
+      const col = activeDecision.outputs.find((c) => c.id === colId);
+      if (!col) return;
+      const vMeta = varByPath.get(col.schemaPath);
+      const schemaField = col.schemaPath
+        ? findFieldInSchema(schema.fields, col.schemaPath)
+        : undefined;
+      setEditingParam({
+        role: 'output',
+        decisionId: activeDecision.id,
+        colId,
+        oldPath: col.schemaPath,
+        isDbReadonlyPath: false,
+        draft: {
+          friendlyName: vMeta?.friendlyName || col.label || humanizeVariableName(col.name),
+          path: col.schemaPath || col.name || `output${activeDecision.outputs.length}`,
+          type:
+            schemaField?.type ||
+            (col.allowedValues && col.allowedValues.length > 0 ? 'enum' : undefined) ||
+            vMeta?.type ||
+            (col.typeRef === 'long' ? 'integer' : (col.typeRef as SchemaField['type'])) ||
+            'string',
+          enumValues:
+            schemaField?.enumValues || col.allowedValues || vMeta?.enumValues || [],
+          defaultValue:
+            vMeta?.defaultValue !== undefined ? String(vMeta.defaultValue) : '',
+          required: schemaField?.required ?? false,
+          description: schemaField?.description || '',
+        },
+      });
+    }
+  };
+
+  const handleSaveParamProperties = (draft: ParameterPropertiesDraft) => {
+    if (!editingParam) return;
+    const dec = dmnModel.decisions.find((d) => d.id === editingParam.decisionId);
+    if (!dec) {
+      setEditingParam(null);
+      return;
+    }
+
+    const oldPath = editingParam.oldPath;
+    const nextPath = draft.path.trim();
+    const leaf = nextPath.split('.').pop() || nextPath;
+    const camundaType = toCamundaTypeRef(draft.type);
+
+    let nextSchema = schema;
+    if (oldPath && findFieldInSchema(schema.fields, oldPath)) {
+      nextSchema = {
+        ...schema,
+        fields: updateFieldByPath(schema.fields, oldPath, (f) => ({
+          ...f,
+          name: oldPath !== nextPath ? leaf : f.name,
+          friendlyName: draft.friendlyName,
+          type: draft.type,
+          enumValues: draft.type === 'enum' ? draft.enumValues : undefined,
+          defaultValue: draft.defaultValue || undefined,
+          required: draft.required,
+          description: draft.description || undefined,
+          inferred: false,
+        })),
+      };
+    } else if (!editingParam.isDbReadonlyPath) {
+      nextSchema = addVariableToSchema(schema, nextPath, {
+        friendlyName: draft.friendlyName,
+        type: draft.type,
+        sourceKind: editingParam.role === 'output' ? 'dmnOutput' : 'process',
+        sourceRef: editingParam.role === 'output' ? dec.id : undefined,
+        enumValues: draft.type === 'enum' ? draft.enumValues : undefined,
+        defaultValue: draft.defaultValue || undefined,
+        required: draft.required,
+        description: draft.description || undefined,
+      });
+    }
+
+    let updatedDec: DmnDecisionTable;
+    if (editingParam.role === 'input') {
+      updatedDec = {
+        ...dec,
+        inputs: dec.inputs.map((inp) =>
+          inp.id === editingParam.colId
+            ? {
+                ...inp,
+                label: draft.friendlyName,
+                schemaPath: nextPath,
+                inputVariable: leaf,
+                typeRef: camundaType,
+              }
+            : inp
+        ),
+      };
+    } else {
+      updatedDec = {
+        ...dec,
+        outputs: dec.outputs.map((out) =>
+          out.id === editingParam.colId
+            ? {
+                ...out,
+                label: draft.friendlyName,
+                name: leaf,
+                schemaPath: nextPath,
+                typeRef: camundaType,
+                allowedValues: draft.type === 'enum' ? draft.enumValues : undefined,
+              }
+            : out
+        ),
+      };
+      const synced = syncDecisionOutputObject(nextSchema, updatedDec);
+      nextSchema = synced.schema;
+      updatedDec = synced.decision;
+    }
+
+    let nextDmn: DmnModel = {
+      ...dmnModel,
+      decisions: dmnModel.decisions.map((d) => (d.id === dec.id ? updatedDec : d)),
+    };
+
+    if (editingParam.role === 'input') {
+      const boundCol = updatedDec.inputs.find((c) => c.id === editingParam.colId);
+      if (boundCol) {
+        nextDmn = syncInputBindingToDrd(
+          nextDmn,
+          dec.id,
+          boundCol,
+          schemaVariables,
+          databaseSources
+        );
+      }
+    }
+
+    onChangeDmnAndSchema(nextDmn, nextSchema);
+    setEditingParam(null);
+
+    if (oldPath && oldPath !== nextPath && onRequestReferenceCheck) {
+      onRequestReferenceCheck({
+        kind: 'variablePath',
+        oldValue: oldPath,
+        newValue: nextPath,
+        label: draft.friendlyName,
+        onRevert: () => {},
+      });
+    }
+  };
+
+  const insertTokenIntoExpression = (token: string) => {
+    if (!activeDecision || !token) return;
+    const el = exprTextareaRef.current;
+    const current = activeDecision.expressionText || '';
+    if (!el) {
+      updateDecision(activeDecision.id, (d) => ({
+        ...d,
+        expressionText: current ? `${current} ${token}` : token,
+      }));
+      return;
+    }
+    const start = el.selectionStart ?? current.length;
+    const end = el.selectionEnd ?? current.length;
+    const before = current.slice(0, start);
+    const after = current.slice(end);
+    const nextText = `${before}${token}${after}`;
+    updateDecision(activeDecision.id, (d) => ({
+      ...d,
+      expressionText: nextText,
+    }));
+    requestAnimationFrame(() => {
+      el.focus();
+      const cursor = start + token.length;
+      el.setSelectionRange(cursor, cursor);
+    });
+  };
+
+  // DRD helpers
+  const getDrdViewportCenterPosition = (
+    boxW: number,
+    boxH: number
+  ): { x: number; y: number } => {
+    const container = drdScrollRef.current;
+    const rawCenterX =
+      container && container.clientWidth > 0
+        ? container.scrollLeft + container.clientWidth / 2
+        : 420;
+    const rawCenterY =
+      container && container.clientHeight > 0
+        ? container.scrollTop + container.clientHeight / 2
+        : 240;
+
+    let x = Math.max(20, Math.round(rawCenterX - boxW / 2));
+    let y = Math.max(20, Math.round(rawCenterY - boxH / 2));
+
+    const occupied = [
+      ...drdDecisions,
+      ...drdInputData,
+      ...drdKnowledgeSources,
+      ...drdBkms,
+    ];
+    let guard = 0;
+    while (
+      guard < 12 &&
+      occupied.some((item) => Math.abs(item.x - x) < 16 && Math.abs(item.y - y) < 16)
+    ) {
+      x += 24;
+      y += 24;
+      guard++;
+    }
+    return { x, y };
+  };
+
+  const addDecisionOrExpressionOnDrd = (
+    kind: DmnDecisionKind,
+    dropCenter?: { x: number; y: number }
+  ) => {
+    const pos = dropCenter
+      ? {
+          x: Math.max(20, Math.round(dropCenter.x - 102)),
+          y: Math.max(20, Math.round(dropCenter.y - 43)),
+        }
+      : getDrdViewportCenterPosition(204, 86);
+    const newDec = createDecisionItem({
+      existingDecisions: dmnModel.decisions,
+      kind,
+      drdId: activeDrdId,
+      x: pos.x,
+      y: pos.y,
+    });
+    const { schema: nextSchema, decision: syncedDec } = syncDecisionOutputObject(
+      schema,
+      newDec
+    );
+    onChangeDmnAndSchema(
+      {
+        ...dmnModel,
+        drds,
+        activeDrdId,
+        decisions: [...dmnModel.decisions, syncedDec],
+      },
+      nextSchema
+    );
+    onSelectDecision(syncedDec.id);
+    setDrdSelected({ kind: 'decision', id: syncedDec.id });
+  };
+
+  const handleCreateNewDrd = () => {
+    const cleanName =
+      newDrdNameInput.trim() || `DRD Diagram ${drds.length + 1}`;
+    const newId = `drd_${Math.random().toString(36).slice(2, 8)}`;
+    onChangeDmnModel({
+      ...dmnModel,
+      drds: [...drds, { id: newId, name: cleanName }],
+      activeDrdId: newId,
+    });
+    setNewDrdNaming(false);
+    setNewDrdNameInput('');
+    setDrdSelected(null);
+  };
+
+  const addDrdInputData = (dropCenter?: { x: number; y: number }) => {
+    const id = `ind_${Math.random().toString(36).slice(2, 7)}`;
+    const pos = dropCenter
+      ? {
+          x: Math.max(20, Math.round(dropCenter.x - 78)),
+          y: Math.max(20, Math.round(dropCenter.y - 26)),
+        }
+      : getDrdViewportCenterPosition(156, 52);
+    const next: DmnInputData = {
+      id,
+      key: `InputData_${dmnModel.inputData.length + 1}`,
+      name: `Input Data ${dmnModel.inputData.length + 1}`,
+      drdId: activeDrdId,
+      variablePaths: [],
+      x: pos.x,
+      y: pos.y,
+    };
+    onChangeDmnModel({
+      ...dmnModel,
+      drds,
+      activeDrdId,
+      inputData: [...dmnModel.inputData, next],
+    });
+    setDrdSelected({ kind: 'inputData', id });
+  };
+
+  const addDrdKnowledgeSource = (dropCenter?: { x: number; y: number }) => {
+    const id = `ks_${Math.random().toString(36).slice(2, 7)}`;
+    const pos = dropCenter
+      ? {
+          x: Math.max(20, Math.round(dropCenter.x - 86)),
+          y: Math.max(20, Math.round(dropCenter.y - 32)),
+        }
+      : getDrdViewportCenterPosition(172, 64);
+    const next: DmnKnowledgeSource = {
+      id,
+      key: `KnowledgeSource_${dmnModel.knowledgeSources.length + 1}`,
+      name: `Policy / DB Source ${dmnModel.knowledgeSources.length + 1}`,
+      drdId: activeDrdId,
+      sourceType: 'policy',
+      referencedPaths: [],
+      x: pos.x,
+      y: pos.y,
+    };
+    onChangeDmnModel({
+      ...dmnModel,
+      drds,
+      activeDrdId,
+      knowledgeSources: [...dmnModel.knowledgeSources, next],
+    });
+    setDrdSelected({ kind: 'knowledgeSource', id });
+  };
+
+  useEffect(() => {
+    if (!pendingAddCommand || pendingAddCommand.id === lastHandledCommandIdRef.current) {
+      return;
+    }
+    lastHandledCommandIdRef.current = pendingAddCommand.id;
+    setViewMode('drd');
+    if (pendingAddCommand.kind === 'decisionTable' || pendingAddCommand.kind === 'literalExpression') {
+      addDecisionOrExpressionOnDrd(pendingAddCommand.kind);
+    } else if (pendingAddCommand.kind === 'inputData') {
+      addDrdInputData();
+    } else if (pendingAddCommand.kind === 'knowledgeSource') {
+      addDrdKnowledgeSource();
+    }
+  });
+
+  const handleDrdDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    const payload =
+      getActiveModelerDragPayload() || readModelerDragPayload(e.dataTransfer);
+    if (!payload || payload.kind !== 'newDrdItem') return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    setDrdDropHint(`Drop to place ${payload.itemKind}`);
+  };
+
+  const handleDrdDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDrdDropHint(null);
+    const payload =
+      readModelerDragPayload(e.dataTransfer) || getActiveModelerDragPayload();
+    clearModelerDrag();
+    if (!payload || payload.kind !== 'newDrdItem') return;
+    const rect = svgRef.current?.getBoundingClientRect();
+    const dropPos = rect
+      ? {
+          x: Math.max(40, Math.round(e.clientX - rect.left)),
+          y: Math.max(40, Math.round(e.clientY - rect.top)),
+        }
+      : undefined;
+    if (payload.itemKind === 'decisionTable' || payload.itemKind === 'literalExpression') {
+      addDecisionOrExpressionOnDrd(payload.itemKind, dropPos);
+    } else if (payload.itemKind === 'inputData') {
+      addDrdInputData(dropPos);
+    } else if (payload.itemKind === 'knowledgeSource') {
+      addDrdKnowledgeSource(dropPos);
+    }
+  };
+
+  const handleDrdNodeClick = (kind: DrdNodeKind, id: string) => {
+    if (connectingFrom) {
+      if (kind === 'decision' && connectingFrom.id !== id) {
+        const nextDmn = connectDrdNodesAndSyncInputs(
+          dmnModel,
+          connectingFrom.kind,
+          connectingFrom.id,
+          id,
+          schemaVariables,
+          databaseSources
+        );
+        onChangeDmnModel(nextDmn);
+        onSelectDecision(id);
+        setDrdSelected({ kind: 'decision', id });
+      }
+      setConnectingFrom(null);
+      return;
+    }
+
+    setDrdSelected({ kind, id });
+    if (kind === 'decision') {
+      onSelectDecision(id);
+    }
+  };
+
+  const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (!draggingNode || !svgRef.current) return;
+    didDragRef.current = true;
+    const rect = svgRef.current.getBoundingClientRect();
+    const x = Math.max(20, e.clientX - rect.left - draggingNode.offsetX);
+    const y = Math.max(20, e.clientY - rect.top - draggingNode.offsetY);
+
+    const clearTouchedReqs = dmnModel.requirements.map((r) =>
+      r.sourceId === draggingNode.id || r.targetDecisionId === draggingNode.id
+        ? { ...r, waypoints: undefined }
+        : r
+    );
+    const clearTouchedAssocs = dmnModel.associations?.map((a) =>
+      a.sourceId === draggingNode.id || a.targetId === draggingNode.id
+        ? { ...a, waypoints: undefined }
+        : a
+    );
+
+    if (draggingNode.kind === 'decision') {
+      onChangeDmnModel({
+        ...dmnModel,
+        decisions: dmnModel.decisions.map((d) =>
+          d.id === draggingNode.id ? { ...d, x, y } : d
+        ),
+        requirements: clearTouchedReqs,
+        associations: clearTouchedAssocs,
+      });
+    } else if (draggingNode.kind === 'inputData') {
+      onChangeDmnModel({
+        ...dmnModel,
+        inputData: dmnModel.inputData.map((i) =>
+          i.id === draggingNode.id ? { ...i, x, y } : i
+        ),
+        requirements: clearTouchedReqs,
+        associations: clearTouchedAssocs,
+      });
+    } else if (draggingNode.kind === 'knowledgeSource') {
+      onChangeDmnModel({
+        ...dmnModel,
+        knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+          k.id === draggingNode.id ? { ...k, x, y } : k
+        ),
+        requirements: clearTouchedReqs,
+        associations: clearTouchedAssocs,
+      });
+    } else if (draggingNode.kind === 'bkm') {
+      onChangeDmnModel({
+        ...dmnModel,
+        businessKnowledgeModels: (dmnModel.businessKnowledgeModels || []).map((b) =>
+          b.id === draggingNode.id ? { ...b, x, y } : b
+        ),
+        requirements: clearTouchedReqs,
+        associations: clearTouchedAssocs,
+      });
+    } else if (draggingNode.kind === 'decisionService') {
+      onChangeDmnModel({
+        ...dmnModel,
+        decisionServices: (dmnModel.decisionServices || []).map((s) =>
+          s.id === draggingNode.id ? { ...s, x, y } : s
+        ),
+        requirements: clearTouchedReqs,
+        associations: clearTouchedAssocs,
+      });
+    } else if (draggingNode.kind === 'annotation') {
+      onChangeDmnModel({
+        ...dmnModel,
+        textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+          a.id === draggingNode.id ? { ...a, x, y } : a
+        ),
+        associations: clearTouchedAssocs,
+      });
+    }
+  };
+
+  const getDrdDimensions = (kind: DrdNodeKind, item: { width?: number; height?: number }) => {
+    if (kind === 'decision') {
+      return { w: item.width && item.width > 0 ? item.width : 204, h: item.height && item.height > 0 ? item.height : 86 };
+    }
+    if (kind === 'inputData') {
+      return { w: item.width && item.width > 0 ? item.width : 156, h: item.height && item.height > 0 ? item.height : 52 };
+    }
+    if (kind === 'knowledgeSource') {
+      return { w: item.width && item.width > 0 ? item.width : 172, h: item.height && item.height > 0 ? item.height : 64 };
+    }
+    if (kind === 'bkm') {
+      return { w: item.width && item.width > 0 ? item.width : 170, h: item.height && item.height > 0 ? item.height : 68 };
+    }
+    return { w: item.width && item.width > 0 ? item.width : 280, h: item.height && item.height > 0 ? item.height : 200 };
+  };
+
+  const scaleDrdLayout = (factor: number) => {
+    const scopeMatch = (drdId?: string) => (drdId || defaultDrdId) === activeDrdId;
+    let minX = Infinity;
+    let minY = Infinity;
+    for (const d of drdDecisions) {
+      minX = Math.min(minX, d.x);
+      minY = Math.min(minY, d.y);
+    }
+    for (const i of drdInputData) {
+      minX = Math.min(minX, i.x);
+      minY = Math.min(minY, i.y);
+    }
+    for (const k of drdKnowledgeSources) {
+      minX = Math.min(minX, k.x);
+      minY = Math.min(minY, k.y);
+    }
+    for (const b of drdBkms) {
+      minX = Math.min(minX, b.x);
+      minY = Math.min(minY, b.y);
+    }
+    for (const ds of drdDecisionServices) {
+      minX = Math.min(minX, ds.x);
+      minY = Math.min(minY, ds.y);
+    }
+    for (const a of drdAnnotations) {
+      minX = Math.min(minX, a.x);
+      minY = Math.min(minY, a.y);
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return;
+
+    const originX = Math.max(20, minX);
+    const originY = Math.max(20, minY);
+    const scaleX = (x: number) => Math.round(originX + (x - originX) * factor);
+    const scaleY = (y: number) => Math.round(originY + (y - originY) * factor);
+    const clampDim = (val: number, min: number, max: number) =>
+      Math.max(min, Math.min(max, Math.round(val)));
+
+    const activeReqIds = new Set(drdRequirements.map((r) => r.id));
+    const activeAssocIds = new Set(drdAssociations.map((a) => a.id));
+
+    onChangeDmnModel({
+      ...dmnModel,
+      decisions: dmnModel.decisions.map((d) => {
+        if (!scopeMatch(d.drdId)) return d;
+        const { w, h } = getDrdDimensions('decision', d);
+        return {
+          ...d,
+          x: scaleX(d.x),
+          y: scaleY(d.y),
+          width: clampDim(w * factor, 130, 440),
+          height: clampDim(h * factor, 64, 260),
+        };
+      }),
+      inputData: dmnModel.inputData.map((i) => {
+        if (!scopeMatch(i.drdId)) return i;
+        const { w, h } = getDrdDimensions('inputData', i);
+        return {
+          ...i,
+          x: scaleX(i.x),
+          y: scaleY(i.y),
+          width: clampDim(w * factor, 110, 360),
+          height: clampDim(h * factor, 42, 160),
+        };
+      }),
+      knowledgeSources: dmnModel.knowledgeSources.map((k) => {
+        if (!scopeMatch(k.drdId)) return k;
+        const { w, h } = getDrdDimensions('knowledgeSource', k);
+        return {
+          ...k,
+          x: scaleX(k.x),
+          y: scaleY(k.y),
+          width: clampDim(w * factor, 120, 380),
+          height: clampDim(h * factor, 50, 180),
+        };
+      }),
+      businessKnowledgeModels: (dmnModel.businessKnowledgeModels || []).map((b) => {
+        if (!scopeMatch(b.drdId)) return b;
+        const { w, h } = getDrdDimensions('bkm', b);
+        return {
+          ...b,
+          x: scaleX(b.x),
+          y: scaleY(b.y),
+          width: clampDim(w * factor, 120, 380),
+          height: clampDim(h * factor, 52, 180),
+        };
+      }),
+      decisionServices: (dmnModel.decisionServices || []).map((ds) => {
+        if (!scopeMatch(ds.drdId)) return ds;
+        const { w, h } = getDrdDimensions('decisionService', ds);
+        return {
+          ...ds,
+          x: scaleX(ds.x),
+          y: scaleY(ds.y),
+          width: clampDim(w * factor, 180, 1400),
+          height: clampDim(h * factor, 120, 1000),
+        };
+      }),
+      textAnnotations: (dmnModel.textAnnotations || []).map((a) => {
+        if (!scopeMatch(a.drdId)) return a;
+        const w = a.width || 160;
+        const h = a.height || 50;
+        return {
+          ...a,
+          x: scaleX(a.x),
+          y: scaleY(a.y),
+          width: clampDim(w * factor, 96, 400),
+          height: clampDim(h * factor, 36, 220),
+        };
+      }),
+      requirements: dmnModel.requirements.map((r) =>
+        activeReqIds.has(r.id) && r.waypoints
+          ? {
+              ...r,
+              waypoints: r.waypoints.map((wp) => ({
+                x: scaleX(wp.x),
+                y: scaleY(wp.y),
+              })),
+            }
+          : r
+      ),
+      associations: (dmnModel.associations || []).map((assoc) =>
+        activeAssocIds.has(assoc.id) && assoc.waypoints
+          ? {
+              ...assoc,
+              waypoints: assoc.waypoints.map((wp) => ({
+                x: scaleX(wp.x),
+                y: scaleY(wp.y),
+              })),
+            }
+          : assoc
+      ),
+    });
+  };
+
+  const getDrdNodeBox = (
+    kind: DrdNodeKind | 'annotation',
+    id: string
+  ): { cx: number; cy: number; hw: number; hh: number; x: number; y: number; w: number; h: number } | null => {
+    if (kind === 'decision') {
+      const d = dmnModel.decisions.find((item) => item.id === id);
+      if (!d) return null;
+      const { w, h } = getDrdDimensions('decision', d);
+      return { cx: d.x + w / 2, cy: d.y + h / 2, hw: w / 2, hh: h / 2, x: d.x, y: d.y, w, h };
+    }
+    if (kind === 'inputData') {
+      const i = dmnModel.inputData.find((item) => item.id === id);
+      if (!i) return null;
+      const { w, h } = getDrdDimensions('inputData', i);
+      return { cx: i.x + w / 2, cy: i.y + h / 2, hw: w / 2, hh: h / 2, x: i.x, y: i.y, w, h };
+    }
+    if (kind === 'knowledgeSource') {
+      const k = dmnModel.knowledgeSources.find((item) => item.id === id);
+      if (!k) return null;
+      const { w, h } = getDrdDimensions('knowledgeSource', k);
+      return { cx: k.x + w / 2, cy: k.y + h / 2, hw: w / 2, hh: h / 2, x: k.x, y: k.y, w, h };
+    }
+    if (kind === 'bkm') {
+      const b = (dmnModel.businessKnowledgeModels || []).find((item) => item.id === id);
+      if (!b) return null;
+      const { w, h } = getDrdDimensions('bkm', b);
+      return { cx: b.x + w / 2, cy: b.y + h / 2, hw: w / 2, hh: h / 2, x: b.x, y: b.y, w, h };
+    }
+    if (kind === 'decisionService') {
+      const s = (dmnModel.decisionServices || []).find((item) => item.id === id);
+      if (!s) return null;
+      const { w, h } = getDrdDimensions('decisionService', s);
+      return { cx: s.x + w / 2, cy: s.y + h / 2, hw: w / 2, hh: h / 2, x: s.x, y: s.y, w, h };
+    }
+    const a = (dmnModel.textAnnotations || []).find((item) => item.id === id);
+    if (!a) return null;
+    const w = a.width || 160;
+    const h = a.height || 50;
+    return { cx: a.x + w / 2, cy: a.y + h / 2, hw: w / 2, hh: h / 2, x: a.x, y: a.y, w, h };
+  };
+
+  const getDrdEdgeEndpoints = (
+    edge: DmnRequirementEdge
+  ): { p1: DiagramPoint; p2: DiagramPoint; waypoints?: DiagramPoint[] } | null => {
+    if (edge.waypoints && edge.waypoints.length >= 2) {
+      return {
+        p1: edge.waypoints[0],
+        p2: edge.waypoints[edge.waypoints.length - 1],
+        waypoints: edge.waypoints,
+      };
+    }
+    const srcKind: DrdNodeKind =
+      edge.kind === 'requiredDecision'
+        ? 'decision'
+        : edge.kind === 'requiredInput'
+        ? 'inputData'
+        : edge.kind === 'knowledgeRequirement'
+        ? 'bkm'
+        : 'knowledgeSource';
+    const src = getDrdNodeBox(srcKind, edge.sourceId);
+    const tgt =
+      getDrdNodeBox('decision', edge.targetDecisionId) ||
+      getDrdNodeBox('bkm', edge.targetDecisionId);
+    if (!src || !tgt) return null;
+
+    const dx = tgt.cx - src.cx;
+    const dy = tgt.cy - src.cy;
+    if (dx === 0 && dy === 0) {
+      return { p1: { x: src.cx, y: src.cy }, p2: { x: tgt.cx, y: tgt.cy } };
+    }
+
+    const srcScale = Math.max(Math.abs(dx) / src.hw, Math.abs(dy) / src.hh);
+    const tgtScale = Math.max(
+      Math.abs(dx) / (tgt.hw + 1.5),
+      Math.abs(dy) / (tgt.hh + 1.5)
+    );
+
+    const p1 =
+      srcScale > 1
+        ? { x: src.cx + dx / srcScale, y: src.cy + dy / srcScale }
+        : { x: src.cx, y: src.cy };
+    const p2 =
+      tgtScale > 1
+        ? { x: tgt.cx - dx / tgtScale, y: tgt.cy - dy / tgtScale }
+        : { x: tgt.cx, y: tgt.cy };
+
+    return { p1, p2 };
+  };
+
+  const { drdCanvasWidth, drdCanvasHeight, drdMinimapItems, drdMinimapEdges } = useMemo(() => {
+    let maxX = 820;
+    let maxY = 440;
+    const items: MinimapItem[] = [];
+
+    for (const ds of drdDecisionServices) {
+      const { w, h } = getDrdDimensions('decisionService', ds);
+      maxX = Math.max(maxX, ds.x + w);
+      maxY = Math.max(maxY, ds.y + h);
+      items.push({ x: ds.x, y: ds.y, width: w, height: h, kind: 'container' });
+    }
+    for (const d of drdDecisions) {
+      const { w, h } = getDrdDimensions('decision', d);
+      maxX = Math.max(maxX, d.x + w + (d.annotation ? 190 : 30));
+      maxY = Math.max(maxY, d.y + h);
+      items.push({
+        x: d.x,
+        y: d.y,
+        width: w,
+        height: h,
+        kind: d.decisionKind === 'literalExpression' ? 'expression' : 'decision',
+      });
+    }
+    for (const i of drdInputData) {
+      const { w, h } = getDrdDimensions('inputData', i);
+      maxX = Math.max(maxX, i.x + w + (i.annotation ? 190 : 30));
+      maxY = Math.max(maxY, i.y + h);
+      items.push({ x: i.x, y: i.y, width: w, height: h, kind: 'input' });
+    }
+    for (const k of drdKnowledgeSources) {
+      const { w, h } = getDrdDimensions('knowledgeSource', k);
+      maxX = Math.max(maxX, k.x + w + (k.annotation ? 190 : 30));
+      maxY = Math.max(maxY, k.y + h);
+      items.push({ x: k.x, y: k.y, width: w, height: h, kind: 'node' });
+    }
+    for (const b of drdBkms) {
+      const { w, h } = getDrdDimensions('bkm', b);
+      maxX = Math.max(maxX, b.x + w);
+      maxY = Math.max(maxY, b.y + h);
+      items.push({ x: b.x, y: b.y, width: w, height: h, kind: 'node' });
+    }
+    for (const a of drdAnnotations) {
+      const w = a.width || 160;
+      const h = a.height || 50;
+      maxX = Math.max(maxX, a.x + w);
+      maxY = Math.max(maxY, a.y + h);
+      items.push({ x: a.x, y: a.y, width: w, height: h, kind: 'annotation' });
+    }
+
+    const edges: MinimapEdge[] = [];
+    for (const r of drdRequirements) {
+      for (const wp of r.waypoints || []) {
+        maxX = Math.max(maxX, wp.x + 30);
+        maxY = Math.max(maxY, wp.y + 30);
+      }
+      if (r.waypoints && r.waypoints.length >= 2) {
+        edges.push({
+          points: r.waypoints,
+          dashed: r.kind === 'authorityRequirement' || r.kind === 'knowledgeRequirement',
+        });
+      }
+    }
+    for (const assoc of drdAssociations) {
+      for (const wp of assoc.waypoints || []) {
+        maxX = Math.max(maxX, wp.x + 30);
+        maxY = Math.max(maxY, wp.y + 30);
+      }
+    }
+
+    return {
+      drdCanvasWidth: Math.max(1050, Math.ceil(maxX + 200)),
+      drdCanvasHeight: Math.max(600, Math.ceil(maxY + 180)),
+      drdMinimapItems: items,
+      drdMinimapEdges: edges,
+    };
+  }, [
+    drdDecisionServices,
+    drdDecisions,
+    drdInputData,
+    drdKnowledgeSources,
+    drdBkms,
+    drdAnnotations,
+    drdRequirements,
+    drdAssociations,
+  ]);
+
+  const selectedInputData =
+    drdSelected?.kind === 'inputData'
+      ? dmnModel.inputData.find((i) => i.id === drdSelected.id)
+      : undefined;
+  const selectedKnowledgeSource =
+    drdSelected?.kind === 'knowledgeSource'
+      ? dmnModel.knowledgeSources.find((k) => k.id === drdSelected.id)
+      : undefined;
+  const selectedBkm =
+    drdSelected?.kind === 'bkm'
+      ? (dmnModel.businessKnowledgeModels || []).find((b) => b.id === drdSelected.id)
+      : undefined;
+  const selectedDecisionService =
+    drdSelected?.kind === 'decisionService'
+      ? (dmnModel.decisionServices || []).find((s) => s.id === drdSelected.id)
+      : undefined;
+  const selectedRequirement =
+    drdSelected?.kind === 'requirement'
+      ? dmnModel.requirements.find((r) => r.id === drdSelected.id)
+      : undefined;
+  const selectedAnnotation =
+    drdSelected?.kind === 'annotation'
+      ? (dmnModel.textAnnotations || []).find((a) => a.id === drdSelected.id)
+      : undefined;
+  const selectedAssociation =
+    drdSelected?.kind === 'association'
+      ? (dmnModel.associations || []).find((a) => a.id === drdSelected.id)
+      : undefined;
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-slate-50">
+      {/* Toolbar */}
+      <div className="px-5 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
+                viewMode === 'table'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {isActiveExpression ? (
+                <>
+                  <ExpressionBracesIcon size={13} />
+                  <span>Expression ({'{}'})</span>
+                </>
+              ) : (
+                <>
+                  <DmnTableIcon size={13} />
+                  <span>Decision Table</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('drd')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
+                viewMode === 'drd'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <GitBranch className="w-3.5 h-3.5" />
+              <span>DRD Graph ({drdDecisions.length})</span>
+            </button>
+          </div>
+
+          {viewMode === 'table' && activeDecision && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <select
+                value={activeDecision.id}
+                onChange={(e) => onSelectDecision(e.target.value)}
+                className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 rounded-md bg-white text-slate-900"
+              >
+                {dmnModel.decisions.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.decisionKind === 'literalExpression' ? '{} ' : ''}
+                    {d.name} ({d.decisionKey})
+                  </option>
+                ))}
+              </select>
+
+              {!isActiveExpression && (
+                <>
+                  <select
+                    value={activeDecision.hitPolicy}
+                    onChange={(e) =>
+                      updateDecision(activeDecision.id, (d) => ({
+                        ...d,
+                        hitPolicy: e.target.value as DmnHitPolicy,
+                      }))
+                    }
+                    className="px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white text-slate-700"
+                    title="DMN Hit Policy"
+                  >
+                    {HIT_POLICIES.map((hp) => (
+                      <option key={hp} value={hp}>
+                        Hit: {hp}
+                      </option>
+                    ))}
+                  </select>
+
+                  {activeDecision.hitPolicy === 'COLLECT' && (
+                    <select
+                      value={activeDecision.aggregation || 'NONE'}
+                      onChange={(e) =>
+                        updateDecision(activeDecision.id, (d) => ({
+                          ...d,
+                          aggregation: e.target.value as DmnCollectAggregator,
+                        }))
+                      }
+                      className="px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                    >
+                      <option value="NONE">List</option>
+                      <option value="SUM">SUM</option>
+                      <option value="COUNT">COUNT</option>
+                      <option value="MIN">MIN</option>
+                      <option value="MAX">MAX</option>
+                    </select>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {viewMode === 'drd' && (
+            <div className="flex items-center gap-2">
+              <select
+                value={activeDrdId}
+                onChange={(e) =>
+                  onChangeDmnModel({ ...dmnModel, activeDrdId: e.target.value })
+                }
+                aria-label="Select DRD diagram"
+                className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 rounded-md bg-white text-slate-900"
+              >
+                {drds.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    DRD: {g.name}
+                  </option>
+                ))}
+              </select>
+              {newDrdNaming ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={newDrdNameInput}
+                    onChange={(e) => setNewDrdNameInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleCreateNewDrd();
+                      if (e.key === 'Escape') setNewDrdNaming(false);
+                    }}
+                    placeholder="DRD Name..."
+                    className="px-2 py-1 text-xs border border-slate-200 rounded bg-white w-36"
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCreateNewDrd}
+                    className="px-2 py-1 text-xs font-semibold text-white bg-blue-600 rounded cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewDrdNameInput(`DRD Diagram ${drds.length + 1}`);
+                    setNewDrdNaming(true);
+                  }}
+                  className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>New DRD</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {viewMode === 'table' ? (
+          isActiveExpression ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={addInputColumn}
+                className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Input Parameter</span>
+              </button>
+              <button
+                type="button"
+                onClick={addOutputColumn}
+                className="px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Output Parameter</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={addInputColumn}
+                className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Input Column</span>
+              </button>
+              <button
+                type="button"
+                onClick={addOutputColumn}
+                className="px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Output Column</span>
+              </button>
+              <button
+                type="button"
+                onClick={addRuleRow}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Rule</span>
+              </button>
+            </div>
+          )
+        ) : (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (connectingFrom) {
+                  setConnectingFrom(null);
+                } else if (
+                  drdSelected &&
+                  (drdSelected.kind === 'decision' ||
+                    drdSelected.kind === 'inputData' ||
+                    drdSelected.kind === 'knowledgeSource')
+                ) {
+                  setConnectingFrom({ kind: drdSelected.kind, id: drdSelected.id });
+                }
+              }}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                connectingFrom
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>
+                {connectingFrom ? 'Click Target Decision...' : 'Connect Dependency'}
+              </span>
+            </button>
+            <div className="flex items-center border border-slate-200 rounded-md overflow-hidden bg-slate-50">
+              <button
+                type="button"
+                onClick={() => scaleDrdLayout(1 / 1.16)}
+                title="Shrink DRD rectangles and spacing proportionally"
+                className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span>Smaller</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => scaleDrdLayout(1.16)}
+                title="Enlarge DRD rectangles and spacing proportionally without overlaps"
+                className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 border-l border-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>Larger</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Main Area */}
+      {viewMode === 'table' && activeDecision ? (
+        isActiveExpression ? (
+          /* FEEL Expression Editor View */
+          <div className="flex-1 overflow-auto p-5 space-y-4">
+            {/* Expression Metadata Strip */}
+            <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-end gap-4">
+              <div className="flex-1 min-w-[200px]">
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Expression Name
+                </label>
+                <input
+                  type="text"
+                  value={activeDecision.name}
+                  onFocus={() => {
+                    if (!activeDecision.decisionKey.trim()) {
+                      autoIdSessionRef.current = `decision:${activeDecision.id}`;
+                    }
+                  }}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    const sessionKey = `decision:${activeDecision.id}`;
+                    const shouldGen =
+                      autoIdSessionRef.current === sessionKey ||
+                      !activeDecision.decisionKey.trim();
+                    if (shouldGen) autoIdSessionRef.current = sessionKey;
+                    const siblingIds = dmnModel.decisions
+                      .filter((d) => d.id !== activeDecision.id)
+                      .map((d) => d.decisionKey);
+                    updateDecision(activeDecision.id, (d) => ({
+                      ...d,
+                      name: nextName,
+                      ...(shouldGen
+                        ? {
+                            decisionKey: generatePrefixedId(
+                              'Expression',
+                              nextName,
+                              siblingIds
+                            ),
+                          }
+                        : {}),
+                    }));
+                  }}
+                  onBlur={() => {
+                    autoIdSessionRef.current = null;
+                  }}
+                  className="w-full px-2.5 py-1.5 text-sm font-semibold text-slate-900 border border-slate-200 rounded-md"
+                />
+              </div>
+              <div className="w-64">
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Expression ID (decisionRef)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={activeDecision.decisionKey}
+                    onFocus={() => {
+                      focusBaselineRef.current[`deckey:${activeDecision.id}`] =
+                        activeDecision.decisionKey;
+                    }}
+                    onChange={(e) => {
+                      autoIdSessionRef.current = null;
+                      updateDecision(activeDecision.id, (d) => ({
+                        ...d,
+                        decisionKey: e.target.value,
+                      }));
+                    }}
+                    onBlur={() => {
+                      const baseline =
+                        focusBaselineRef.current[`deckey:${activeDecision.id}`];
+                      delete focusBaselineRef.current[`deckey:${activeDecision.id}`];
+                      if (baseline && baseline !== activeDecision.decisionKey) {
+                        triggerRenameCheck(
+                          'decisionKey',
+                          baseline,
+                          activeDecision.decisionKey,
+                          activeDecision.name,
+                          () =>
+                            updateDecision(activeDecision.id, (d) => ({
+                              ...d,
+                              decisionKey: baseline,
+                            }))
+                        );
+                      }
+                    }}
+                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono text-slate-900 border border-slate-200 rounded-md"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const oldKey = activeDecision.decisionKey;
+                      const siblingIds = dmnModel.decisions
+                        .filter((d) => d.id !== activeDecision.id)
+                        .map((d) => d.decisionKey);
+                      const nextKey = generatePrefixedId(
+                        'Expression',
+                        activeDecision.name || 'Expression',
+                        siblingIds
+                      );
+                      if (nextKey === oldKey) return;
+                      updateDecision(activeDecision.id, (d) => ({
+                        ...d,
+                        decisionKey: nextKey,
+                      }));
+                      triggerRenameCheck(
+                        'decisionKey',
+                        oldKey,
+                        nextKey,
+                        activeDecision.name,
+                        () =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            decisionKey: oldKey,
+                          }))
+                      );
+                    }}
+                    title="Auto-generate Expression ID"
+                    aria-label="Auto-generate Expression ID"
+                    className="p-1.5 text-slate-600 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 border border-slate-200 rounded-md cursor-pointer shrink-0"
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="w-48">
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  resultVariable
+                </label>
+                <input
+                  type="text"
+                  value={activeDecision.resultVariable || ''}
+                  onChange={(e) =>
+                    updateDecision(activeDecision.id, (d) => ({
+                      ...d,
+                      resultVariable: e.target.value,
+                    }))
+                  }
+                  placeholder="expressionResult"
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                />
+              </div>
+            </div>
+
+            {/* Two-column Parameter Picker + FEEL Editor */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Left 5 cols: Input & Output Parameter Lists (Click to insert) */}
+              <div className="lg:col-span-5 space-y-4">
+                {/* Input Parameters */}
+                <div className="bg-white border border-blue-200 rounded-lg overflow-hidden">
+                  <div className="px-4 py-2.5 bg-blue-50/80 border-b border-blue-200 flex items-center justify-between">
+                    <div>
+                      <h4 className="text-xs font-bold text-blue-900">
+                        Input Parameters ({activeDecision.inputs.length})
+                      </h4>
+                      <p className="text-[10px] text-blue-700">
+                        Click a parameter chip below to insert its reference at the cursor
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={addInputColumn}
+                      className="px-2.5 py-1 text-[11px] font-semibold text-blue-700 bg-white hover:bg-blue-100 border border-blue-200 rounded flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add Input</span>
+                    </button>
+                  </div>
+                  <div className="p-3 space-y-2.5">
+                    {activeDecision.inputs.length === 0 ? (
+                      <p className="text-xs text-slate-500 text-center py-2">
+                        No inputs added yet. Click "+ Add Input" or connect an Input Data node on DRD.
+                      </p>
+                    ) : (
+                      activeDecision.inputs.map((col) => {
+                        const token = col.schemaPath || col.inputVariable;
+                        return (
+                          <div
+                            key={col.id}
+                            className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => insertTokenIntoExpression(token)}
+                                title={`Insert "${token}" into FEEL expression at cursor`}
+                                className="px-2 py-0.5 text-[11px] font-mono font-semibold text-blue-800 bg-blue-100/80 hover:bg-blue-200 border border-blue-300 rounded cursor-pointer truncate max-w-[230px]"
+                              >
+                                + Insert: {token || '(unbound)'}
+                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditParamModal('input', col.id)}
+                                  title="Edit Parameter Properties"
+                                  aria-label="Edit Input Parameter Properties"
+                                  className="p-1 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded cursor-pointer"
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateDecision(activeDecision.id, (d) => ({
+                                      ...d,
+                                      inputs: d.inputs.filter((c) => c.id !== col.id),
+                                    }))
+                                  }
+                                  className="p-1 text-slate-400 hover:text-red-600 rounded cursor-pointer"
+                                  aria-label="Remove input parameter"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <VariablePicker
+                              value={col.schemaPath}
+                              variables={schemaVariables}
+                              databaseSources={databaseSources}
+                              decisions={dmnModel.decisions}
+                              onSelect={(path, v) => handleBindInputColumn(col.id, path, v)}
+                              onCreateVariable={(newVar) => {
+                                onCreateVariable(newVar);
+                                handleBindInputColumn(col.id, newVar.path, {
+                                  path: newVar.path,
+                                  friendlyName: newVar.friendlyName,
+                                  field: {
+                                    id: 'tmp',
+                                    name: newVar.path.split('.').pop() || newVar.path,
+                                    friendlyName: newVar.friendlyName,
+                                    type: newVar.type,
+                                    sourceKind: newVar.sourceKind,
+                                    required: true,
+                                    enumValues: newVar.enumValues,
+                                  },
+                                  type: newVar.type,
+                                  camundaType: toCamundaTypeRef(newVar.type),
+                                  sourceKind: newVar.sourceKind,
+                                  sourceLabel: newVar.sourceKind,
+                                  enumValues: newVar.enumValues,
+                                  required: true,
+                                });
+                              }}
+                              compact
+                            />
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Output Parameters */}
+                <div className="bg-white border border-emerald-200 rounded-lg overflow-hidden">
+                  <div className="px-4 py-2.5 bg-emerald-50/80 border-b border-emerald-200 flex items-center justify-between">
+                    <div>
+                      <h4 className="text-xs font-bold text-emerald-900">
+                        Output Parameters ({activeDecision.outputs.length})
+                      </h4>
+                      <p className="text-[10px] text-emerald-700">
+                        Click a parameter chip to insert its reference into the expression
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={addOutputColumn}
+                      className="px-2.5 py-1 text-[11px] font-semibold text-emerald-700 bg-white hover:bg-emerald-100 border border-emerald-200 rounded flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add Output</span>
+                    </button>
+                  </div>
+                  <div className="p-3 space-y-2.5">
+                    {activeDecision.outputs.map((col) => {
+                      const token = col.schemaPath || col.name;
+                      return (
+                        <div
+                          key={col.id}
+                          className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => insertTokenIntoExpression(token)}
+                              title={`Insert "${token}" into FEEL expression at cursor`}
+                              className="px-2 py-0.5 text-[11px] font-mono font-semibold text-emerald-800 bg-emerald-100/80 hover:bg-emerald-200 border border-emerald-300 rounded cursor-pointer truncate max-w-[230px]"
+                            >
+                              + Insert: {token}
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => openEditParamModal('output', col.id)}
+                                title="Edit Parameter Properties"
+                                aria-label="Edit Output Parameter Properties"
+                                className="p-1 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 rounded cursor-pointer"
+                              >
+                                <SlidersHorizontal className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={activeDecision.outputs.length <= 1}
+                                onClick={() => {
+                                  const nextDec: DmnDecisionTable = {
+                                    ...activeDecision,
+                                    outputs: activeDecision.outputs.filter(
+                                      (c) => c.id !== col.id
+                                    ),
+                                  };
+                                  const { schema: nextSchema, decision: synced } =
+                                    syncDecisionOutputObject(schema, nextDec);
+                                  onChangeDmnAndSchema(
+                                    {
+                                      ...dmnModel,
+                                      decisions: dmnModel.decisions.map((d) =>
+                                        d.id === activeDecision.id ? synced : d
+                                      ),
+                                    },
+                                    nextSchema
+                                  );
+                                }}
+                                className="p-1 text-slate-400 hover:text-red-600 rounded cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                                aria-label="Remove output parameter"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-600 px-1">
+                            <span className="font-medium truncate">
+                              {col.label || col.name}
+                            </span>
+                            <span className="font-mono text-slate-400">
+                              {col.typeRef}
+                              {col.allowedValues ? ` (${col.allowedValues.length})` : ''}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Right 7 cols: FEEL Formula Editor & Live Preview */}
+              <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-4 flex flex-col space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                      <ExpressionBracesIcon size={14} />
+                      <span>FEEL Literal Expression</span>
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      Click any Input or Output parameter on the left to insert it at your cursor position.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Quick FEEL snippets */}
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: 'if ... then ... else', snippet: 'if condition then val1 else val2' },
+                    { label: 'round(x, 2)', snippet: 'round(value, 2)' },
+                    { label: 'sum(...)', snippet: 'sum(a, b)' },
+                    { label: 'min(...)', snippet: 'min(a, b)' },
+                    { label: 'max(...)', snippet: 'max(a, b)' },
+                    { label: 'and', snippet: ' and ' },
+                    { label: 'or', snippet: ' or ' },
+                    { label: '=', snippet: ' = ' },
+                    { label: '>=', snippet: ' >= ' },
+                  ].map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => insertTokenIntoExpression(chip.snippet)}
+                      className="px-2 py-1 text-[11px] font-mono text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded cursor-pointer"
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+
+                <textarea
+                  ref={exprTextareaRef}
+                  rows={8}
+                  value={activeDecision.expressionText || ''}
+                  onChange={(e) =>
+                    updateDecision(activeDecision.id, (d) => ({
+                      ...d,
+                      expressionText: e.target.value,
+                    }))
+                  }
+                  spellCheck={false}
+                  placeholder="e.g. round(loan.requestedAmount * 0.015, 2)"
+                  className="w-full p-3.5 font-mono text-xs leading-relaxed text-slate-900 bg-slate-50/60 border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-violet-600 focus:bg-white"
+                />
+
+                {feelPreview && (
+                  <div
+                    className={`p-3 rounded-md text-xs flex items-start gap-2 border ${
+                      feelPreview.ok
+                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                        : 'bg-red-50 border-red-200 text-red-700'
+                    }`}
+                  >
+                    {feelPreview.ok ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      {feelPreview.ok ? (
+                        feelPreview.empty ? (
+                          <span className="text-slate-600">
+                            Enter a FEEL expression to evaluate against your Schema default payload.
+                          </span>
+                        ) : (
+                          <div>
+                            <span className="font-semibold">FEEL Preview Result: </span>
+                            <code className="font-mono text-slate-900">
+                              {JSON.stringify(feelPreview.value)}
+                            </code>
+                          </div>
+                        )
+                      ) : (
+                        <div>
+                          <span className="font-semibold">FEEL Syntax Error: </span>
+                          <span>{feelPreview.error}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          /* DMN Decision Table View */
+          <div className="flex-1 overflow-auto p-5">
+            {/* Decision Metadata Strip */}
+            <div className="bg-white border border-slate-200 rounded-lg p-4 mb-4 flex flex-wrap items-end gap-4">
+              <div className="flex-1 min-w-[200px]">
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Decision Name
+                </label>
+                <input
+                  type="text"
+                  value={activeDecision.name}
+                  onFocus={() => {
+                    if (!activeDecision.decisionKey.trim()) {
+                      autoIdSessionRef.current = `decision:${activeDecision.id}`;
+                    }
+                  }}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    const sessionKey = `decision:${activeDecision.id}`;
+                    const shouldGen =
+                      autoIdSessionRef.current === sessionKey ||
+                      !activeDecision.decisionKey.trim();
+                    if (shouldGen) autoIdSessionRef.current = sessionKey;
+                    const siblingIds = dmnModel.decisions
+                      .filter((d) => d.id !== activeDecision.id)
+                      .map((d) => d.decisionKey);
+                    updateDecision(activeDecision.id, (d) => ({
+                      ...d,
+                      name: nextName,
+                      ...(shouldGen
+                        ? {
+                            decisionKey: generatePrefixedId(
+                              'Decision',
+                              nextName,
+                              siblingIds
+                            ),
+                          }
+                        : {}),
+                    }));
+                  }}
+                  onBlur={() => {
+                    autoIdSessionRef.current = null;
+                    if (!activeDecision.decisionKey.trim() && activeDecision.name.trim()) {
+                      const siblingIds = dmnModel.decisions
+                        .filter((d) => d.id !== activeDecision.id)
+                        .map((d) => d.decisionKey);
+                      updateDecision(activeDecision.id, (d) => ({
+                        ...d,
+                        decisionKey: generatePrefixedId(
+                          'Decision',
+                          activeDecision.name,
+                          siblingIds
+                        ),
+                      }));
+                    }
+                  }}
+                  className="w-full px-2.5 py-1.5 text-sm font-semibold text-slate-900 border border-slate-200 rounded-md"
+                />
+              </div>
+              <div className="w-64">
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Decision ID (decisionRef)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={activeDecision.decisionKey}
+                    onFocus={() => {
+                      focusBaselineRef.current[`deckey:${activeDecision.id}`] =
+                        activeDecision.decisionKey;
+                    }}
+                    onChange={(e) => {
+                      autoIdSessionRef.current = null;
+                      updateDecision(activeDecision.id, (d) => ({
+                        ...d,
+                        decisionKey: e.target.value,
+                      }));
+                    }}
+                    onBlur={() => {
+                      const baseline =
+                        focusBaselineRef.current[`deckey:${activeDecision.id}`];
+                      delete focusBaselineRef.current[`deckey:${activeDecision.id}`];
+                      if (baseline && baseline !== activeDecision.decisionKey) {
+                        triggerRenameCheck(
+                          'decisionKey',
+                          baseline,
+                          activeDecision.decisionKey,
+                          activeDecision.name,
+                          () =>
+                            updateDecision(activeDecision.id, (d) => ({
+                              ...d,
+                              decisionKey: baseline,
+                            }))
+                        );
+                      }
+                    }}
+                    placeholder="Auto-generated from name when empty"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono text-slate-900 border border-slate-200 rounded-md"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const oldKey = activeDecision.decisionKey;
+                      const siblingIds = dmnModel.decisions
+                        .filter((d) => d.id !== activeDecision.id)
+                        .map((d) => d.decisionKey);
+                      const nextKey = generatePrefixedId(
+                        'Decision',
+                        activeDecision.name || 'Decision',
+                        siblingIds
+                      );
+                      if (nextKey === oldKey) return;
+                      updateDecision(activeDecision.id, (d) => ({
+                        ...d,
+                        decisionKey: nextKey,
+                      }));
+                      triggerRenameCheck(
+                        'decisionKey',
+                        oldKey,
+                        nextKey,
+                        activeDecision.name,
+                        () =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            decisionKey: oldKey,
+                          }))
+                      );
+                    }}
+                    title="Auto-generate Decision ID"
+                    aria-label="Auto-generate Decision ID"
+                    className="p-1.5 text-slate-600 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 border border-slate-200 rounded-md cursor-pointer shrink-0"
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Decision Table Grid */}
+            <div className="bg-white border border-slate-300 rounded-lg overflow-x-auto">
+              <table className="w-full border-collapse text-xs">
+                <thead>
+                  <tr className="border-b-2 border-slate-400">
+                    <th className="w-16 px-3 py-2 text-left font-semibold text-slate-700 bg-slate-100 border-r-2 border-slate-400">
+                      #
+                    </th>
+                    {activeDecision.inputs.map((col, colIdx) => {
+                      const boundVar = varByPath.get(col.schemaPath);
+                      const isLastInput = colIdx === activeDecision.inputs.length - 1;
+                      return (
+                        <th
+                          key={col.id}
+                          className={`min-w-[235px] p-0 text-left align-top bg-blue-100/80 ${
+                            isLastInput
+                              ? 'border-r-4 border-slate-500'
+                              : 'border-r border-blue-200'
+                          }`}
+                        >
+                          <div className="flex items-stretch h-full">
+                            <div className="flex-1 min-w-0 p-2.5">
+                              <div className="flex items-center justify-between gap-1.5 mb-1.5">
+                                <span className="text-[11px] font-bold text-blue-900 truncate">
+                                  INPUT · {col.typeRef}
+                                  {col.requiredDecisionId ? ' · Chained DMN' : ''}
+                                  {col.sourceKind === 'database' ? ' · DB' : ''}
+                                </span>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditParamModal('input', col.id)}
+                                    title="Edit parameter properties & enum options"
+                                    aria-label="Edit input parameter properties"
+                                    className="p-1 text-blue-700 hover:text-blue-950 hover:bg-blue-200/70 rounded cursor-pointer"
+                                  >
+                                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={activeDecision.inputs.length <= 1}
+                                    onClick={() =>
+                                      updateDecision(activeDecision.id, (d) => ({
+                                        ...d,
+                                        inputs: d.inputs.filter((c) => c.id !== col.id),
+                                      }))
+                                    }
+                                    className="text-blue-500 hover:text-red-600 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:text-blue-500"
+                                    title={
+                                      activeDecision.inputs.length <= 1
+                                        ? 'At least one input column is required'
+                                        : 'Remove input column'
+                                    }
+                                    aria-label="Remove input column"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                              <VariablePicker
+                                value={col.schemaPath}
+                                variables={schemaVariables}
+                                databaseSources={databaseSources}
+                                decisions={dmnModel.decisions}
+                                onSelect={(path, v) => handleBindInputColumn(col.id, path, v)}
+                                onCreateVariable={(newVar) => {
+                                  onCreateVariable(newVar);
+                                  const fakeVar: FlattenedSchemaVariable = {
+                                    path: newVar.path,
+                                    friendlyName: newVar.friendlyName,
+                                    field: {
+                                      id: 'tmp',
+                                      name: newVar.path.split('.').pop() || newVar.path,
+                                      friendlyName: newVar.friendlyName,
+                                      type: newVar.type,
+                                      sourceKind: newVar.sourceKind,
+                                      required: true,
+                                      enumValues: newVar.enumValues,
+                                    },
+                                    type: newVar.type,
+                                    camundaType: toCamundaTypeRef(newVar.type),
+                                    sourceKind: newVar.sourceKind,
+                                    sourceLabel: newVar.sourceKind,
+                                    enumValues: newVar.enumValues,
+                                    required: true,
+                                  };
+                                  handleBindInputColumn(col.id, newVar.path, fakeVar);
+                                }}
+                                compact
+                              />
+                              {boundVar?.enumValues && (
+                                <p className="mt-1 text-[10px] font-mono text-blue-800/80 truncate">
+                                  Allowed: {boundVar.enumValues.join(' | ')}
+                                </p>
+                              )}
+                            </div>
+                            {isLastInput && (
+                              <button
+                                type="button"
+                                onClick={addInputColumn}
+                                title="Add input column"
+                                aria-label="Add input column"
+                                className="w-7 shrink-0 border-l border-blue-300 bg-blue-200/75 hover:bg-blue-200 text-blue-900 flex items-center justify-center cursor-pointer transition-colors"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </th>
+                      );
+                    })}
+
+                    {activeDecision.outputs.map((col, colIdx) => {
+                      const boundVar = varByPath.get(col.schemaPath);
+                      const isLastOutput = colIdx === activeDecision.outputs.length - 1;
+                      return (
+                        <th
+                          key={col.id}
+                          className={`min-w-[235px] p-0 text-left align-top bg-emerald-100/80 ${
+                            isLastOutput
+                              ? 'border-r-4 border-slate-500'
+                              : 'border-r border-emerald-200'
+                          }`}
+                        >
+                          <div className="flex items-stretch h-full">
+                            <div className="flex-1 min-w-0 p-2.5">
+                              <div className="flex items-center justify-between gap-1.5 mb-1.5">
+                                <span className="text-[11px] font-bold text-emerald-900 truncate">
+                                  OUTPUT · {col.typeRef}
+                                </span>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditParamModal('output', col.id)}
+                                    title="Edit parameter properties & enum options"
+                                    aria-label="Edit output parameter properties"
+                                    className="p-1 text-emerald-700 hover:text-emerald-950 hover:bg-emerald-200/70 rounded cursor-pointer"
+                                  >
+                                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={activeDecision.outputs.length <= 1}
+                                    onClick={() => {
+                                      const nextDec: DmnDecisionTable = {
+                                        ...activeDecision,
+                                        outputs: activeDecision.outputs.filter(
+                                          (c) => c.id !== col.id
+                                        ),
+                                      };
+                                      const { schema: nextSchema, decision: synced } =
+                                        syncDecisionOutputObject(schema, nextDec);
+                                      onChangeDmnAndSchema(
+                                        {
+                                          ...dmnModel,
+                                          decisions: dmnModel.decisions.map((d) =>
+                                            d.id === activeDecision.id ? synced : d
+                                          ),
+                                        },
+                                        nextSchema
+                                      );
+                                    }}
+                                    className="text-emerald-600 hover:text-red-600 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:text-emerald-600"
+                                    title={
+                                      activeDecision.outputs.length <= 1
+                                        ? 'At least one output column is required'
+                                        : 'Remove output column'
+                                    }
+                                    aria-label="Remove output column"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                              <VariablePicker
+                                value={col.schemaPath}
+                                variables={schemaVariables}
+                                databaseSources={databaseSources}
+                                decisions={dmnModel.decisions}
+                                allowCreateDmnOutput
+                                onSelect={(path, v) => handleBindOutputColumn(col.id, path, v)}
+                                onCreateVariable={(newVar) => {
+                                  onCreateVariable({
+                                    ...newVar,
+                                    sourceKind: 'dmnOutput',
+                                    sourceRef: activeDecision.id,
+                                  });
+                                  const fakeVar: FlattenedSchemaVariable = {
+                                    path: newVar.path,
+                                    friendlyName: newVar.friendlyName,
+                                    field: {
+                                      id: 'tmp',
+                                      name: newVar.path.split('.').pop() || newVar.path,
+                                      friendlyName: newVar.friendlyName,
+                                      type: newVar.type,
+                                      sourceKind: 'dmnOutput',
+                                      required: false,
+                                      enumValues: newVar.enumValues,
+                                    },
+                                    type: newVar.type,
+                                    camundaType: toCamundaTypeRef(newVar.type),
+                                    sourceKind: 'dmnOutput',
+                                    sourceLabel: 'DMN Output',
+                                    enumValues: newVar.enumValues,
+                                    required: false,
+                                  };
+                                  handleBindOutputColumn(col.id, newVar.path, fakeVar);
+                                }}
+                                compact
+                              />
+                              {(boundVar?.enumValues || col.allowedValues) && (
+                                <p className="mt-1 text-[10px] font-mono text-emerald-800/80 truncate">
+                                  Enum: {(boundVar?.enumValues || col.allowedValues || []).join(' | ')}
+                                </p>
+                              )}
+                            </div>
+                            {isLastOutput && (
+                              <button
+                                type="button"
+                                onClick={addOutputColumn}
+                                title="Add output column"
+                                aria-label="Add output column"
+                                className="w-7 shrink-0 border-l border-emerald-300 bg-emerald-200/75 hover:bg-emerald-200 text-emerald-900 flex items-center justify-center cursor-pointer transition-colors"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </th>
+                      );
+                    })}
+
+                    <th className="min-w-[160px] px-3 py-2 text-left font-bold text-amber-900 bg-amber-100/75 border-r border-amber-200">
+                      Annotation
+                    </th>
+                    <th className="w-16 px-2 py-2 bg-amber-100/75" />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {activeDecision.rules.map((rule, rowIdx) => {
+                    const dragFromIdx = draggingRuleId
+                      ? activeDecision.rules.findIndex((r) => r.id === draggingRuleId)
+                      : -1;
+                    const isDraggingRow = draggingRuleId === rule.id;
+                    const isDropTarget =
+                      Boolean(draggingRuleId) &&
+                      dragOverRuleId === rule.id &&
+                      draggingRuleId !== rule.id;
+                    const dropIndicatorClass = isDropTarget
+                      ? dragFromIdx < rowIdx
+                        ? 'shadow-[inset_0_-2px_0_0_#2563eb]'
+                        : 'shadow-[inset_0_2px_0_0_#2563eb]'
+                      : '';
+
+                    return (
+                      <tr
+                        key={rule.id}
+                        onMouseEnter={() => {
+                          if (draggingRuleId) setDragOverRuleId(rule.id);
+                        }}
+                        onMouseMove={() => {
+                          if (draggingRuleId && dragOverRuleId !== rule.id) {
+                            setDragOverRuleId(rule.id);
+                          }
+                        }}
+                        className={`transition-colors ${
+                          isDraggingRow ? 'opacity-60' : ''
+                        } ${dropIndicatorClass}`}
+                      >
+                        <td className="px-2 py-2 font-mono text-slate-600 font-semibold tabular-nums bg-slate-50 border-r-2 border-slate-400 select-none">
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                setDraggingRuleId(rule.id);
+                                setDragOverRuleId(rule.id);
+                              }}
+                              className="p-0.5 text-slate-400 hover:text-slate-700 cursor-grab active:cursor-grabbing rounded hover:bg-slate-200/70"
+                              title="Drag to reorder rule"
+                              aria-label={`Reorder rule ${rowIdx + 1}`}
+                            >
+                              <GripVertical className="w-3.5 h-3.5" />
+                            </button>
+                            <span>{rowIdx + 1}</span>
+                          </div>
+                        </td>
+                        {activeDecision.inputs.map((col, colIdx) => {
+                          const schemaVar = varByPath.get(col.schemaPath);
+                          const cellVal = rule.inputEntries[col.id] ?? '';
+                          const check = validateUnaryTest(
+                            cellVal,
+                            col.typeRef,
+                            schemaVar?.enumValues
+                          );
+                          const isLastInput = colIdx === activeDecision.inputs.length - 1;
+                          return (
+                            <td
+                              key={col.id}
+                              className={`p-1.5 align-top ${
+                                isLastInput
+                                  ? 'border-r-4 border-slate-500'
+                                  : 'border-r border-blue-200'
+                              } ${!check.valid ? 'bg-red-100/80' : 'bg-blue-50/55 hover:bg-blue-50'}`}
+                            >
+                              <input
+                                type="text"
+                                value={cellVal}
+                                placeholder="-"
+                                onChange={(e) =>
+                                  updateDecision(activeDecision.id, (d) => ({
+                                    ...d,
+                                    rules: d.rules.map((r) =>
+                                      r.id === rule.id
+                                        ? {
+                                            ...r,
+                                            inputEntries: {
+                                              ...r.inputEntries,
+                                              [col.id]: e.target.value,
+                                            },
+                                          }
+                                        : r
+                                    ),
+                                  }))
+                                }
+                                className={`w-full px-2 py-1.5 font-mono text-xs rounded border focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white ${
+                                  check.valid
+                                    ? 'border-transparent hover:border-blue-200 bg-transparent text-slate-900'
+                                    : 'border-red-400 bg-white text-red-700'
+                                }`}
+                              />
+                              {schemaVar?.enumValues && (
+                                <div className="mt-1 flex flex-wrap gap-1 px-1">
+                                  {schemaVar.enumValues.map((opt) => (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      onClick={() =>
+                                        updateDecision(activeDecision.id, (d) => ({
+                                          ...d,
+                                          rules: d.rules.map((r) =>
+                                            r.id === rule.id
+                                              ? {
+                                                  ...r,
+                                                  inputEntries: {
+                                                    ...r.inputEntries,
+                                                    [col.id]: `"${opt}"`,
+                                                  },
+                                                }
+                                              : r
+                                          ),
+                                        }))
+                                      }
+                                      className="text-[10px] font-mono text-blue-700/80 hover:text-blue-700 cursor-pointer underline decoration-blue-200"
+                                    >
+                                      {opt}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                              {!check.valid && (
+                                <p className="mt-1 px-1 text-[10px] text-red-700 flex items-start gap-1">
+                                  <AlertCircle className="w-3 h-3 shrink-0 mt-0.5" />
+                                  <span>{check.error}</span>
+                                </p>
+                              )}
+                            </td>
+                          );
+                        })}
+
+                        {activeDecision.outputs.map((col, colIdx) => {
+                          const schemaVar = varByPath.get(col.schemaPath);
+                          const enumOpts = schemaVar?.enumValues || col.allowedValues;
+                          const cellVal = rule.outputEntries[col.id] ?? '';
+                          const isLastOutput = colIdx === activeDecision.outputs.length - 1;
+                          return (
+                            <td
+                              key={col.id}
+                              className={`p-1.5 align-top bg-emerald-50/55 hover:bg-emerald-50 ${
+                                isLastOutput
+                                  ? 'border-r-4 border-slate-500'
+                                  : 'border-r border-emerald-200'
+                              }`}
+                            >
+                              {enumOpts && enumOpts.length > 0 ? (
+                                <select
+                                  value={cellVal.replace(/^["']|["']$/g, '')}
+                                  onChange={(e) =>
+                                    updateDecision(activeDecision.id, (d) => ({
+                                      ...d,
+                                      rules: d.rules.map((r) =>
+                                        r.id === rule.id
+                                          ? {
+                                              ...r,
+                                              outputEntries: {
+                                                ...r.outputEntries,
+                                                [col.id]: `"${e.target.value}"`,
+                                              },
+                                            }
+                                          : r
+                                      ),
+                                    }))
+                                  }
+                                  className="w-full px-2 py-1.5 font-mono text-xs bg-white border border-emerald-200 rounded focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                                >
+                                  <option value="">Select enum...</option>
+                                  {enumOpts.map((opt) => (
+                                    <option key={opt} value={opt}>
+                                      "{opt}"
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <input
+                                  type="text"
+                                  value={cellVal}
+                                  placeholder="Value..."
+                                  onChange={(e) =>
+                                    updateDecision(activeDecision.id, (d) => ({
+                                      ...d,
+                                      rules: d.rules.map((r) =>
+                                        r.id === rule.id
+                                          ? {
+                                              ...r,
+                                              outputEntries: {
+                                                ...r.outputEntries,
+                                                [col.id]: e.target.value,
+                                              },
+                                            }
+                                          : r
+                                      ),
+                                    }))
+                                  }
+                                  className="w-full px-2 py-1.5 font-mono text-xs text-slate-900 bg-transparent border border-transparent hover:border-emerald-200 rounded focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
+                                />
+                              )}
+                            </td>
+                          );
+                        })}
+
+                        <td className="p-1.5 bg-amber-50/45 hover:bg-amber-50 border-r border-amber-200">
+                          <input
+                            type="text"
+                            value={rule.annotation || ''}
+                            onChange={(e) =>
+                              updateDecision(activeDecision.id, (d) => ({
+                                ...d,
+                                rules: d.rules.map((r) =>
+                                  r.id === rule.id ? { ...r, annotation: e.target.value } : r
+                                ),
+                              }))
+                            }
+                            placeholder="Rule note..."
+                            className="w-full px-2 py-1.5 text-xs text-slate-800 bg-transparent border border-transparent hover:border-amber-200 rounded focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                          />
+                        </td>
+                        <td className="p-1.5 text-center bg-amber-50/45">
+                          <div className="flex items-center justify-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => duplicateRuleRow(rule.id)}
+                              className="p-1 text-slate-400 hover:text-blue-600 cursor-pointer rounded hover:bg-blue-50"
+                              title="Duplicate rule"
+                              aria-label={`Duplicate rule ${rowIdx + 1}`}
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={activeDecision.rules.length <= 1}
+                              onClick={() =>
+                                updateDecision(activeDecision.id, (d) => ({
+                                  ...d,
+                                  rules: d.rules.filter((r) => r.id !== rule.id),
+                                }))
+                              }
+                              className="p-1 text-slate-400 hover:text-red-600 cursor-pointer rounded hover:bg-red-50 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-400"
+                              title={
+                                activeDecision.rules.length <= 1
+                                  ? 'At least one rule is required'
+                                  : 'Delete rule'
+                              }
+                              aria-label={`Delete rule ${rowIdx + 1}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  <tr className="border-t border-slate-200 bg-slate-50/50 hover:bg-blue-50/50 transition-colors">
+                    <td
+                      colSpan={
+                        activeDecision.inputs.length + activeDecision.outputs.length + 3
+                      }
+                      className="p-0"
+                    >
+                      <button
+                        type="button"
+                        onClick={addRuleRow}
+                        className="w-full px-3 py-2 text-xs font-medium text-slate-600 hover:text-blue-700 flex items-center gap-1.5 cursor-pointer"
+                        aria-label="Add rule"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Rule</span>
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )
+      ) : (
+        /* DRD Graph View + Inspector */
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          <div className="flex-1 relative min-h-0 flex overflow-hidden">
+            <div
+              ref={drdScrollRef}
+              className="flex-1 relative canvas-dot-grid overflow-auto"
+              onDragOver={handleDrdDragOver}
+              onDragLeave={() => setDrdDropHint(null)}
+              onDrop={handleDrdDrop}
+              onClick={() => {
+                if (didDragRef.current) {
+                  didDragRef.current = false;
+                  return;
+                }
+                setDrdSelected(null);
+                setConnectingFrom(null);
+                setEditingDrdAnnotationKey(null);
+              }}
+            >
+              {drdDropHint && (
+                <div className="pointer-events-none fixed top-20 left-1/2 -translate-x-1/2 z-30 bg-blue-600 text-white px-3.5 py-1.5 rounded-md shadow-md text-xs font-medium">
+                  {drdDropHint}
+                </div>
+              )}
+              <div
+                className="relative"
+                style={{ width: drdCanvasWidth, height: drdCanvasHeight }}
+              >
+                <svg
+                  ref={svgRef}
+                  width={drdCanvasWidth}
+                  height={drdCanvasHeight}
+                  className="block"
+                  onMouseDown={() => {
+                    didDragRef.current = false;
+                  }}
+                  onMouseMove={handleSvgMouseMove}
+                  onMouseUp={() => setDraggingNode(null)}
+                  onMouseLeave={() => setDraggingNode(null)}
+                >
+                  <defs>
+                    <marker
+                      id="drd-arrow"
+                      viewBox="0 0 10 10"
+                      refX="9"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155" />
+                    </marker>
+                    <marker
+                      id="drd-arrow-auth"
+                      viewBox="0 0 10 10"
+                      refX="9"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path
+                        d="M 1 1 L 9 5 L 1 9"
+                        fill="none"
+                        stroke="#64748b"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </marker>
+                    <marker
+                      id="drd-arrow-know"
+                      viewBox="0 0 10 10"
+                      refX="9"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path
+                        d="M 1 1 L 9 5 L 1 9"
+                        fill="none"
+                        stroke="#0f766e"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </marker>
+                    <marker
+                      id="drd-arrow-active"
+                      viewBox="0 0 10 10"
+                      refX="9"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb" />
+                    </marker>
+                  </defs>
+
+                  {/* Decision Service Containers */}
+                  {drdDecisionServices.map((ds) => {
+                    const { w, h } = getDrdDimensions('decisionService', ds);
+                    const isSel =
+                      drdSelected?.kind === 'decisionService' && drdSelected.id === ds.id;
+                    return (
+                      <g
+                        key={ds.id}
+                        transform={`translate(${ds.x}, ${ds.y})`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDrdNodeClick('decisionService', ds.id);
+                        }}
+                        onMouseDown={(e) => {
+                          const rect = svgRef.current?.getBoundingClientRect();
+                          if (!rect) return;
+                          setDraggingNode({
+                            kind: 'decisionService',
+                            id: ds.id,
+                            offsetX: e.clientX - rect.left - ds.x,
+                            offsetY: e.clientY - rect.top - ds.y,
+                          });
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <rect
+                          width={w}
+                          height={h}
+                          rx={10}
+                          fill={getObjectColorPreset(ds.backgroundColor).fill}
+                          fillOpacity={0.82}
+                          stroke={isSel ? '#2563eb' : '#475569'}
+                          strokeWidth={isSel ? 2.5 : 1.75}
+                        />
+                        <line
+                          x1={0}
+                          y1={h / 2}
+                          x2={w}
+                          y2={h / 2}
+                          stroke="#94a3b8"
+                          strokeWidth={1.25}
+                          strokeDasharray="6 4"
+                        />
+                        <text x={12} y={20} className="text-xs font-semibold fill-slate-800">
+                          {ds.name}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* DRD Requirement Edges (Waypoints + Straight Fallback) */}
+                  {drdRequirements.map((edge) => {
+                    const pts = getDrdEdgeEndpoints(edge);
+                    if (!pts) return null;
+                    const isAuth = edge.kind === 'authorityRequirement';
+                    const isKnow = edge.kind === 'knowledgeRequirement';
+                    const isSel =
+                      drdSelected?.kind === 'requirement' && drdSelected.id === edge.id;
+                    const pathD =
+                      pts.waypoints && pts.waypoints.length >= 2
+                        ? pts.waypoints
+                            .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
+                            .join(' ')
+                        : `M ${pts.p1.x} ${pts.p1.y} L ${pts.p2.x} ${pts.p2.y}`;
+
+                    return (
+                      <g
+                        key={edge.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConnectingFrom(null);
+                          setEditingDrdAnnotationKey(null);
+                          setDrdSelected({ kind: 'requirement', id: edge.id });
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <path d={pathD} stroke="transparent" strokeWidth={14} fill="none" />
+                        <path
+                          d={pathD}
+                          fill="none"
+                          strokeLinejoin="round"
+                          stroke={
+                            isSel
+                              ? '#2563eb'
+                              : isKnow
+                              ? '#0f766e'
+                              : isAuth
+                              ? '#64748b'
+                              : '#334155'
+                          }
+                          strokeWidth={isSel ? 2.5 : 1.75}
+                          strokeDasharray={isAuth || isKnow ? '5 4' : undefined}
+                          markerEnd={
+                            isSel
+                              ? 'url(#drd-arrow-active)'
+                              : isKnow
+                              ? 'url(#drd-arrow-know)'
+                              : isAuth
+                              ? 'url(#drd-arrow-auth)'
+                              : 'url(#drd-arrow)'
+                          }
+                        />
+                      </g>
+                    );
+                  })}
+
+                  {/* DRD Dotted Associations */}
+                  {drdAssociations.map((assoc) => {
+                    let pts = assoc.waypoints && assoc.waypoints.length >= 2 ? assoc.waypoints : null;
+                    if (!pts) {
+                      const resolveAny = (id: string) =>
+                        getDrdNodeBox('decision', id) ||
+                        getDrdNodeBox('inputData', id) ||
+                        getDrdNodeBox('knowledgeSource', id) ||
+                        getDrdNodeBox('bkm', id) ||
+                        getDrdNodeBox('decisionService', id) ||
+                        getDrdNodeBox('annotation', id);
+                      const s = resolveAny(assoc.sourceId);
+                      const t = resolveAny(assoc.targetId);
+                      if (!s || !t) return null;
+                      pts = [
+                        { x: s.cx, y: s.cy },
+                        { x: t.cx, y: t.cy },
+                      ];
+                    }
+                    const pathD = pts
+                      .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
+                      .join(' ');
+                    const isSel =
+                      drdSelected?.kind === 'association' && drdSelected.id === assoc.id;
+                    return (
+                      <g
+                        key={assoc.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConnectingFrom(null);
+                          setEditingDrdAnnotationKey(null);
+                          setDrdSelected({ kind: 'association', id: assoc.id });
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <path d={pathD} stroke="transparent" strokeWidth={12} fill="none" />
+                        <path
+                          d={pathD}
+                          fill="none"
+                          stroke={isSel ? '#2563eb' : '#64748b'}
+                          strokeWidth={isSel ? 2.2 : 1.3}
+                          strokeDasharray="3 3"
+                        />
+                      </g>
+                    );
+                  })}
+
+                  {/* Decision & Expression Nodes (matching BPMN icons) */}
+                  {drdDecisions.map((dec) => {
+                    const { w, h } = getDrdDimensions('decision', dec);
+                    const isSel =
+                      drdSelected?.kind === 'decision' && drdSelected.id === dec.id;
+                    const isExpr = dec.decisionKind === 'literalExpression';
+                    const footerY = h - 7;
+                    const titleStartY = 32;
+                    const lineHeight = 13;
+                    const maxTitleLines = Math.max(
+                      1,
+                      Math.floor((footerY - 11 - titleStartY) / lineHeight) + 1
+                    );
+                    const titleLines = wrapSvgTextLines(
+                      dec.name,
+                      Math.max(48, w - 20),
+                      6.6,
+                      maxTitleLines
+                    );
+                    const headerLabel = clampSvgSingleLine(
+                      isExpr
+                        ? w < 145
+                          ? 'FEEL EXPR'
+                          : 'EXPRESSION (FEEL)'
+                        : `DMN · ${dec.hitPolicy}`,
+                      Math.max(36, w - 38),
+                      5.8
+                    );
+                    const footerText = clampSvgSingleLine(
+                      isExpr
+                        ? `${dec.inputs.length} in · ${dec.outputs.length} out · FEEL`
+                        : `${dec.inputs.length} in · ${dec.outputs.length} out · ${dec.rules.length} rules`,
+                      Math.max(40, w - 18),
+                      5.7
+                    );
+                    return (
+                      <g
+                        key={dec.id}
+                        transform={`translate(${dec.x}, ${dec.y})`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDrdNodeClick('decision', dec.id);
+                        }}
+                        onDoubleClick={() => {
+                          onSelectDecision(dec.id);
+                          setViewMode('table');
+                        }}
+                        onMouseDown={(e) => {
+                          const rect = svgRef.current?.getBoundingClientRect();
+                          if (!rect) return;
+                          setDraggingNode({
+                            kind: 'decision',
+                            id: dec.id,
+                            offsetX: e.clientX - rect.left - dec.x,
+                            offsetY: e.clientY - rect.top - dec.y,
+                          });
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <rect
+                          width={w}
+                          height={h}
+                          rx={6}
+                          fill={getObjectColorPreset(dec.backgroundColor).fill}
+                          stroke={isSel ? (isExpr ? '#6d28d9' : '#2563eb') : '#0f172a'}
+                          strokeWidth={isSel ? 2 : 1.5}
+                        />
+                        <CanvasDecisionGlyph isExpression={isExpr} x={10} y={8} />
+                        <text
+                          x={28}
+                          y={17.5}
+                          className={`text-[10px] font-semibold ${
+                            isExpr ? 'fill-violet-700' : 'fill-blue-600'
+                          }`}
+                        >
+                          {headerLabel}
+                        </text>
+                        <text x={10} y={titleStartY} className="text-xs font-semibold fill-slate-900">
+                          {titleLines.map((line, idx) => (
+                            <tspan key={idx} x={10} dy={idx === 0 ? 0 : lineHeight}>
+                              {line}
+                            </tspan>
+                          ))}
+                        </text>
+                        <text x={10} y={footerY} className="text-[10px] font-mono fill-slate-500">
+                          {footerText}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* Input Data Nodes */}
+                  {drdInputData.map((inp) => {
+                    const { w, h } = getDrdDimensions('inputData', inp);
+                    const isSel =
+                      drdSelected?.kind === 'inputData' && drdSelected.id === inp.id;
+                    const footerY = h - 7;
+                    const maxLines = h >= 50 ? 2 : 1;
+                    const titleLines = wrapSvgTextLines(
+                      inp.name,
+                      Math.max(48, w - 26),
+                      6.5,
+                      maxLines
+                    );
+                    const titleStartY =
+                      titleLines.length > 1
+                        ? Math.max(18, Math.round((footerY - 12 - 12) / 2))
+                        : Math.max(19, Math.round((footerY - 8) / 2) + 2);
+                    const footerText = clampSvgSingleLine(
+                      `${inp.variablePaths.length} bound vars`,
+                      Math.max(40, w - 24),
+                      5.7
+                    );
+                    return (
+                      <g
+                        key={inp.id}
+                        transform={`translate(${inp.x}, ${inp.y})`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDrdNodeClick('inputData', inp.id);
+                        }}
+                        onMouseDown={(e) => {
+                          const rect = svgRef.current?.getBoundingClientRect();
+                          if (!rect) return;
+                          setDraggingNode({
+                            kind: 'inputData',
+                            id: inp.id,
+                            offsetX: e.clientX - rect.left - inp.x,
+                            offsetY: e.clientY - rect.top - inp.y,
+                          });
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <rect
+                          width={w}
+                          height={h}
+                          rx={h / 2}
+                          fill={getObjectColorPreset(inp.backgroundColor).fill}
+                          stroke={isSel ? '#2563eb' : '#475569'}
+                          strokeWidth={isSel ? 2 : 1.5}
+                        />
+                        <text
+                          x={w / 2}
+                          y={titleStartY}
+                          textAnchor="middle"
+                          className="text-xs font-semibold fill-slate-900"
+                        >
+                          {titleLines.map((line, idx) => (
+                            <tspan key={idx} x={w / 2} dy={idx === 0 ? 0 : 12}>
+                              {line}
+                            </tspan>
+                          ))}
+                        </text>
+                        <text
+                          x={w / 2}
+                          y={footerY}
+                          textAnchor="middle"
+                          className="text-[10px] font-mono fill-slate-500"
+                        >
+                          {footerText}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* Knowledge Source Nodes */}
+                  {drdKnowledgeSources.map((ks) => {
+                    const { w, h } = getDrdDimensions('knowledgeSource', ks);
+                    const isSel =
+                      drdSelected?.kind === 'knowledgeSource' && drdSelected.id === ks.id;
+                    const maxLines = Math.max(1, Math.floor((h - 15 - 31) / 13) + 1);
+                    const titleLines = wrapSvgTextLines(
+                      ks.name,
+                      Math.max(48, w - 24),
+                      6.5,
+                      maxLines
+                    );
+                    return (
+                      <g
+                        key={ks.id}
+                        transform={`translate(${ks.x}, ${ks.y})`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDrdNodeClick('knowledgeSource', ks.id);
+                        }}
+                        onMouseDown={(e) => {
+                          const rect = svgRef.current?.getBoundingClientRect();
+                          if (!rect) return;
+                          setDraggingNode({
+                            kind: 'knowledgeSource',
+                            id: ks.id,
+                            offsetX: e.clientX - rect.left - ks.x,
+                            offsetY: e.clientY - rect.top - ks.y,
+                          });
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <path
+                          d={`M 0 0 L ${w} 0 L ${w} ${h - 8} Q ${w * 0.75} ${h - 15}, ${w * 0.5} ${h - 6} T 0 ${h - 6} Z`}
+                          fill={getObjectColorPreset(ks.backgroundColor, '#f8fafc').fill}
+                          stroke={isSel ? '#2563eb' : '#64748b'}
+                          strokeWidth={isSel ? 2 : 1.5}
+                        />
+                        <text x={12} y={17.5} className="text-[10px] font-semibold fill-slate-500">
+                          {clampSvgSingleLine(
+                            ks.sourceType === 'database' ? 'DB KNOWLEDGE' : 'KNOWLEDGE SOURCE',
+                            Math.max(40, w - 24),
+                            5.8
+                          )}
+                        </text>
+                        <text x={12} y={31} className="text-xs font-semibold fill-slate-900">
+                          {titleLines.map((line, idx) => (
+                            <tspan key={idx} x={12} dy={idx === 0 ? 0 : 13}>
+                              {line}
+                            </tspan>
+                          ))}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* Business Knowledge Model (BKM) Nodes */}
+                  {drdBkms.map((bkm) => {
+                    const { w, h } = getDrdDimensions('bkm', bkm);
+                    const isSel = drdSelected?.kind === 'bkm' && drdSelected.id === bkm.id;
+                    const cut = 12;
+                    const maxLines = Math.max(1, Math.floor((h - 10 - 32) / 13) + 1);
+                    const titleLines = wrapSvgTextLines(
+                      bkm.name,
+                      Math.max(48, w - 28),
+                      6.5,
+                      maxLines
+                    );
+                    return (
+                      <g
+                        key={bkm.id}
+                        transform={`translate(${bkm.x}, ${bkm.y})`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDrdNodeClick('bkm', bkm.id);
+                        }}
+                        onMouseDown={(e) => {
+                          const rect = svgRef.current?.getBoundingClientRect();
+                          if (!rect) return;
+                          setDraggingNode({
+                            kind: 'bkm',
+                            id: bkm.id,
+                            offsetX: e.clientX - rect.left - bkm.x,
+                            offsetY: e.clientY - rect.top - bkm.y,
+                          });
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <polygon
+                          points={`${cut},0 ${w},0 ${w},${h - cut} ${w - cut},${h} 0,${h} 0,${cut}`}
+                          fill={getObjectColorPreset(bkm.backgroundColor, '#f0fdfa').fill}
+                          stroke={isSel ? '#2563eb' : '#0f766e'}
+                          strokeWidth={isSel ? 2 : 1.5}
+                        />
+                        <text x={14} y={18} className="text-[10px] font-semibold fill-teal-700">
+                          {clampSvgSingleLine('BUSINESS KNOWLEDGE', Math.max(40, w - 28), 5.8)}
+                        </text>
+                        <text x={14} y={32} className="text-xs font-semibold fill-slate-900">
+                          {titleLines.map((line, idx) => (
+                            <tspan key={idx} x={14} dy={idx === 0 ? 0 : 13}>
+                              {line}
+                            </tspan>
+                          ))}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* Standalone DRD Text Annotations */}
+                  {drdAnnotations.map((ann) => {
+                    const w = ann.width || 160;
+                    const h = ann.height || 50;
+                    const isSel =
+                      drdSelected?.kind === 'annotation' && drdSelected.id === ann.id;
+                    const maxLines = Math.max(1, Math.floor((h - 12) / 13));
+                    const annLines = wrapSvgTextLines(
+                      ann.text,
+                      Math.max(48, w - 16),
+                      6.1,
+                      maxLines
+                    );
+                    return (
+                      <g
+                        key={ann.id}
+                        transform={`translate(${ann.x}, ${ann.y})`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConnectingFrom(null);
+                          setEditingDrdAnnotationKey(null);
+                          setDrdSelected({ kind: 'annotation', id: ann.id });
+                        }}
+                        onMouseDown={(e) => {
+                          const rect = svgRef.current?.getBoundingClientRect();
+                          if (!rect) return;
+                          setDraggingNode({
+                            kind: 'annotation',
+                            id: ann.id,
+                            offsetX: e.clientX - rect.left - ann.x,
+                            offsetY: e.clientY - rect.top - ann.y,
+                          });
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <rect
+                          x={1}
+                          y={0}
+                          width={w}
+                          height={h}
+                          fill={
+                            ann.backgroundColor && ann.backgroundColor !== 'white'
+                              ? getObjectColorPreset(ann.backgroundColor, '#fffbeb').fill
+                              : isSel
+                              ? '#fef3c7'
+                              : '#fffbeb'
+                          }
+                          fillOpacity={0.95}
+                          stroke={isSel ? '#2563eb' : 'transparent'}
+                          strokeWidth={isSel ? 1.5 : 0}
+                          strokeDasharray={isSel ? '4 3' : undefined}
+                        />
+                        <path
+                          d={`M 10 0 L 0 0 L 0 ${h} L 10 ${h}`}
+                          fill="none"
+                          stroke={isSel ? '#2563eb' : '#475569'}
+                          strokeWidth={isSel ? 2 : 1.5}
+                        />
+                        <text x={8} y={17} className="text-[11px] fill-slate-800">
+                          {annLines.map((line, idx) => (
+                            <tspan key={idx} x={8} dy={idx === 0 ? 0 : 13}>
+                              {line}
+                            </tspan>
+                          ))}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* Visual Annotations on DRD Graph */}
+                  {[
+                    ...drdDecisions.map((d) => ({
+                      key: `decision:${d.id}`,
+                      x: d.x,
+                      y: d.y,
+                      w: getDrdDimensions('decision', d).w,
+                      annotation: d.annotation,
+                      kind: 'decision' as const,
+                      id: d.id,
+                    })),
+                    ...drdInputData.map((i) => ({
+                      key: `inputData:${i.id}`,
+                      x: i.x,
+                      y: i.y,
+                      w: getDrdDimensions('inputData', i).w,
+                      annotation: i.annotation,
+                      kind: 'inputData' as const,
+                      id: i.id,
+                    })),
+                    ...drdKnowledgeSources.map((k) => ({
+                      key: `knowledgeSource:${k.id}`,
+                      x: k.x,
+                      y: k.y,
+                      w: getDrdDimensions('knowledgeSource', k).w,
+                      annotation: k.annotation,
+                      kind: 'knowledgeSource' as const,
+                      id: k.id,
+                    })),
+                  ]
+                    .filter((item) => Boolean(item.annotation && item.annotation.trim()))
+                    .map((item) => {
+                      const ax = item.x + item.w + 26;
+                      const ay = Math.max(12, item.y - 44);
+                      return (
+                        <g
+                          key={`drd_ann_${item.key}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDrdSelected({ kind: item.kind, id: item.id });
+                            setEditingDrdAnnotationKey(item.key);
+                          }}
+                          className="cursor-pointer"
+                        >
+                          <line
+                            x1={item.x + item.w / 2}
+                            y1={item.y}
+                            x2={ax}
+                            y2={ay + 18}
+                            stroke="#64748b"
+                            strokeWidth={1.25}
+                            strokeDasharray="3 3"
+                          />
+                          <path
+                            d={`M ${ax + 8} ${ay} L ${ax} ${ay} L ${ax} ${ay + 34} L ${ax + 8} ${ay + 34}`}
+                            fill="none"
+                            stroke="#475569"
+                            strokeWidth={1.5}
+                          />
+                          <rect
+                            x={ax + 1}
+                            y={ay}
+                            width={160}
+                            height={34}
+                            fill="#fffbeb"
+                            fillOpacity={0.92}
+                          />
+                          <text x={ax + 8} y={ay + 21} className="text-[11px] fill-slate-800">
+                            {(item.annotation || '').slice(0, 24)}
+                            {(item.annotation || '').length > 24 ? '…' : ''}
+                          </text>
+                        </g>
+                      );
+                    })}
+                </svg>
+
+                {/* Floating Context Menu next to Selected DRD Symbol */}
+                {drdSelected &&
+                  (drdSelected.kind === 'decision' ||
+                    drdSelected.kind === 'inputData' ||
+                    drdSelected.kind === 'knowledgeSource') &&
+                  (() => {
+                    const targetItem =
+                      drdSelected.kind === 'decision'
+                        ? drdDecisions.find((d) => d.id === drdSelected.id)
+                        : drdSelected.kind === 'inputData'
+                        ? drdInputData.find((i) => i.id === drdSelected.id)
+                        : drdKnowledgeSources.find((k) => k.id === drdSelected.id);
+
+                    if (!targetItem) return null;
+                    const width = getDrdDimensions(drdSelected.kind, targetItem).w;
+                    const menuLeft = targetItem.x + width + 10;
+                    const menuTop = Math.max(8, targetItem.y);
+                    const selKey = `${drdSelected.kind}:${drdSelected.id}`;
+                    const isConnectingHere =
+                      connectingFrom?.kind === drdSelected.kind &&
+                      connectingFrom?.id === drdSelected.id;
+                    const isEditingAnn = editingDrdAnnotationKey === selKey;
+
+                    const setSymbolAnnotation = (val: string | undefined) => {
+                      if (drdSelected.kind === 'decision') {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          decisions: dmnModel.decisions.map((d) =>
+                            d.id === drdSelected.id ? { ...d, annotation: val } : d
+                          ),
+                        });
+                      } else if (drdSelected.kind === 'inputData') {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          inputData: dmnModel.inputData.map((i) =>
+                            i.id === drdSelected.id ? { ...i, annotation: val } : i
+                          ),
+                        });
+                      } else {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                            k.id === drdSelected.id ? { ...k, annotation: val } : k
+                          ),
+                        });
+                      }
+                    };
+
+                    const handleDeleteSymbol = () => {
+                      setEditingDrdAnnotationKey(null);
+                      if (drdSelected.kind === 'decision') {
+                        if (dmnModel.decisions.length <= 1) return;
+                        const remaining = dmnModel.decisions.filter(
+                          (d) => d.id !== drdSelected.id
+                        );
+                        const nextSchema = removeDecisionOutputObject(schema, drdSelected.id);
+                        const nextDmn: DmnModel = {
+                          ...dmnModel,
+                          decisions: remaining,
+                          requirements: dmnModel.requirements.filter(
+                            (r) =>
+                              r.sourceId !== drdSelected.id &&
+                              r.targetDecisionId !== drdSelected.id
+                          ),
+                        };
+                        onChangeDmnAndSchema(nextDmn, nextSchema);
+                        onSelectDecision(remaining[0].id);
+                        setDrdSelected({ kind: 'decision', id: remaining[0].id });
+                      } else if (drdSelected.kind === 'inputData') {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          inputData: dmnModel.inputData.filter(
+                            (i) => i.id !== drdSelected.id
+                          ),
+                          requirements: dmnModel.requirements.filter(
+                            (r) => r.sourceId !== drdSelected.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      } else {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          knowledgeSources: dmnModel.knowledgeSources.filter(
+                            (k) => k.id !== drdSelected.id
+                          ),
+                          requirements: dmnModel.requirements.filter(
+                            (r) => r.sourceId !== drdSelected.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }
+                    };
+
+                    const canDelete =
+                      drdSelected.kind !== 'decision' || dmnModel.decisions.length > 1;
+
+                    return (
+                      <div
+                        style={{ left: menuLeft, top: menuTop }}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute z-20 flex flex-col gap-1.5"
+                      >
+                        <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1">
+                          <button
+                            type="button"
+                            title="Connect dependency to a decision"
+                            aria-label="Connect dependency to a decision"
+                            onClick={() => {
+                              const fromKind =
+                                drdSelected.kind === 'decision' ||
+                                drdSelected.kind === 'inputData' ||
+                                drdSelected.kind === 'knowledgeSource'
+                                  ? drdSelected.kind
+                                  : null;
+                              if (!fromKind) return;
+                              setConnectingFrom((prev) =>
+                                prev?.id === drdSelected.id
+                                  ? null
+                                  : { kind: fromKind, id: drdSelected.id }
+                              );
+                            }}
+                            className={`p-1.5 rounded transition-colors cursor-pointer ${
+                              isConnectingHere
+                                ? 'bg-blue-600 text-white'
+                                : 'text-slate-700 hover:bg-slate-100 hover:text-blue-600'
+                            }`}
+                          >
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="Add or edit annotation"
+                            aria-label="Add or edit annotation"
+                            onClick={() =>
+                              setEditingDrdAnnotationKey((prev) =>
+                                prev === selKey ? null : selKey
+                              )
+                            }
+                            className={`p-1.5 rounded transition-colors cursor-pointer ${
+                              isEditingAnn || targetItem.annotation
+                                ? 'bg-amber-50 text-amber-700 hover:bg-amber-100'
+                                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                            }`}
+                          >
+                            <MessageSquarePlus className="w-3.5 h-3.5" />
+                          </button>
+                          <ObjectColorPickerButton
+                            value={targetItem.backgroundColor}
+                            onChange={(color: ObjectBackgroundColor) => {
+                              if (drdSelected.kind === 'decision') {
+                                updateDecision(drdSelected.id, (d) => ({
+                                  ...d,
+                                  backgroundColor: color,
+                                }));
+                              } else if (drdSelected.kind === 'inputData') {
+                                onChangeDmnModel({
+                                  ...dmnModel,
+                                  inputData: dmnModel.inputData.map((i) =>
+                                    i.id === drdSelected.id ? { ...i, backgroundColor: color } : i
+                                  ),
+                                });
+                              } else {
+                                onChangeDmnModel({
+                                  ...dmnModel,
+                                  knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                                    k.id === drdSelected.id ? { ...k, backgroundColor: color } : k
+                                  ),
+                                });
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            disabled={!canDelete}
+                            title={
+                              canDelete
+                                ? 'Delete symbol'
+                                : 'At least one Decision Table is required'
+                            }
+                            aria-label="Delete symbol"
+                            onClick={handleDeleteSymbol}
+                            className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {isEditingAnn && (
+                          <div className="w-56 bg-white border border-slate-200 rounded-md shadow-lg p-2.5 space-y-2">
+                            <label className="block text-[11px] font-medium text-slate-700">
+                              DRD Symbol Annotation
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={targetItem.annotation || ''}
+                              onChange={(e) => setSymbolAnnotation(e.target.value)}
+                              placeholder="Add decision note..."
+                              className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                              autoFocus
+                            />
+                            <div className="flex items-center justify-end gap-1.5">
+                              {targetItem.annotation && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSymbolAnnotation(undefined);
+                                    setEditingDrdAnnotationKey(null);
+                                  }}
+                                  className="px-2 py-1 text-[11px] text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setEditingDrdAnnotationKey(null)}
+                                className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+                              >
+                                Done
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                {/* Floating Mini Menu for BKM */}
+                {selectedBkm && (
+                  <div
+                    style={{
+                      left: selectedBkm.x + getDrdDimensions('bkm', selectedBkm).w + 10,
+                      top: Math.max(8, selectedBkm.y),
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                  >
+                    <ObjectColorPickerButton
+                      value={selectedBkm.backgroundColor}
+                      onChange={(color: ObjectBackgroundColor) =>
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          businessKnowledgeModels: (
+                            dmnModel.businessKnowledgeModels || []
+                          ).map((b) =>
+                            b.id === selectedBkm.id ? { ...b, backgroundColor: color } : b
+                          ),
+                        })
+                      }
+                    />
+                    <button
+                      type="button"
+                      title="Delete BKM"
+                      aria-label="Delete BKM"
+                      onClick={() => {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          businessKnowledgeModels: (
+                            dmnModel.businessKnowledgeModels || []
+                          ).filter((b) => b.id !== selectedBkm.id),
+                          requirements: dmnModel.requirements.filter(
+                            (r) =>
+                              r.sourceId !== selectedBkm.id &&
+                              r.targetDecisionId !== selectedBkm.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }}
+                      className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Floating Mini Menu for Decision Service */}
+                {selectedDecisionService && (
+                  <div
+                    style={{
+                      left:
+                        selectedDecisionService.x +
+                        getDrdDimensions('decisionService', selectedDecisionService).w +
+                        10,
+                      top: Math.max(8, selectedDecisionService.y),
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                  >
+                    <ObjectColorPickerButton
+                      value={selectedDecisionService.backgroundColor}
+                      onChange={(color: ObjectBackgroundColor) =>
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                            s.id === selectedDecisionService.id
+                              ? { ...s, backgroundColor: color }
+                              : s
+                          ),
+                        })
+                      }
+                    />
+                    <button
+                      type="button"
+                      title="Delete Decision Service"
+                      aria-label="Delete Decision Service"
+                      onClick={() => {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          decisionServices: (dmnModel.decisionServices || []).filter(
+                            (s) => s.id !== selectedDecisionService.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }}
+                      className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Floating Mini Menu for DRD Text Annotation */}
+                {selectedAnnotation && (
+                  <div
+                    style={{
+                      left:
+                        selectedAnnotation.x + (selectedAnnotation.width || 160) + 10,
+                      top: Math.max(8, selectedAnnotation.y),
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                  >
+                    <ObjectColorPickerButton
+                      value={selectedAnnotation.backgroundColor}
+                      onChange={(color: ObjectBackgroundColor) =>
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+                            a.id === selectedAnnotation.id
+                              ? { ...a, backgroundColor: color }
+                              : a
+                          ),
+                        })
+                      }
+                    />
+                    <button
+                      type="button"
+                      title="Delete annotation"
+                      aria-label="Delete annotation"
+                      onClick={() => {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          textAnnotations: (dmnModel.textAnnotations || []).filter(
+                            (a) => a.id !== selectedAnnotation.id
+                          ),
+                          associations: (dmnModel.associations || []).filter(
+                            (assoc) =>
+                              assoc.sourceId !== selectedAnnotation.id &&
+                              assoc.targetId !== selectedAnnotation.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }}
+                      className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Floating Mini Menu next to Selected DRD Connection */}
+                {selectedRequirement &&
+                  (() => {
+                    const pts = getDrdEdgeEndpoints(selectedRequirement);
+                    if (!pts) return null;
+                    const { p1, p2 } = pts;
+                    const midX = (p1.x + p2.x) / 2;
+                    const midY = (p1.y + p2.y) / 2;
+                    return (
+                      <div
+                        style={{ left: midX + 12, top: Math.max(8, midY - 16) }}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                      >
+                        <button
+                          type="button"
+                          title="Delete connection"
+                          aria-label="Delete connection"
+                          onClick={() => {
+                            onChangeDmnModel({
+                              ...dmnModel,
+                              requirements: dmnModel.requirements.filter(
+                                (r) => r.id !== selectedRequirement.id
+                              ),
+                            });
+                            setDrdSelected(null);
+                          }}
+                          className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })()}
+              </div>
+            </div>
+
+            <CanvasMinimap
+              containerRef={drdScrollRef}
+              contentWidth={drdCanvasWidth}
+              contentHeight={drdCanvasHeight}
+              items={drdMinimapItems}
+              edges={drdMinimapEdges}
+              title="DRD Map"
+            />
+          </div>
+
+          {/* Right DRD Inspector (Aligned Properties with BPMN Tasks) */}
+          <aside className="w-[360px] bg-white border-l border-slate-200 p-4 overflow-y-auto shrink-0 space-y-4">
+            {selectedRequirement && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-[11px] font-semibold text-blue-600">
+                      DRD Dependency Connection
+                    </p>
+                    <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
+                      {selectedRequirement.kind === 'requiredDecision'
+                        ? 'Information Requirement (Decision)'
+                        : selectedRequirement.kind === 'requiredInput'
+                        ? 'Information Requirement (Input Data)'
+                        : selectedRequirement.kind === 'knowledgeRequirement'
+                        ? 'Knowledge Requirement (BKM)'
+                        : 'Authority Requirement'}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    title="Delete connection"
+                    aria-label="Delete connection"
+                    onClick={() => {
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        requirements: dmnModel.requirements.filter(
+                          (r) => r.id !== selectedRequirement.id
+                        ),
+                      });
+                      setDrdSelected(null);
+                    }}
+                    className="text-slate-400 hover:text-red-600 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+                <ObjectDiagnosticsPanel
+                  diagnostics={diagnosticsByTarget.get(selectedRequirement.id) || []}
+                />
+                <div className="space-y-2 text-xs bg-slate-50 border border-slate-200 rounded-md p-3">
+                  <div>
+                    <p className="text-[10px] font-medium text-slate-500">From Source</p>
+                    <p className="font-medium text-slate-900">
+                      {selectedRequirement.kind === 'requiredDecision'
+                        ? dmnModel.decisions.find((d) => d.id === selectedRequirement.sourceId)?.name
+                        : selectedRequirement.kind === 'requiredInput'
+                        ? dmnModel.inputData.find((i) => i.id === selectedRequirement.sourceId)?.name
+                        : selectedRequirement.kind === 'knowledgeRequirement'
+                        ? (dmnModel.businessKnowledgeModels || []).find(
+                            (b) => b.id === selectedRequirement.sourceId
+                          )?.name
+                        : dmnModel.knowledgeSources.find(
+                            (k) => k.id === selectedRequirement.sourceId
+                          )?.name}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-medium text-slate-500">To Target</p>
+                    <p className="font-medium text-slate-900">
+                      {dmnModel.decisions.find(
+                        (d) => d.id === selectedRequirement.targetDecisionId
+                      )?.name ||
+                        (dmnModel.businessKnowledgeModels || []).find(
+                          (b) => b.id === selectedRequirement.targetDecisionId
+                        )?.name ||
+                        selectedRequirement.targetDecisionId}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-medium text-slate-500">Requirement ID</p>
+                    <p className="font-mono text-[11px] text-slate-600">
+                      {selectedRequirement.id}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {drdSelected?.kind === 'decision' && activeDecision && (
+              <>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-1.5">
+                      {isActiveExpression ? (
+                        <ExpressionBracesIcon size={13} />
+                      ) : (
+                        <DmnTableIcon size={13} />
+                      )}
+                      <p
+                        className={`text-[11px] font-semibold ${
+                          isActiveExpression ? 'text-violet-700' : 'text-blue-600'
+                        }`}
+                      >
+                        {isActiveExpression ? 'Expression (FEEL)' : 'DMN Decision Table'}
+                      </p>
+                    </div>
+                    <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
+                      {activeDecision.name}
+                    </h3>
+                  </div>
+                </div>
+
+                <ObjectDiagnosticsPanel
+                  diagnostics={diagnosticsByTarget.get(activeDecision.id) || []}
+                />
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Decision Type
+                    </label>
+                    <select
+                      value={activeDecision.decisionKind || 'decisionTable'}
+                      onChange={(e) => {
+                        const nextKind = e.target.value as DmnDecisionKind;
+                        updateDecision(activeDecision.id, (d) => ({
+                          ...d,
+                          decisionKind: nextKind,
+                          expressionLanguage: nextKind === 'literalExpression' ? 'feel' : d.expressionLanguage,
+                        }));
+                      }}
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+                    >
+                      <option value="decisionTable">DMN Decision Table</option>
+                      <option value="literalExpression">FEEL Expression</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Element Name
+                    </label>
+                    <input
+                      type="text"
+                      value={activeDecision.name}
+                      onFocus={() => {
+                        if (!activeDecision.decisionKey.trim()) {
+                          autoIdSessionRef.current = `decision:${activeDecision.id}`;
+                        }
+                      }}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        const sessionKey = `decision:${activeDecision.id}`;
+                        const shouldGen =
+                          autoIdSessionRef.current === sessionKey ||
+                          !activeDecision.decisionKey.trim();
+                        if (shouldGen) autoIdSessionRef.current = sessionKey;
+                        const siblingIds = dmnModel.decisions
+                          .filter((d) => d.id !== activeDecision.id)
+                          .map((d) => d.decisionKey);
+                        updateDecision(activeDecision.id, (d) => ({
+                          ...d,
+                          name: nextName,
+                          ...(shouldGen
+                            ? {
+                                decisionKey: generatePrefixedId(
+                                  isActiveExpression ? 'Expression' : 'Decision',
+                                  nextName,
+                                  siblingIds
+                                ),
+                              }
+                            : {}),
+                        }));
+                      }}
+                      onBlur={() => {
+                        autoIdSessionRef.current = null;
+                      }}
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      {isActiveExpression
+                        ? 'Expression ID (decisionRef)'
+                        : 'Decision ID (decisionRef)'}
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={activeDecision.decisionKey}
+                        onFocus={() => {
+                          focusBaselineRef.current[`drdkey:${activeDecision.id}`] =
+                            activeDecision.decisionKey;
+                        }}
+                        onChange={(e) => {
+                          autoIdSessionRef.current = null;
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            decisionKey: e.target.value,
+                          }));
+                        }}
+                        onBlur={() => {
+                          const baseline =
+                            focusBaselineRef.current[`drdkey:${activeDecision.id}`];
+                          delete focusBaselineRef.current[`drdkey:${activeDecision.id}`];
+                          if (baseline && baseline !== activeDecision.decisionKey) {
+                            triggerRenameCheck(
+                              'decisionKey',
+                              baseline,
+                              activeDecision.decisionKey,
+                              activeDecision.name,
+                              () =>
+                                updateDecision(activeDecision.id, (d) => ({
+                                  ...d,
+                                  decisionKey: baseline,
+                                }))
+                            );
+                          }
+                        }}
+                        className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const oldKey = activeDecision.decisionKey;
+                          const siblingIds = dmnModel.decisions
+                            .filter((d) => d.id !== activeDecision.id)
+                            .map((d) => d.decisionKey);
+                          const nextKey = generatePrefixedId(
+                            isActiveExpression ? 'Expression' : 'Decision',
+                            activeDecision.name || 'Decision',
+                            siblingIds
+                          );
+                          if (nextKey === oldKey) return;
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            decisionKey: nextKey,
+                          }));
+                          triggerRenameCheck(
+                            'decisionKey',
+                            oldKey,
+                            nextKey,
+                            activeDecision.name,
+                            () =>
+                              updateDecision(activeDecision.id, (d) => ({
+                                ...d,
+                                decisionKey: oldKey,
+                              }))
+                          );
+                        }}
+                        title="Auto-generate Decision ID"
+                        aria-label="Auto-generate Decision ID"
+                        className="p-1.5 text-slate-600 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 border border-slate-200 rounded-md cursor-pointer shrink-0"
+                      >
+                        <Wand2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Aligned Task / Decision Properties (Same as BPMN Task Inspector) */}
+                <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                  <p className="text-xs font-semibold text-slate-900">
+                    {isActiveExpression ? 'Expression Properties' : 'DMN Binding & Execution'}
+                  </p>
+
+                  {isActiveExpression ? (
+                    <div className="p-2.5 bg-violet-50/60 border border-violet-200 rounded-md space-y-1">
+                      <p className="text-[10px] font-semibold text-violet-700">
+                        Language: FEEL
+                      </p>
+                      <p className="text-[11px] font-mono text-slate-800 truncate">
+                        {activeDecision.expressionText || '(empty expression)'}
+                      </p>
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Hit Policy
+                      </label>
+                      <select
+                        value={activeDecision.hitPolicy}
+                        onChange={(e) =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            hitPolicy: e.target.value as DmnHitPolicy,
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                      >
+                        {HIT_POLICIES.map((hp) => (
+                          <option key={hp} value={hp}>
+                            {hp}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        resultVariable
+                      </label>
+                      <input
+                        type="text"
+                        value={activeDecision.resultVariable || ''}
+                        onChange={(e) =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            resultVariable: e.target.value,
+                          }))
+                        }
+                        placeholder="result"
+                        className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        mapDecisionResult
+                      </label>
+                      <select
+                        value={activeDecision.mapDecisionResult || 'singleResult'}
+                        onChange={(e) =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            mapDecisionResult: e.target.value as CamundaMapDecisionResult,
+                          }))
+                        }
+                        className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                      >
+                        <option value="singleEntry">singleEntry</option>
+                        <option value="singleResult">singleResult</option>
+                        <option value="collectEntries">collectEntries</option>
+                        <option value="resultList">resultList</option>
+                      </select>
+                    </div>
+                  </div>
+                  {engineProfile !== 'camunda8' && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          {engineProfile === 'operaton' ? 'operaton' : 'camunda'}:historyTimeToLive
+                        </label>
+                        <input
+                          type="text"
+                          value={activeDecision.historyTimeToLive || ''}
+                          onChange={(e) =>
+                            updateDecision(activeDecision.id, (d) => ({
+                              ...d,
+                              historyTimeToLive: e.target.value,
+                            }))
+                          }
+                          placeholder="P180D"
+                          className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          {engineProfile === 'operaton' ? 'operaton' : 'camunda'}:versionTag
+                        </label>
+                        <input
+                          type="text"
+                          value={activeDecision.versionTag || ''}
+                          onChange={(e) =>
+                            updateDecision(activeDecision.id, (d) => ({
+                              ...d,
+                              versionTag: e.target.value,
+                            }))
+                          }
+                          placeholder="v1.0.0"
+                          className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setViewMode('table')}
+                  className={`w-full px-3 py-2 text-xs font-semibold text-white rounded-md cursor-pointer ${
+                    isActiveExpression
+                      ? 'bg-violet-600 hover:bg-violet-700'
+                      : 'bg-blue-600 hover:bg-blue-700'
+                  }`}
+                >
+                  {isActiveExpression ? 'Edit FEEL Expression' : 'Edit Decision Table'}
+                </button>
+
+                {/* Input & Output Parameters Summary (Matching BPMN Inspector) */}
+                <div className="pt-3 border-t border-slate-200 space-y-3">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-xs font-semibold text-slate-800">
+                        Input Parameters ({activeDecision.inputs.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={addInputColumn}
+                        className="text-[11px] font-medium text-blue-600 hover:underline flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" /> Add
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {activeDecision.inputs.map((inp) => (
+                        <div
+                          key={inp.id}
+                          className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-900 truncate">
+                              {inp.label || inp.inputVariable}
+                            </p>
+                            <p className="text-[10px] font-mono text-slate-500 truncate">
+                              {inp.schemaPath || '(unbound)'} · {inp.typeRef}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openEditParamModal('input', inp.id)}
+                            className="p-1 text-slate-400 hover:text-blue-600 cursor-pointer shrink-0"
+                            title="Edit parameter properties"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-xs font-semibold text-slate-800">
+                        Output Parameters ({activeDecision.outputs.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={addOutputColumn}
+                        className="text-[11px] font-medium text-emerald-700 hover:underline flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" /> Add
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {activeDecision.outputs.map((out) => (
+                        <div
+                          key={out.id}
+                          className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-900 truncate">
+                              {out.label || out.name}
+                            </p>
+                            <p className="text-[10px] font-mono text-slate-500 truncate">
+                              {out.schemaPath || out.name} · {out.typeRef}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openEditParamModal('output', out.id)}
+                            className="p-1 text-slate-400 hover:text-emerald-700 cursor-pointer shrink-0"
+                            title="Edit parameter properties"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* DRD Dependencies */}
+                <div className="pt-3 border-t border-slate-200 space-y-2">
+                  <p className="text-xs font-semibold text-slate-700">
+                    DRD Dependencies
+                  </p>
+                  {dmnModel.requirements
+                    .filter((r) => r.targetDecisionId === activeDecision.id)
+                    .map((req) => (
+                      <div
+                        key={req.id}
+                        className="flex items-center justify-between text-xs p-2 bg-slate-50 border border-slate-200 rounded"
+                      >
+                        <span className="truncate text-slate-700">
+                          {req.kind === 'requiredDecision'
+                            ? dmnModel.decisions.find((d) => d.id === req.sourceId)?.name
+                            : req.kind === 'requiredInput'
+                            ? dmnModel.inputData.find((i) => i.id === req.sourceId)?.name
+                            : dmnModel.knowledgeSources.find((k) => k.id === req.sourceId)
+                                ?.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeDmnModel({
+                              ...dmnModel,
+                              requirements: dmnModel.requirements.filter(
+                                (item) => item.id !== req.id
+                              ),
+                            })
+                          }
+                          className="text-slate-400 hover:text-red-600 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              </>
+            )}
+
+            {selectedInputData && (
+              <>
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] font-semibold text-slate-600">DRD Input Data</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        inputData: dmnModel.inputData.filter(
+                          (i) => i.id !== selectedInputData.id
+                        ),
+                        requirements: dmnModel.requirements.filter(
+                          (r) => r.sourceId !== selectedInputData.id
+                        ),
+                      });
+                      setDrdSelected(null);
+                    }}
+                    className="text-slate-400 hover:text-red-600 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+                <ObjectDiagnosticsPanel
+                  diagnostics={diagnosticsByTarget.get(selectedInputData.id) || []}
+                />
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Name
+                  </label>
+                  <input
+                    type="text"
+                    value={selectedInputData.name}
+                    onFocus={() => {
+                      if (!selectedInputData.key.trim()) {
+                        autoIdSessionRef.current = `inputData:${selectedInputData.id}`;
+                      }
+                    }}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      const sessionKey = `inputData:${selectedInputData.id}`;
+                      const shouldGen =
+                        autoIdSessionRef.current === sessionKey ||
+                        !selectedInputData.key.trim();
+                      if (shouldGen) autoIdSessionRef.current = sessionKey;
+                      const siblingIds = dmnModel.inputData
+                        .filter((i) => i.id !== selectedInputData.id)
+                        .map((i) => i.key);
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        inputData: dmnModel.inputData.map((i) =>
+                          i.id === selectedInputData.id
+                            ? {
+                                ...i,
+                                name: nextName,
+                                ...(shouldGen
+                                  ? {
+                                      key: generatePrefixedId(
+                                        'InputData',
+                                        nextName,
+                                        siblingIds
+                                      ),
+                                    }
+                                  : {}),
+                              }
+                            : i
+                        ),
+                      });
+                    }}
+                    onBlur={() => {
+                      autoIdSessionRef.current = null;
+                    }}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Input Data ID
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={selectedInputData.key}
+                      onChange={(e) => {
+                        autoIdSessionRef.current = null;
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          inputData: dmnModel.inputData.map((i) =>
+                            i.id === selectedInputData.id
+                              ? { ...i, key: e.target.value }
+                              : i
+                          ),
+                        });
+                      }}
+                      placeholder="Auto-generated from name when empty"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const siblingIds = dmnModel.inputData
+                          .filter((i) => i.id !== selectedInputData.id)
+                          .map((i) => i.key);
+                        const nextKey = generatePrefixedId(
+                          'InputData',
+                          selectedInputData.name || 'InputData',
+                          siblingIds
+                        );
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          inputData: dmnModel.inputData.map((i) =>
+                            i.id === selectedInputData.id ? { ...i, key: nextKey } : i
+                          ),
+                        });
+                      }}
+                      title="Auto-generate Input Data ID"
+                      aria-label="Auto-generate Input Data ID"
+                      className="p-1.5 text-slate-600 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 border border-slate-200 rounded-md cursor-pointer shrink-0"
+                    >
+                      <Wand2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-2 pt-2 border-t border-slate-200">
+                  <p className="text-xs font-semibold text-slate-800">
+                    Provided Schema Variables
+                  </p>
+                  {selectedInputData.variablePaths.map((vp) => {
+                    const vMeta = varByPath.get(vp);
+                    return (
+                      <div
+                        key={vp}
+                        className="flex items-center justify-between text-xs px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded gap-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-medium text-slate-900 truncate">
+                            {vMeta?.friendlyName || vp}
+                          </p>
+                          <p className="font-mono text-[10px] text-slate-500 truncate">{vp}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeDmnModel({
+                              ...dmnModel,
+                              inputData: dmnModel.inputData.map((i) =>
+                                i.id === selectedInputData.id
+                                  ? {
+                                      ...i,
+                                      variablePaths: i.variablePaths.filter((p) => p !== vp),
+                                    }
+                                  : i
+                              ),
+                            })
+                          }
+                          className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  <VariablePicker
+                    value=""
+                    placeholder="+ Pick or create variable..."
+                    variables={schemaVariables}
+                    databaseSources={databaseSources}
+                    decisions={dmnModel.decisions}
+                    onSelect={(path) => {
+                      if (!selectedInputData.variablePaths.includes(path)) {
+                        const updated = {
+                          ...dmnModel,
+                          inputData: dmnModel.inputData.map((i) =>
+                            i.id === selectedInputData.id
+                              ? { ...i, variablePaths: [...i.variablePaths, path] }
+                              : i
+                          ),
+                        };
+                        onChangeDmnModel(
+                          syncDrdSourceVariablesToConnectedDecisions(
+                            updated,
+                            'inputData',
+                            selectedInputData.id,
+                            path,
+                            schemaVariables
+                          )
+                        );
+                      }
+                    }}
+                    onCreateVariable={(newVar) => {
+                      onCreateVariable(newVar);
+                      const updated = {
+                        ...dmnModel,
+                        inputData: dmnModel.inputData.map((i) =>
+                          i.id === selectedInputData.id
+                            ? { ...i, variablePaths: [...i.variablePaths, newVar.path] }
+                            : i
+                        ),
+                      };
+                      onChangeDmnModel(
+                        syncDrdSourceVariablesToConnectedDecisions(
+                          updated,
+                          'inputData',
+                          selectedInputData.id,
+                          newVar.path,
+                          schemaVariables
+                        )
+                      );
+                    }}
+                  />
+                </div>
+              </>
+            )}
+
+            {selectedKnowledgeSource && (
+              <>
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] font-semibold text-slate-600">
+                    DRD Knowledge Source
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        knowledgeSources: dmnModel.knowledgeSources.filter(
+                          (k) => k.id !== selectedKnowledgeSource.id
+                        ),
+                        requirements: dmnModel.requirements.filter(
+                          (r) => r.sourceId !== selectedKnowledgeSource.id
+                        ),
+                      });
+                      setDrdSelected(null);
+                    }}
+                    className="text-slate-400 hover:text-red-600 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+                <ObjectDiagnosticsPanel
+                  diagnostics={diagnosticsByTarget.get(selectedKnowledgeSource.id) || []}
+                />
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Source Type
+                  </label>
+                  <select
+                    value={selectedKnowledgeSource.sourceType}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                          k.id === selectedKnowledgeSource.id
+                            ? {
+                                ...k,
+                                sourceType: e.target.value as DmnKnowledgeSource['sourceType'],
+                              }
+                            : k
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+                  >
+                    <option value="policy">Business Policy</option>
+                    <option value="database">Database Lookup</option>
+                    <option value="regulation">Regulation</option>
+                    <option value="model">Analytical Model</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Name
+                  </label>
+                  <input
+                    type="text"
+                    value={selectedKnowledgeSource.name}
+                    onFocus={() => {
+                      if (!selectedKnowledgeSource.key.trim()) {
+                        autoIdSessionRef.current = `knowledgeSource:${selectedKnowledgeSource.id}`;
+                      }
+                    }}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      const sessionKey = `knowledgeSource:${selectedKnowledgeSource.id}`;
+                      const shouldGen =
+                        autoIdSessionRef.current === sessionKey ||
+                        !selectedKnowledgeSource.key.trim();
+                      if (shouldGen) autoIdSessionRef.current = sessionKey;
+                      const siblingIds = dmnModel.knowledgeSources
+                        .filter((k) => k.id !== selectedKnowledgeSource.id)
+                        .map((k) => k.key);
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                          k.id === selectedKnowledgeSource.id
+                            ? {
+                                ...k,
+                                name: nextName,
+                                ...(shouldGen
+                                  ? {
+                                      key: generatePrefixedId(
+                                        'KnowledgeSource',
+                                        nextName,
+                                        siblingIds
+                                      ),
+                                    }
+                                  : {}),
+                              }
+                            : k
+                        ),
+                      });
+                    }}
+                    onBlur={() => {
+                      autoIdSessionRef.current = null;
+                    }}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Knowledge Source ID
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={selectedKnowledgeSource.key}
+                      onChange={(e) => {
+                        autoIdSessionRef.current = null;
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                            k.id === selectedKnowledgeSource.id
+                              ? { ...k, key: e.target.value }
+                              : k
+                          ),
+                        });
+                      }}
+                      placeholder="Auto-generated from name when empty"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const siblingIds = dmnModel.knowledgeSources
+                          .filter((k) => k.id !== selectedKnowledgeSource.id)
+                          .map((k) => k.key);
+                        const nextKey = generatePrefixedId(
+                          'KnowledgeSource',
+                          selectedKnowledgeSource.name || 'KnowledgeSource',
+                          siblingIds
+                        );
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                            k.id === selectedKnowledgeSource.id
+                              ? { ...k, key: nextKey }
+                              : k
+                          ),
+                        });
+                      }}
+                      title="Auto-generate Knowledge Source ID"
+                      aria-label="Auto-generate Knowledge Source ID"
+                      className="p-1.5 text-slate-600 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 border border-slate-200 rounded-md cursor-pointer shrink-0"
+                    >
+                      <Wand2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {selectedKnowledgeSource.sourceType === 'database' && (
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Linked Database Source
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <Database className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <select
+                        value={selectedKnowledgeSource.databaseSourceId || ''}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                              k.id === selectedKnowledgeSource.id
+                                ? { ...k, databaseSourceId: e.target.value }
+                                : k
+                            ),
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+                      >
+                        <option value="">Select DB source...</option>
+                        {databaseSources.map((db) => (
+                          <option key={db.id} value={db.id}>
+                            {db.name} ({db.tableName})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2 pt-2 border-t border-slate-200">
+                  <p className="text-xs font-semibold text-slate-800">
+                    Governed / DB Parameters
+                  </p>
+                  {selectedKnowledgeSource.referencedPaths.map((vp) => {
+                    const vMeta = varByPath.get(vp);
+                    return (
+                      <div
+                        key={vp}
+                        className="flex items-center justify-between text-xs px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded gap-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-medium text-slate-900 truncate">
+                            {vMeta?.friendlyName || vp}
+                          </p>
+                          <p className="font-mono text-[10px] text-slate-500 truncate">{vp}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeDmnModel({
+                              ...dmnModel,
+                              knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                                k.id === selectedKnowledgeSource.id
+                                  ? {
+                                      ...k,
+                                      referencedPaths: k.referencedPaths.filter(
+                                        (p) => p !== vp
+                                      ),
+                                    }
+                                  : k
+                              ),
+                            })
+                          }
+                          className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  <VariablePicker
+                    value=""
+                    placeholder="+ Pick or create parameter..."
+                    variables={schemaVariables}
+                    databaseSources={databaseSources}
+                    decisions={dmnModel.decisions}
+                    onSelect={(path) => {
+                      if (!selectedKnowledgeSource.referencedPaths.includes(path)) {
+                        const updated = {
+                          ...dmnModel,
+                          knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                            k.id === selectedKnowledgeSource.id
+                              ? {
+                                  ...k,
+                                  referencedPaths: [...k.referencedPaths, path],
+                                }
+                              : k
+                          ),
+                        };
+                        onChangeDmnModel(
+                          syncDrdSourceVariablesToConnectedDecisions(
+                            updated,
+                            'knowledgeSource',
+                            selectedKnowledgeSource.id,
+                            path,
+                            schemaVariables
+                          )
+                        );
+                      }
+                    }}
+                    onCreateVariable={(newVar) => {
+                      onCreateVariable(newVar);
+                      const updated = {
+                        ...dmnModel,
+                        knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                          k.id === selectedKnowledgeSource.id
+                            ? {
+                                ...k,
+                                referencedPaths: [...k.referencedPaths, newVar.path],
+                              }
+                            : k
+                        ),
+                      };
+                      onChangeDmnModel(
+                        syncDrdSourceVariablesToConnectedDecisions(
+                          updated,
+                          'knowledgeSource',
+                          selectedKnowledgeSource.id,
+                          newVar.path,
+                          schemaVariables
+                        )
+                      );
+                    }}
+                  />
+                </div>
+              </>
+            )}
+
+            {selectedBkm && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] font-semibold text-teal-700">
+                    Business Knowledge Model (BKM)
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        businessKnowledgeModels: (
+                          dmnModel.businessKnowledgeModels || []
+                        ).filter((b) => b.id !== selectedBkm.id),
+                        requirements: dmnModel.requirements.filter(
+                          (r) =>
+                            r.sourceId !== selectedBkm.id &&
+                            r.targetDecisionId !== selectedBkm.id
+                        ),
+                      });
+                      setDrdSelected(null);
+                    }}
+                    className="text-slate-400 hover:text-red-600 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+                <ObjectDiagnosticsPanel
+                  diagnostics={diagnosticsByTarget.get(selectedBkm.id) || []}
+                />
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Name
+                  </label>
+                  <input
+                    type="text"
+                    value={selectedBkm.name}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        businessKnowledgeModels: (
+                          dmnModel.businessKnowledgeModels || []
+                        ).map((b) =>
+                          b.id === selectedBkm.id ? { ...b, name: e.target.value } : b
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    BKM ID
+                  </label>
+                  <input
+                    type="text"
+                    value={selectedBkm.key}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        businessKnowledgeModels: (
+                          dmnModel.businessKnowledgeModels || []
+                        ).map((b) =>
+                          b.id === selectedBkm.id ? { ...b, key: e.target.value } : b
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    FEEL Function / Expression
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={selectedBkm.expressionText || ''}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        businessKnowledgeModels: (
+                          dmnModel.businessKnowledgeModels || []
+                        ).map((b) =>
+                          b.id === selectedBkm.id
+                            ? { ...b, expressionText: e.target.value }
+                            : b
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                  />
+                </div>
+              </div>
+            )}
+
+            {selectedDecisionService && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] font-semibold text-slate-600">
+                    DMN Decision Service
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        decisionServices: (dmnModel.decisionServices || []).filter(
+                          (s) => s.id !== selectedDecisionService.id
+                        ),
+                      });
+                      setDrdSelected(null);
+                    }}
+                    className="text-slate-400 hover:text-red-600 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+                <ObjectDiagnosticsPanel
+                  diagnostics={diagnosticsByTarget.get(selectedDecisionService.id) || []}
+                />
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Name
+                  </label>
+                  <input
+                    type="text"
+                    value={selectedDecisionService.name}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                          s.id === selectedDecisionService.id
+                            ? { ...s, name: e.target.value }
+                            : s
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Service ID
+                  </label>
+                  <input
+                    type="text"
+                    value={selectedDecisionService.key}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                          s.id === selectedDecisionService.id
+                            ? { ...s, key: e.target.value }
+                            : s
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                  />
+                </div>
+              </div>
+            )}
+
+            {selectedAnnotation && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] font-semibold text-amber-700">
+                    DRD Text Annotation
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        textAnnotations: (dmnModel.textAnnotations || []).filter(
+                          (a) => a.id !== selectedAnnotation.id
+                        ),
+                        associations: (dmnModel.associations || []).filter(
+                          (assoc) =>
+                            assoc.sourceId !== selectedAnnotation.id &&
+                            assoc.targetId !== selectedAnnotation.id
+                        ),
+                      });
+                      setDrdSelected(null);
+                    }}
+                    className="text-slate-400 hover:text-red-600 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+                <ObjectDiagnosticsPanel
+                  diagnostics={diagnosticsByTarget.get(selectedAnnotation.id) || []}
+                />
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Annotation Text
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={selectedAnnotation.text}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+                          a.id === selectedAnnotation.id
+                            ? { ...a, text: e.target.value }
+                            : a
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Annotation ID
+                  </label>
+                  <input
+                    type="text"
+                    value={selectedAnnotation.key}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+                          a.id === selectedAnnotation.id
+                            ? { ...a, key: e.target.value }
+                            : a
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                  />
+                </div>
+              </div>
+            )}
+
+            {selectedAssociation && (() => {
+              const resolveNodeLabel = (id: string) =>
+                dmnModel.decisions.find((d) => d.id === id)?.name ||
+                dmnModel.inputData.find((i) => i.id === id)?.name ||
+                dmnModel.knowledgeSources.find((k) => k.id === id)?.name ||
+                (dmnModel.businessKnowledgeModels || []).find((b) => b.id === id)?.name ||
+                (dmnModel.decisionServices || []).find((s) => s.id === id)?.name ||
+                (dmnModel.textAnnotations || []).find((a) => a.id === id)?.text ||
+                id;
+              return (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <p className="text-[11px] font-semibold text-slate-600">
+                      DRD Association Link
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          associations: (dmnModel.associations || []).filter(
+                            (assoc) => assoc.id !== selectedAssociation.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }}
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <ObjectDiagnosticsPanel
+                    diagnostics={diagnosticsByTarget.get(selectedAssociation.id) || []}
+                  />
+                  <div className="space-y-2 text-xs bg-slate-50 border border-slate-200 rounded-md p-3">
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">From Source</p>
+                      <p className="font-medium text-slate-900 break-words">
+                        {resolveNodeLabel(selectedAssociation.sourceId)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">To Target</p>
+                      <p className="font-medium text-slate-900 break-words">
+                        {resolveNodeLabel(selectedAssociation.targetId)}
+                      </p>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Association ID
+                    </label>
+                    <input
+                      type="text"
+                      value={selectedAssociation.key || selectedAssociation.id}
+                      onChange={(e) =>
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          associations: (dmnModel.associations || []).map((assoc) =>
+                            assoc.id === selectedAssociation.id
+                              ? { ...assoc, key: e.target.value }
+                              : assoc
+                          ),
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
+            {!drdSelected && (
+              <div className="space-y-3">
+                <div>
+                  <p className="text-[11px] font-semibold text-slate-500">DRD Overview</p>
+                  <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
+                    {drds.find((g) => g.id === activeDrdId)?.name || dmnModel.name}
+                  </h3>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1.5 text-xs text-slate-600">
+                  <p>
+                    {drdDecisions.filter((d) => d.decisionKind !== 'literalExpression').length}{' '}
+                    Decision Tables
+                  </p>
+                  <p>
+                    {drdDecisions.filter((d) => d.decisionKind === 'literalExpression').length}{' '}
+                    FEEL Expressions
+                  </p>
+                  <p>{drdInputData.length} Input Data Nodes</p>
+                  <p>{drdKnowledgeSources.length} Knowledge Sources</p>
+                  {drdBkms.length > 0 && <p>{drdBkms.length} Business Knowledge Models</p>}
+                  {drdDecisionServices.length > 0 && (
+                    <p>{drdDecisionServices.length} Decision Services</p>
+                  )}
+                  <p>{drdRequirements.length} Requirement Links</p>
+                </div>
+                <p className="text-xs text-slate-500">
+                  Click any symbol or connection on the DRD graph to inspect or edit it, or add a DMN Table / Expression above.
+                </p>
+              </div>
+            )}
+          </aside>
+        </div>
+      )}
+
+      {editingParam && (
+        <ParameterPropertiesModal
+          open={Boolean(editingParam)}
+          title={
+            editingParam.role === 'input'
+              ? 'Input Parameter Properties'
+              : 'Output Parameter Properties'
+          }
+          initial={editingParam.draft}
+          isDbReadonlyPath={editingParam.isDbReadonlyPath}
+          onSave={handleSaveParamProperties}
+          onClose={() => setEditingParam(null)}
+        />
+      )}
+    </div>
+  );
+}

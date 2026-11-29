@@ -1,0 +1,984 @@
+import {
+  BpmnNode,
+  BpmnProcess,
+  ConsistencyRuleSettings,
+  DmnDecisionTable,
+  DmnModel,
+  EngineTargetProfile,
+  FlattenedSchemaVariable,
+  ValidationDiagnostic,
+  VariableMapping,
+  WorkspaceProject,
+} from '../types/model';
+import { mergeConsistencyRules } from './consistencyRules';
+import { evaluateFeelExpression, sortDecisionsTopologically } from './dmnEvaluator';
+import { validateJuelExpression, validateUnaryTest } from './juel';
+import { flattenSchemaVariables, toCamundaTypeRef } from './schemaSync';
+
+/**
+ * Collects all schema paths required by a DMN decision and its upstream DRD dependencies.
+ */
+export function getTransitiveDmnInputs(
+  dmnModel: DmnModel,
+  decisionId: string
+): { schemaPath: string; inputVariable: string; fromDecision?: string }[] {
+  const topo = sortDecisionsTopologically(dmnModel, decisionId);
+  const target = dmnModel.decisions.find((d) => d.id === decisionId);
+  if (!target) return [];
+
+  const upstreamOutputs = new Set<string>();
+  const collected = new Map<string, { schemaPath: string; inputVariable: string; fromDecision?: string }>();
+
+  for (const decId of topo.orderedDecisionIds) {
+    const dec = dmnModel.decisions.find((d) => d.id === decId);
+    if (!dec) continue;
+
+    for (const inp of dec.inputs) {
+      if (!inp.schemaPath) continue;
+      if (inp.sourceKind === 'dmnOutput' && upstreamOutputs.has(inp.schemaPath)) {
+        continue;
+      }
+      if (!collected.has(inp.schemaPath)) {
+        collected.set(inp.schemaPath, {
+          schemaPath: inp.schemaPath,
+          inputVariable: inp.inputVariable || inp.schemaPath.split('.').pop() || inp.schemaPath,
+          fromDecision: dec.id === decisionId ? undefined : dec.name,
+        });
+      }
+    }
+
+    for (const out of dec.outputs) {
+      if (out.schemaPath) upstreamOutputs.add(out.schemaPath);
+    }
+  }
+
+  return Array.from(collected.values());
+}
+
+/**
+ * Automatically maps BPMN Business Rule / Expression Task inputs & outputs from the linked DMN table & DRD chain,
+ * preserving any user-added custom (non-autoMapped) parameter rows.
+ */
+export function autoMapBusinessRuleTask(
+  node: BpmnNode,
+  dmnModel: DmnModel
+): BpmnNode {
+  const decision = dmnModel.decisions.find(
+    (d) => d.decisionKey === node.decisionRef || d.id === node.decisionRef
+  );
+  if (!decision) return node;
+
+  const requiredInputs = getTransitiveDmnInputs(dmnModel, decision.id);
+
+  const autoInputs: VariableMapping[] = requiredInputs.map((req, idx) => ({
+    id: `map_in_${idx}_${req.schemaPath}`,
+    localName: req.inputVariable,
+    schemaPath: req.schemaPath,
+    expression: `\${${req.schemaPath}}`,
+    direction: 'input',
+    autoMapped: true,
+  }));
+  const autoInputPaths = new Set(autoInputs.map((m) => m.schemaPath));
+  const customInputs = node.inputMappings.filter(
+    (m) => !m.autoMapped && !autoInputPaths.has(m.schemaPath)
+  );
+  const inputMappings = [...autoInputs, ...customInputs];
+
+  const mapDecisionResult =
+    decision.hitPolicy === 'COLLECT' || decision.hitPolicy === 'RULE ORDER'
+      ? 'resultList'
+      : decision.outputs.length === 1
+      ? 'singleEntry'
+      : 'singleResult';
+
+  const primaryOut = decision.outputs[0];
+  const resultVariable =
+    node.resultVariable ||
+    (decision.outputs.length === 1 && primaryOut?.schemaPath
+      ? primaryOut.schemaPath
+      : `${decision.decisionKey}Result`);
+
+  const autoOutputs: VariableMapping[] = decision.outputs
+    .filter((o) => Boolean(o.schemaPath))
+    .map((out, idx) => ({
+      id: `map_out_${idx}_${out.schemaPath}`,
+      localName: out.name || out.schemaPath,
+      schemaPath: out.schemaPath,
+      expression:
+        decision.outputs.length === 1
+          ? `\${${resultVariable}}`
+          : `\${${resultVariable}.${out.name}}`,
+      direction: 'output',
+      autoMapped: true,
+    }));
+  const autoOutputPaths = new Set(autoOutputs.map((m) => m.schemaPath));
+  const customOutputs = node.outputMappings.filter(
+    (m) => !m.autoMapped && !autoOutputPaths.has(m.schemaPath)
+  );
+  const outputMappings = [...autoOutputs, ...customOutputs];
+
+  return {
+    ...node,
+    decisionRef: decision.decisionKey,
+    resultVariable,
+    mapDecisionResult,
+    inputMappings,
+    outputMappings,
+  };
+}
+
+function mappingsEqual(a: VariableMapping[], b: VariableMapping[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].localName !== b[i].localName ||
+      a[i].schemaPath !== b[i].schemaPath ||
+      a[i].expression !== b[i].expression ||
+      a[i].direction !== b[i].direction ||
+      Boolean(a[i].autoMapped) !== Boolean(b[i].autoMapped)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Keeps all Business Rule Tasks & FEEL Expression Tasks across the workspace
+ * continuously synchronized whenever DMN tables, expressions, or DRD links change.
+ */
+export function syncAllBpmnDecisionTasksWithDmn(
+  processes: BpmnProcess[],
+  dmnModel: DmnModel
+): BpmnProcess[] {
+  let anyProcessChanged = false;
+  const nextProcesses = processes.map((proc) => {
+    let procChanged = false;
+    const nextNodes = proc.nodes.map((node) => {
+      if (
+        (node.type !== 'businessRuleTask' && node.type !== 'expressionTask') ||
+        !node.decisionRef
+      ) {
+        return node;
+      }
+      const synced = autoMapBusinessRuleTask(node, dmnModel);
+      if (
+        synced === node ||
+        (synced.decisionRef === node.decisionRef &&
+          synced.resultVariable === node.resultVariable &&
+          synced.mapDecisionResult === node.mapDecisionResult &&
+          mappingsEqual(synced.inputMappings, node.inputMappings) &&
+          mappingsEqual(synced.outputMappings, node.outputMappings))
+      ) {
+        return node;
+      }
+      procChanged = true;
+      return synced;
+    });
+    if (!procChanged) return proc;
+    anyProcessChanged = true;
+    return { ...proc, nodes: nextNodes };
+  });
+  return anyProcessChanged ? nextProcesses : processes;
+}
+
+export function validateProject(project: WorkspaceProject): ValidationDiagnostic[] {
+  const diagnostics: ValidationDiagnostic[] = [];
+  const engineProfile: EngineTargetProfile = project.engineProfile || 'operaton';
+  const rules = mergeConsistencyRules(project.consistencyRules);
+
+  let idPatternRegex: RegExp | null = null;
+  if (rules.enforceElementIdPattern && rules.elementIdPattern.trim()) {
+    try {
+      idPatternRegex = new RegExp(rules.elementIdPattern.trim());
+    } catch {
+      idPatternRegex = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+    }
+  }
+
+  const decisionNamesById = Object.fromEntries(project.dmnModel.decisions.map((d) => [d.id, d.name]));
+  const flatVars = flattenSchemaVariables(project.schema, project.databaseSources, decisionNamesById);
+  const varByPath = new Map<string, FlattenedSchemaVariable>(flatVars.map((v) => [v.path, v]));
+  const decisionByKeyOrId = new Map<string, DmnDecisionTable>();
+  for (const dec of project.dmnModel.decisions) {
+    if (dec.decisionKey) decisionByKeyOrId.set(dec.decisionKey, dec);
+    decisionByKeyOrId.set(dec.id, dec);
+  }
+
+  const processByKey = new Map<string, BpmnProcess>();
+  for (const proc of project.processes) {
+    if (proc.processKey) processByKey.set(proc.processKey, proc);
+  }
+
+  // 1. Schema diagnostics
+  const seenPaths = new Set<string>();
+  for (const v of flatVars) {
+    if (seenPaths.has(v.path)) {
+      diagnostics.push({
+        id: `diag_dup_${v.path}`,
+        severity: 'error',
+        scope: 'schema',
+        targetId: v.field.id,
+        title: `Duplicate variable path "${v.path}"`,
+        message: 'Two fields in the schema resolve to the same path.',
+      });
+    }
+    seenPaths.add(v.path);
+
+    if (v.type === 'enum' && (!v.enumValues || v.enumValues.length === 0)) {
+      diagnostics.push({
+        id: `diag_enum_${v.field.id}`,
+        severity: 'error',
+        scope: 'schema',
+        targetId: v.field.id,
+        title: `Empty enum options on "${v.path}"`,
+        message: 'Enum fields must define at least one allowed value for DMN and JUEL type checking.',
+      });
+    }
+
+    if (v.field.inferred) {
+      diagnostics.push({
+        id: `diag_inf_${v.field.id}`,
+        severity: 'warning',
+        scope: 'schema',
+        targetId: v.field.id,
+        title: `Inferred imported variable "${v.path}"`,
+        message: `Imported from XML with inferred type "${v.type}". Confirm or refine its schema definition.`,
+        fixAction: {
+          label: 'Confirm Type',
+          kind: 'confirmInferred',
+          nodeId: v.field.id,
+        },
+      });
+    }
+
+    if (v.sourceKind === 'database') {
+      const dbExists = project.databaseSources.some((db) => db.id === v.field.sourceRef);
+      if (!dbExists) {
+        diagnostics.push({
+          id: `diag_db_${v.field.id}`,
+          severity: 'error',
+          scope: 'schema',
+          targetId: v.field.id,
+          title: `Missing Database Source on "${v.path}"`,
+          message: 'Database parameter references a database connection that no longer exists.',
+        });
+      }
+    }
+  }
+
+  // 2. DRD diagnostics
+  const topo = sortDecisionsTopologically(project.dmnModel);
+  if (topo.hasCycle) {
+    diagnostics.push({
+      id: 'diag_drd_cycle',
+      severity: 'error',
+      scope: 'drd',
+      targetId: topo.cycleNodes[0] || project.dmnModel.decisions[0]?.id || 'drd',
+      title: 'Circular DRD decision dependency',
+      message: 'DMN tables cannot form a circular requiredDecision loop.',
+    });
+  }
+
+  for (const inpData of project.dmnModel.inputData) {
+    if (inpData.variablePaths.length === 0) {
+      diagnostics.push({
+        id: `diag_inpdata_${inpData.id}`,
+        severity: 'warning',
+        scope: 'drd',
+        targetId: inpData.id,
+        title: `Input Data "${inpData.name}" has no bound variables`,
+        message: 'Bind existing schema variables or create new variables on this Input Data node.',
+      });
+    }
+    for (const p of inpData.variablePaths) {
+      if (!varByPath.has(p)) {
+        diagnostics.push({
+          id: `diag_inpdata_missing_${inpData.id}_${p}`,
+          severity: 'error',
+          scope: 'drd',
+          targetId: inpData.id,
+          title: `Unresolved Input Data variable "${p}"`,
+          message: `Input Data "${inpData.name}" references "${p}", which is missing from the variable schema.`,
+        });
+      }
+    }
+  }
+
+  for (const ks of project.dmnModel.knowledgeSources) {
+    if (ks.sourceType === 'database' && ks.databaseSourceId) {
+      if (!project.databaseSources.some((d) => d.id === ks.databaseSourceId)) {
+        diagnostics.push({
+          id: `diag_ks_db_${ks.id}`,
+          severity: 'error',
+          scope: 'drd',
+          targetId: ks.id,
+          title: `Broken DB link on Knowledge Source "${ks.name}"`,
+          message: 'Referenced Database Source does not exist.',
+        });
+      }
+    }
+    for (const p of ks.referencedPaths) {
+      if (!varByPath.has(p)) {
+        diagnostics.push({
+          id: `diag_ks_var_${ks.id}_${p}`,
+          severity: 'error',
+          scope: 'drd',
+          targetId: ks.id,
+          title: `Unresolved Knowledge Source variable "${p}"`,
+          message: `Knowledge Source "${ks.name}" references unknown variable "${p}".`,
+        });
+      }
+    }
+  }
+
+  // 3. DMN Decision Table diagnostics
+  for (const decision of project.dmnModel.decisions) {
+    validateDecisionTable(
+      decision,
+      project.dmnModel,
+      varByPath,
+      engineProfile,
+      rules,
+      idPatternRegex,
+      diagnostics
+    );
+  }
+
+  // 4. BPMN Process diagnostics (O(N) cross-process indexed checks)
+  const seenProcessKeys = new Set<string>();
+  for (const process of project.processes) {
+    if (seenProcessKeys.has(process.processKey)) {
+      diagnostics.push({
+        id: `diag_bpmn_dup_prockey_${process.id}`,
+        severity: 'error',
+        scope: 'bpmn',
+        targetId: process.id,
+        processId: process.id,
+        title: `Duplicate Process Key "${process.processKey}"`,
+        message: 'Each deployable BPMN process must have a unique process ID (processKey).',
+      });
+    }
+    seenProcessKeys.add(process.processKey);
+
+    validateBpmnProcess(
+      process,
+      project.dmnModel,
+      decisionByKeyOrId,
+      processByKey,
+      varByPath,
+      engineProfile,
+      rules,
+      idPatternRegex,
+      diagnostics
+    );
+  }
+
+  return diagnostics;
+}
+
+function validateDecisionTable(
+  decision: DmnDecisionTable,
+  dmnModel: DmnModel,
+  varByPath: Map<string, FlattenedSchemaVariable>,
+  engineProfile: EngineTargetProfile,
+  rules: ConsistencyRuleSettings,
+  idPatternRegex: RegExp | null,
+  diagnostics: ValidationDiagnostic[]
+) {
+  if (idPatternRegex && !idPatternRegex.test(decision.decisionKey || '')) {
+    diagnostics.push({
+      id: `diag_dmn_id_pattern_${decision.id}`,
+      severity: 'error',
+      scope: 'dmn',
+      targetId: decision.id,
+      ruleId: 'enforceElementIdPattern',
+      title: `Invalid Decision ID "${decision.decisionKey || '(empty)'}"`,
+      message: `Decision ID in "${decision.name}" must match rule pattern ${rules.elementIdPattern}.`,
+    });
+  }
+
+  if (
+    rules.requireProcessHistoryTtl &&
+    engineProfile !== 'camunda8' &&
+    !(decision.historyTimeToLive || '').trim()
+  ) {
+    diagnostics.push({
+      id: `diag_dmn_ttl_${decision.id}`,
+      severity: 'warning',
+      scope: 'dmn',
+      targetId: decision.id,
+      ruleId: 'requireProcessHistoryTtl',
+      title: `Missing DMN historyTimeToLive on "${decision.name}"`,
+      message: 'Camunda 7 / Operaton recommends specifying historyTimeToLive (e.g. P180D) on DMN decisions.',
+    });
+  }
+
+  if (decision.inputs.length === 0) {
+    diagnostics.push({
+      id: `diag_dmn_no_in_${decision.id}`,
+      severity: 'warning',
+      scope: 'dmn',
+      targetId: decision.id,
+      title: `DMN "${decision.name}" has no input columns`,
+      message: 'Add at least one input column bound to a schema variable.',
+    });
+  }
+
+  if (decision.outputs.length === 0) {
+    diagnostics.push({
+      id: `diag_dmn_no_out_${decision.id}`,
+      severity: 'error',
+      scope: 'dmn',
+      targetId: decision.id,
+      title: `DMN "${decision.name}" has no output columns`,
+      message: 'A DMN table requires at least one typed output column.',
+    });
+  }
+
+  for (const inp of decision.inputs) {
+    const schemaVar = varByPath.get(inp.schemaPath);
+    if (!inp.schemaPath || !schemaVar) {
+      diagnostics.push({
+        id: `diag_dmn_in_unbound_${decision.id}_${inp.id}`,
+        severity: 'error',
+        scope: 'dmn',
+        targetId: decision.id,
+        subTargetId: inp.id,
+        title: `Unbound DMN input "${inp.label || inp.inputVariable}"`,
+        message: `Input "${inp.schemaPath || '(none)'}" in "${decision.name}" is not bound to a valid schema variable.`,
+      });
+    } else {
+      const expectedCamunda = toCamundaTypeRef(schemaVar.type);
+      if (inp.typeRef !== expectedCamunda) {
+        diagnostics.push({
+          id: `diag_dmn_in_type_${decision.id}_${inp.id}`,
+          severity: 'error',
+          scope: 'dmn',
+          targetId: decision.id,
+          subTargetId: inp.id,
+          title: `Type mismatch on DMN input "${inp.label}"`,
+          message: `Column typeRef is "${inp.typeRef}", but schema path "${inp.schemaPath}" is "${schemaVar.type}" (${expectedCamunda}).`,
+        });
+      }
+      if (inp.requiredDecisionId) {
+        const up = dmnModel.decisions.find((d) => d.id === inp.requiredDecisionId);
+        if (!up) {
+          diagnostics.push({
+            id: `diag_dmn_reqdec_${decision.id}_${inp.id}`,
+            severity: 'error',
+            scope: 'dmn',
+            targetId: decision.id,
+            title: `Missing upstream DMN table for "${inp.label}"`,
+            message: 'Input references an upstream DMN decision that no longer exists.',
+          });
+        }
+      }
+    }
+  }
+
+  for (const out of decision.outputs) {
+    const schemaVar = varByPath.get(out.schemaPath);
+    if (!out.schemaPath || !schemaVar) {
+      diagnostics.push({
+        id: `diag_dmn_out_unbound_${decision.id}_${out.id}`,
+        severity: 'error',
+        scope: 'dmn',
+        targetId: decision.id,
+        subTargetId: out.id,
+        title: `Unbound DMN output "${out.label || out.name}"`,
+        message: `Output "${out.schemaPath || '(none)'}" in "${decision.name}" must bind to a schema variable.`,
+      });
+    } else {
+      const expectedCamunda = toCamundaTypeRef(schemaVar.type);
+      if (out.typeRef !== expectedCamunda) {
+        diagnostics.push({
+          id: `diag_dmn_out_type_${decision.id}_${out.id}`,
+          severity: 'error',
+          scope: 'dmn',
+          targetId: decision.id,
+          subTargetId: out.id,
+          title: `Type mismatch on DMN output "${out.label}"`,
+          message: `Output typeRef is "${out.typeRef}", but schema path "${out.schemaPath}" is "${schemaVar.type}" (${expectedCamunda}).`,
+        });
+      }
+    }
+  }
+
+  if (decision.decisionKind === 'literalExpression') {
+    if (!decision.expressionText || !decision.expressionText.trim()) {
+      diagnostics.push({
+        id: `diag_expr_empty_${decision.id}`,
+        severity: 'error',
+        scope: 'dmn',
+        targetId: decision.id,
+        title: `Empty FEEL expression on "${decision.name}"`,
+        message: 'Enter a FEEL expression formula for this Expression task.',
+      });
+    } else {
+      try {
+        const sampleCtx: Record<string, unknown> = {};
+        for (const inp of decision.inputs) {
+          if (inp.inputVariable) sampleCtx[inp.inputVariable] = 0;
+        }
+        evaluateFeelExpression(decision.expressionText, sampleCtx);
+      } catch (err) {
+        diagnostics.push({
+          id: `diag_expr_syntax_${decision.id}`,
+          severity: 'error',
+          scope: 'dmn',
+          targetId: decision.id,
+          title: `Invalid FEEL syntax in "${decision.name}"`,
+          message: err instanceof Error ? err.message : 'Unable to parse FEEL expression.',
+        });
+      }
+    }
+    return;
+  }
+
+  decision.rules.forEach((rule, rowIdx) => {
+    for (const inp of decision.inputs) {
+      const schemaVar = varByPath.get(inp.schemaPath);
+      const cell = rule.inputEntries[inp.id] ?? '-';
+      const check = validateUnaryTest(cell, inp.typeRef, schemaVar?.enumValues);
+      if (!check.valid) {
+        diagnostics.push({
+          id: `diag_dmn_cell_in_${decision.id}_${rule.id}_${inp.id}`,
+          severity: 'error',
+          scope: 'dmn',
+          targetId: decision.id,
+          subTargetId: rule.id,
+          title: `Invalid DMN cell in "${decision.name}" Row #${rowIdx + 1}`,
+          message: `${inp.label}: ${check.error}`,
+        });
+      }
+    }
+
+    for (const out of decision.outputs) {
+      const schemaVar = varByPath.get(out.schemaPath);
+      const cell = (rule.outputEntries[out.id] ?? '').trim();
+      if (!cell) {
+        diagnostics.push({
+          id: `diag_dmn_cell_out_empty_${decision.id}_${rule.id}_${out.id}`,
+          severity: 'warning',
+          scope: 'dmn',
+          targetId: decision.id,
+          subTargetId: rule.id,
+          title: `Empty output in "${decision.name}" Row #${rowIdx + 1}`,
+          message: `Output "${out.label}" is empty on row #${rowIdx + 1}.`,
+        });
+        continue;
+      }
+      if (schemaVar?.type === 'enum' && schemaVar.enumValues) {
+        const clean = cell.replace(/^["']|["']$/g, '');
+        if (!schemaVar.enumValues.includes(clean)) {
+          diagnostics.push({
+            id: `diag_dmn_cell_out_enum_${decision.id}_${rule.id}_${out.id}`,
+            severity: 'error',
+            scope: 'dmn',
+            targetId: decision.id,
+            subTargetId: rule.id,
+            title: `Invalid enum output in "${decision.name}" Row #${rowIdx + 1}`,
+            message: `"${clean}" is not a valid option for ${out.schemaPath} (${schemaVar.enumValues.join(', ')}).`,
+          });
+        }
+      } else if (out.typeRef === 'boolean' && cell !== 'true' && cell !== 'false') {
+        diagnostics.push({
+          id: `diag_dmn_cell_out_bool_${decision.id}_${rule.id}_${out.id}`,
+          severity: 'error',
+          scope: 'dmn',
+          targetId: decision.id,
+          subTargetId: rule.id,
+          title: `Invalid boolean output in "${decision.name}" Row #${rowIdx + 1}`,
+          message: `"${cell}" is not a valid boolean (expected true or false).`,
+        });
+      } else if ((out.typeRef === 'integer' || out.typeRef === 'double') && Number.isNaN(Number(cell))) {
+        diagnostics.push({
+          id: `diag_dmn_cell_out_num_${decision.id}_${rule.id}_${out.id}`,
+          severity: 'error',
+          scope: 'dmn',
+          targetId: decision.id,
+          subTargetId: rule.id,
+          title: `Invalid numeric output in "${decision.name}" Row #${rowIdx + 1}`,
+          message: `"${cell}" is not a valid ${out.typeRef}.`,
+        });
+      }
+    }
+  });
+}
+
+function validateBpmnProcess(
+  process: BpmnProcess,
+  dmnModel: DmnModel,
+  decisionByKeyOrId: Map<string, DmnDecisionTable>,
+  processByKey: Map<string, BpmnProcess>,
+  varByPath: Map<string, FlattenedSchemaVariable>,
+  engineProfile: EngineTargetProfile,
+  rules: ConsistencyRuleSettings,
+  idPatternRegex: RegExp | null,
+  diagnostics: ValidationDiagnostic[]
+) {
+  if (idPatternRegex && !idPatternRegex.test(process.processKey || '')) {
+    diagnostics.push({
+      id: `diag_bpmn_prockey_pattern_${process.id}`,
+      severity: 'error',
+      scope: 'bpmn',
+      targetId: process.id,
+      processId: process.id,
+      ruleId: 'enforceElementIdPattern',
+      title: `Invalid Process Key "${process.processKey || '(empty)'}"`,
+      message: `Process "${process.name}" Key must match ${rules.elementIdPattern}.`,
+    });
+  }
+
+  if (
+    rules.requireProcessHistoryTtl &&
+    engineProfile !== 'camunda8' &&
+    process.isExecutable &&
+    !(process.historyTimeToLive || '').trim()
+  ) {
+    diagnostics.push({
+      id: `diag_bpmn_proc_ttl_${process.id}`,
+      severity: 'warning',
+      scope: 'bpmn',
+      targetId: process.id,
+      processId: process.id,
+      ruleId: 'requireProcessHistoryTtl',
+      title: `Missing historyTimeToLive on "${process.name}"`,
+      message: 'Executable Camunda 7 / Operaton processes require historyTimeToLive (e.g. P180D).',
+    });
+  }
+
+  const hasStart = process.nodes.some((n) => n.type === 'startEvent');
+  const hasEnd = process.nodes.some((n) => n.type === 'endEvent');
+
+  if (!hasStart) {
+    diagnostics.push({
+      id: `diag_bpmn_nostart_${process.id}`,
+      severity: 'error',
+      scope: 'bpmn',
+      targetId: process.id,
+      processId: process.id,
+      title: `Process "${process.name}" has no Start Event`,
+      message: 'Every BPMN process requires at least one Start Event.',
+    });
+  }
+  if (!hasEnd) {
+    diagnostics.push({
+      id: `diag_bpmn_noend_${process.id}`,
+      severity: 'warning',
+      scope: 'bpmn',
+      targetId: process.id,
+      processId: process.id,
+      title: `Process "${process.name}" has no End Event`,
+      message: 'Add an End Event to cleanly terminate process instances.',
+    });
+  }
+
+  const incomingByNode = new Map<string, typeof process.edges>();
+  const outgoingByNode = new Map<string, typeof process.edges>();
+  for (const edge of process.edges) {
+    const inc = incomingByNode.get(edge.targetId) || [];
+    inc.push(edge);
+    incomingByNode.set(edge.targetId, inc);
+
+    const out = outgoingByNode.get(edge.sourceId) || [];
+    out.push(edge);
+    outgoingByNode.set(edge.sourceId, out);
+  }
+
+  const allVarsList = Array.from(varByPath.values());
+
+  for (const node of process.nodes) {
+    const incoming = incomingByNode.get(node.id) || [];
+    const outgoing = outgoingByNode.get(node.id) || [];
+    const isDataArtifact =
+      node.type === 'dataObjectReference' || node.type === 'dataStoreReference';
+
+    if (idPatternRegex && !idPatternRegex.test(node.elementId || '')) {
+      diagnostics.push({
+        id: `diag_bpmn_elid_pattern_${node.id}`,
+        severity: 'error',
+        scope: 'bpmn',
+        targetId: node.id,
+        processId: process.id,
+        ruleId: 'enforceElementIdPattern',
+        title: `Invalid Element ID "${node.elementId || '(empty)'}"`,
+        message: `Element "${node.name || node.id}" ID must match ${rules.elementIdPattern}.`,
+      });
+    }
+
+    if (
+      node.type !== 'startEvent' &&
+      node.type !== 'boundaryEvent' &&
+      !isDataArtifact &&
+      incoming.length === 0
+    ) {
+      diagnostics.push({
+        id: `diag_bpmn_orphan_${node.id}`,
+        severity: 'warning',
+        scope: 'bpmn',
+        targetId: node.id,
+        processId: process.id,
+        title: `Unreachable node "${node.name || node.elementId}"`,
+        message: `Element "${node.name || node.elementId}" has no incoming sequence flows.`,
+      });
+    }
+    if (node.type !== 'endEvent' && !isDataArtifact && outgoing.length === 0) {
+      diagnostics.push({
+        id: `diag_bpmn_deadend_${node.id}`,
+        severity: 'warning',
+        scope: 'bpmn',
+        targetId: node.id,
+        processId: process.id,
+        title: `Dead-end node "${node.name || node.elementId}"`,
+        message: `Element "${node.name || node.elementId}" has no outgoing sequence flows.`,
+      });
+    }
+
+    // Business Rule Task & Expression Task DMN bindings
+    if (node.type === 'businessRuleTask' || node.type === 'expressionTask') {
+      const linkedDecision = node.decisionRef
+        ? decisionByKeyOrId.get(node.decisionRef)
+        : undefined;
+      if (!node.decisionRef || !linkedDecision) {
+        diagnostics.push({
+          id: `diag_bpmn_brt_ref_${node.id}`,
+          severity: 'error',
+          scope: 'bpmn',
+          targetId: node.id,
+          processId: process.id,
+          title: `Missing DMN decisionRef on "${node.name}"`,
+          message:
+            node.type === 'expressionTask'
+              ? 'Select or create a FEEL Expression for this Expression Task.'
+              : 'Select or create a DMN Decision Table for this Business Rule Task.',
+        });
+      } else {
+        const requiredInputs = getTransitiveDmnInputs(dmnModel, linkedDecision.id);
+        const mappedSchemas = new Set(node.inputMappings.map((m) => m.schemaPath));
+        const missingInputs = requiredInputs.filter((req) => !mappedSchemas.has(req.schemaPath));
+
+        if (missingInputs.length > 0) {
+          diagnostics.push({
+            id: `diag_bpmn_brt_in_${node.id}`,
+            severity: 'error',
+            scope: 'bpmn',
+            targetId: node.id,
+            processId: process.id,
+            title: `Missing DMN input mappings on "${node.name}"`,
+            message: `Decision "${linkedDecision.name}" requires ${missingInputs.map((m) => m.schemaPath).join(', ')}.`,
+            fixAction: {
+              label: 'Sync from DMN',
+              kind: 'autoMapBpmn',
+              nodeId: node.id,
+            },
+          });
+        }
+
+        if (!node.resultVariable) {
+          diagnostics.push({
+            id: `diag_bpmn_brt_res_${node.id}`,
+            severity: 'error',
+            scope: 'bpmn',
+            targetId: node.id,
+            processId: process.id,
+            title: `Missing resultVariable on "${node.name}"`,
+            message: 'Specify resultVariable or sync outputs from the linked DMN decision.',
+            fixAction: {
+              label: 'Sync from DMN',
+              kind: 'autoMapBpmn',
+              nodeId: node.id,
+            },
+          });
+        }
+      }
+
+      if (
+        (node.decisionRefBinding === 'version' && !(node.decisionRefVersion || '').trim()) ||
+        (node.decisionRefBinding === 'versionTag' && !(node.decisionRefVersionTag || '').trim())
+      ) {
+        diagnostics.push({
+          id: `diag_bpmn_brt_ver_${node.id}`,
+          severity: 'error',
+          scope: 'bpmn',
+          targetId: node.id,
+          processId: process.id,
+          title: `Missing binding version on "${node.name}"`,
+          message: `decisionRefBinding="${node.decisionRefBinding}" requires a target version value.`,
+        });
+      }
+    }
+
+    // Call Activity cross-process validation
+    if (node.type === 'callActivity' && rules.requireCallActivityTargetExists) {
+      const targetKey = (node.calledElement || '').trim();
+      if (!targetKey) {
+        diagnostics.push({
+          id: `diag_bpmn_call_empty_${node.id}`,
+          severity: 'error',
+          scope: 'bpmn',
+          targetId: node.id,
+          processId: process.id,
+          ruleId: 'requireCallActivityTargetExists',
+          title: `Missing calledElement on "${node.name || node.elementId}"`,
+          message: 'Specify the Process Key (calledElement) invoked by this Call Activity.',
+        });
+      } else if (!processByKey.has(targetKey)) {
+        diagnostics.push({
+          id: `diag_bpmn_call_missing_${node.id}`,
+          severity: 'error',
+          scope: 'bpmn',
+          targetId: node.id,
+          processId: process.id,
+          ruleId: 'requireCallActivityTargetExists',
+          title: `Unresolved Call Activity target "${targetKey}"`,
+          message: `Call Activity "${node.name}" references process "${targetKey}", which is not loaded in this workspace.`,
+        });
+      }
+      if (
+        (node.calledElementBinding === 'version' && !(node.calledElementVersion || '').trim()) ||
+        (node.calledElementBinding === 'versionTag' && !(node.calledElementVersionTag || '').trim())
+      ) {
+        diagnostics.push({
+          id: `diag_bpmn_call_ver_${node.id}`,
+          severity: 'error',
+          scope: 'bpmn',
+          targetId: node.id,
+          processId: process.id,
+          title: `Missing calledElement version on "${node.name}"`,
+          message: `calledElementBinding="${node.calledElementBinding}" requires a version number or tag.`,
+        });
+      }
+    }
+
+    // Service / Send Task implementation rule
+    if (
+      (node.type === 'serviceTask' || node.type === 'sendTask') &&
+      rules.requireServiceImplementation
+    ) {
+      const hasImpl =
+        Boolean((node.topic || '').trim()) ||
+        Boolean((node.delegateExpression || '').trim()) ||
+        Boolean((node.className || '').trim()) ||
+        Boolean((node.expression || '').trim());
+      if (!hasImpl) {
+        diagnostics.push({
+          id: `diag_bpmn_svc_impl_${node.id}`,
+          severity: 'warning',
+          scope: 'bpmn',
+          targetId: node.id,
+          processId: process.id,
+          ruleId: 'requireServiceImplementation',
+          title: `Missing implementation on "${node.name || node.elementId}"`,
+          message: 'Set an External Topic, Delegate Expression, Java Class, or Expression.',
+        });
+      }
+    }
+
+    // User Task assignee/candidate rule
+    if (node.type === 'userTask' && rules.requireUserTaskAssignment) {
+      const hasOwner =
+        Boolean((node.assignee || '').trim()) ||
+        Boolean((node.candidateUsers || '').trim()) ||
+        Boolean((node.candidateGroups || '').trim());
+      if (!hasOwner) {
+        diagnostics.push({
+          id: `diag_bpmn_ut_owner_${node.id}`,
+          severity: 'warning',
+          scope: 'bpmn',
+          targetId: node.id,
+          processId: process.id,
+          ruleId: 'requireUserTaskAssignment',
+          title: `Unassigned User Task "${node.name || node.elementId}"`,
+          message: 'Define an assignee, candidateUsers, or candidateGroups for production task routing.',
+        });
+      }
+    }
+
+    // Multi-Instance loop validation
+    if (
+      node.multiInstance &&
+      node.multiInstance.mode !== 'none' &&
+      rules.requireMultiInstanceConfig
+    ) {
+      const hasCollection = Boolean((node.multiInstance.collection || '').trim());
+      const hasCard = Boolean((node.multiInstance.loopCardinality || '').trim());
+      if (!hasCollection && !hasCard) {
+        diagnostics.push({
+          id: `diag_bpmn_mi_${node.id}`,
+          severity: 'error',
+          scope: 'bpmn',
+          targetId: node.id,
+          processId: process.id,
+          ruleId: 'requireMultiInstanceConfig',
+          title: `Incomplete Multi-Instance config on "${node.name}"`,
+          message: 'Parallel/Sequential Multi-Instance activities require a collection or loopCardinality.',
+        });
+      }
+    }
+
+    // Validate custom task input/output mappings
+    for (const m of [...node.inputMappings, ...node.outputMappings]) {
+      if (!m.schemaPath || !varByPath.has(m.schemaPath)) {
+        diagnostics.push({
+          id: `diag_bpmn_map_${node.id}_${m.id}`,
+          severity: 'error',
+          scope: 'bpmn',
+          targetId: node.id,
+          processId: process.id,
+          title: `Invalid variable mapping "${m.localName}" on "${node.name}"`,
+          message: `Mapped schema path "${m.schemaPath || '(none)'}" does not exist in the variable schema.`,
+        });
+      }
+    }
+
+    // Validate Exclusive & Inclusive Gateway branches
+    if (
+      (node.type === 'exclusiveGateway' || node.type === 'inclusiveGateway') &&
+      outgoing.length > 1
+    ) {
+      const nonDefaultEdges = outgoing.filter((e) => !e.isDefault);
+      for (const edge of nonDefaultEdges) {
+        if (rules.requireGatewayBranchLabels && !(edge.name || '').trim()) {
+          diagnostics.push({
+            id: `diag_bpmn_gw_label_${edge.id}`,
+            severity: 'warning',
+            scope: 'bpmn',
+            targetId: edge.id,
+            processId: process.id,
+            ruleId: 'requireGatewayBranchLabels',
+            title: `Unlabeled branch on gateway "${node.name}"`,
+            message: `Label outgoing flow "${edge.elementId}" to clarify decision branching.`,
+          });
+        }
+
+        if (!edge.conditionExpression || !edge.conditionExpression.trim()) {
+          diagnostics.push({
+            id: `diag_bpmn_gw_cond_${edge.id}`,
+            severity: 'error',
+            scope: 'bpmn',
+            targetId: edge.id,
+            processId: process.id,
+            title: `Missing JUEL condition on gateway "${node.name}"`,
+            message: `Outgoing sequence flow "${edge.name || edge.elementId}" requires a JUEL condition or Default flag.`,
+          });
+        } else {
+          const juelRes = validateJuelExpression(edge.conditionExpression, allVarsList, true);
+          if (!juelRes.valid) {
+            diagnostics.push({
+              id: `diag_bpmn_juel_${edge.id}`,
+              severity: 'error',
+              scope: 'bpmn',
+              targetId: edge.id,
+              processId: process.id,
+              title: `Invalid JUEL on "${edge.name || edge.elementId}"`,
+              message: juelRes.errors[0],
+            });
+          }
+        }
+      }
+    }
+  }
+}
+

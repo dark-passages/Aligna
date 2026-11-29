@@ -1,0 +1,380 @@
+import { useRef, useState } from 'react';
+import {
+  ArrowRight,
+  Database,
+  FileCode2,
+  FilePlus2,
+  FolderOpen,
+  GitBranch,
+  Layers,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { ImportedFilesSummary, importCamundaFiles } from '../engine/camundaXml';
+import { BrowserStorageEstimate, formatByteSize } from '../engine/projectStorage';
+import { readUploadedModelFiles } from '../engine/zipUpload';
+import { WorkspaceProject } from '../types/model';
+
+interface LaunchHubProps {
+  savedProjects: WorkspaceProject[];
+  loadingSaved?: boolean;
+  storageEstimate?: BrowserStorageEstimate | null;
+  onOpenProject: (project: WorkspaceProject, importSummary?: ImportedFilesSummary) => void;
+  onCreateBlank: (name: string) => void;
+  onOpenDemo: (demoKey: 'loan' | 'claim') => void;
+  onDeleteProject: (projectId: string) => void;
+}
+
+export function LaunchHub({
+  savedProjects,
+  loadingSaved = false,
+  storageEstimate,
+  onOpenProject,
+  onCreateBlank,
+  onOpenDemo,
+  onDeleteProject,
+}: LaunchHubProps) {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [queuedFiles, setQueuedFiles] = useState<{ name: string; content: string }[]>([]);
+  const [importName, setImportName] = useState('Imported Workspace');
+  const [blankName, setBlankName] = useState('New Underwriting Workflow');
+  const [importError, setImportError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+
+  const handleFilesSelected = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setImportError(null);
+    const { files: loaded, detectedProjectName, errors } =
+      await readUploadedModelFiles(fileList);
+
+    if (errors.length > 0) {
+      setImportError(errors[0]);
+    }
+
+    if (detectedProjectName && importName === 'Imported Workspace') {
+      setImportName(detectedProjectName);
+    }
+
+    if (loaded.length > 0) {
+      setQueuedFiles((prev) => {
+        const byName = new Map(prev.map((p) => [p.name, p]));
+        for (const item of loaded) byName.set(item.name, item);
+        return Array.from(byName.values());
+      });
+    }
+  };
+
+  const handleImportLaunch = () => {
+    if (queuedFiles.length === 0) {
+      setImportError('Select at least one .bpmn or .dmn file to open.');
+      return;
+    }
+    const { project, summary } = importCamundaFiles(
+      queuedFiles,
+      importName.trim() || 'Imported Workspace'
+    );
+    onOpenProject(project, summary);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex flex-col">
+      <header className="h-14 bg-white border-b border-slate-200 px-8 flex items-center justify-between">
+        <span className="font-display text-base font-bold tracking-tight text-slate-900">
+          Aligna
+        </span>
+        <span className="text-xs text-slate-500">
+          Process Variables · DMN DRD &amp; BPMN 2.0
+        </span>
+      </header>
+
+      <main className="flex-1 max-w-6xl w-full mx-auto px-8 py-12 space-y-12">
+        <section className="max-w-3xl">
+          <h1 className="font-display text-3xl font-bold tracking-tight text-slate-900 text-balance">
+            Visual BPMN, DMN, and DRD modeling with shared variables.
+          </h1>
+          <p className="mt-3 text-base text-slate-600 leading-relaxed">
+            Open existing BPMN and DMN files together, explore a pre-configured multi-table workflow, or start a new project from scratch.
+          </p>
+        </section>
+
+        {/* Primary 3-column Launcher */}
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+          {/* Column 1 (5 cols): Open Existing Files */}
+          <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-6 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center gap-2 text-slate-900 mb-1">
+                <Upload className="w-4 h-4 text-blue-600" />
+                <h2 className="font-display text-base font-semibold">
+                  Open Existing Files
+                </h2>
+              </div>
+              <p className="text-xs text-slate-600 mb-4">
+                Load one or more <code className="font-mono">.bpmn</code> and <code className="font-mono">.dmn</code> files together. Cross-file decision references, DRD links, and variables are imported automatically.
+              </p>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragging(true);
+                }}
+                onDragLeave={() => setDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragging(false);
+                  handleFilesSelected(e.dataTransfer.files);
+                }}
+                onClick={() => fileInputRef.current?.click()}
+                className={`border border-dashed rounded-lg p-6 text-center cursor-pointer transition-colors ${
+                  dragging
+                    ? 'border-blue-600 bg-blue-50'
+                    : 'border-slate-300 bg-slate-50 hover:border-slate-400'
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept=".zip,.bpmn,.dmn,.json"
+                  onChange={(e) => handleFilesSelected(e.target.files)}
+                  className="hidden"
+                />
+                <FileCode2 className="w-6 h-6 text-slate-400 mx-auto mb-2" />
+                <p className="text-xs font-medium text-slate-800">
+                  Drop an exported .zip bundle, or .bpmn, .dmn, and .json files
+                </p>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Supports end-of-session ZIP archives or multi-file selection
+                </p>
+              </div>
+
+              {queuedFiles.length > 0 && (
+                <div className="mt-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-slate-700">
+                      Queued Files ({queuedFiles.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setQueuedFiles([])}
+                      className="text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
+                    >
+                      Clear all
+                    </button>
+                  </div>
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-md max-h-32 overflow-y-auto">
+                    {queuedFiles.map((f) => (
+                      <div
+                        key={f.name}
+                        className="px-3 py-1.5 flex items-center justify-between text-xs bg-white"
+                      >
+                        <span className="font-mono text-slate-800 truncate">{f.name}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQueuedFiles((prev) => prev.filter((item) => item.name !== f.name))
+                          }
+                          className="text-slate-400 hover:text-red-600 cursor-pointer ml-2"
+                          aria-label={`Remove ${f.name}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Workspace Name
+                    </label>
+                    <input
+                      type="text"
+                      value={importName}
+                      onChange={(e) => setImportName(e.target.value)}
+                      className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {importError && (
+                <p className="mt-3 text-xs text-red-600">{importError}</p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleImportLaunch}
+              disabled={queuedFiles.length === 0}
+              className={`mt-5 w-full px-4 py-2.5 text-xs font-semibold rounded-md flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                queuedFiles.length > 0
+                  ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                  : 'bg-slate-100 text-slate-400 cursor-not-allowed'
+              }`}
+            >
+              <span>Import &amp; Open Workspace</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Column 2 (4 cols): Pre-Configured Demo Projects */}
+          <div className="lg:col-span-4 bg-white border border-slate-200 rounded-lg p-6 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center gap-2 text-slate-900 mb-1">
+                <GitBranch className="w-4 h-4 text-blue-600" />
+                <h2 className="font-display text-base font-semibold">
+                  Pre-Configured Demo Projects
+                </h2>
+              </div>
+              <p className="text-xs text-slate-600 mb-4">
+                Ready-to-run workspaces showcasing chained DMN DRDs, database parameter lookups, and JUEL routing.
+              </p>
+
+              <div className="space-y-3">
+                <button
+                  type="button"
+                  onClick={() => onOpenDemo('loan')}
+                  className="w-full text-left p-4 border border-slate-200 hover:border-blue-600 rounded-lg transition-colors cursor-pointer group bg-white"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display text-sm font-semibold text-slate-900 group-hover:text-blue-600">
+                      Loan Underwriting &amp; Risk Pipeline
+                    </span>
+                    <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 shrink-0" />
+                  </div>
+                  <p className="mt-1.5 text-xs text-slate-600 leading-relaxed">
+                    Two-stage DMN DRD (Credit Tier → Loan Approval), Core Banking DB lookup parameters, Knowledge Sources, and automated BPMN mapping.
+                  </p>
+                  <div className="mt-2.5 flex items-center gap-2 text-[11px] text-slate-500">
+                    <span className="inline-flex items-center gap-1">
+                      <Layers className="w-3 h-3" /> 10 typed variables
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Database className="w-3 h-3" /> 1 DB source
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>2 chained DMNs</span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onOpenDemo('claim')}
+                  className="w-full text-left p-4 border border-slate-200 hover:border-blue-600 rounded-lg transition-colors cursor-pointer group bg-white"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display text-sm font-semibold text-slate-900 group-hover:text-blue-600">
+                      Insurance Claim Triage
+                    </span>
+                    <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 shrink-0" />
+                  </div>
+                  <p className="mt-1.5 text-xs text-slate-600 leading-relaxed">
+                    Enum-enforced claim routing with Claims Warehouse DB parameters and single-entry DMN output binding.
+                  </p>
+                  <div className="mt-2.5 flex items-center gap-2 text-[11px] text-slate-500">
+                    <span>4 typed variables</span>
+                    <span aria-hidden="true">·</span>
+                    <span>1 DB source</span>
+                    <span aria-hidden="true">·</span>
+                    <span>1 DMN table</span>
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Column 3 (3 cols): Blank Project */}
+          <div className="lg:col-span-3 bg-white border border-slate-200 rounded-lg p-6 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center gap-2 text-slate-900 mb-1">
+                <FilePlus2 className="w-4 h-4 text-blue-600" />
+                <h2 className="font-display text-base font-semibold">
+                  Blank Project
+                </h2>
+              </div>
+              <p className="text-xs text-slate-600 mb-4">
+                Start fresh with an empty variable schema, a starter DMN table, and a clean BPMN flow.
+              </p>
+
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                Project Name
+              </label>
+              <input
+                type="text"
+                value={blankName}
+                onChange={(e) => setBlankName(e.target.value)}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onCreateBlank(blankName.trim() || 'Untitled Project')}
+              className="mt-5 w-full px-4 py-2.5 text-xs font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
+            >
+              Create Blank Project
+            </button>
+          </div>
+        </section>
+
+        {/* Saved Local Workspaces */}
+        {(savedProjects.length > 0 || loadingSaved) && (
+          <section className="pt-4 border-t border-slate-200">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <div className="flex items-center gap-2">
+                <FolderOpen className="w-4 h-4 text-slate-500" />
+                <h2 className="font-display text-sm font-semibold text-slate-900">
+                  Saved Browser Workspaces (IndexedDB)
+                </h2>
+              </div>
+              <div className="flex items-center gap-3 text-xs text-slate-500 tabular-nums">
+                {storageEstimate && (
+                  <span>
+                    {formatByteSize(storageEstimate.usedBytes)} used of{' '}
+                    {formatByteSize(storageEstimate.quotaBytes)}
+                  </span>
+                )}
+                <span>
+                  {loadingSaved
+                    ? 'Loading...'
+                    : `${savedProjects.length} ${savedProjects.length === 1 ? 'project' : 'projects'}`}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {savedProjects.map((proj) => (
+                <div
+                  key={proj.id}
+                  className="bg-white border border-slate-200 rounded-lg p-4 flex items-start justify-between gap-3 hover:border-slate-300 transition-colors"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenProject(proj)}
+                    className="text-left min-w-0 flex-1 cursor-pointer"
+                  >
+                    <p className="text-sm font-semibold text-slate-900 truncate hover:text-blue-600">
+                      {proj.name}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 line-clamp-1">
+                      {proj.processes.length} BPMN · {proj.dmnModel.decisions.length} DMN ·{' '}
+                      {proj.databaseSources.length} DB
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteProject(proj.id)}
+                    className="p-1.5 text-slate-400 hover:text-red-600 rounded cursor-pointer shrink-0"
+                    aria-label={`Delete ${proj.name}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}

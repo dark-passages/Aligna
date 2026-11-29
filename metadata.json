@@ -1,0 +1,6 @@
+{
+  "name": "Aligna",
+  "description": "BPMN, DMN, and DRD modeling workbench with process variable definitions, automated variable mapping, JUEL validation, and execution simulation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
