@@ -98,7 +98,8 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 className="font-display text-base font-semibold text-slate-900">
-              Export Production Bundle ({engineProfile.toUpperCase()})
+              Export Production Bundle (
+              {engineProfile === 'functional' ? 'FUNCTIONAL DESIGN' : engineProfile.toUpperCase()})
             </h2>
             <p className="text-xs text-slate-600 mt-1">
               Download ZIP deployment archive or individual BPMN 2.0, DMN 1.3, JSON Schema, and environment metadata files for{' '}

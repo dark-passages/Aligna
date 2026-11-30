@@ -185,10 +185,11 @@ export function syncAllBpmnDecisionTasksWithDmn(
 export function validateProject(project: WorkspaceProject): ValidationDiagnostic[] {
   const diagnostics: ValidationDiagnostic[] = [];
   const engineProfile: EngineTargetProfile = project.engineProfile || 'operaton';
+  const isFunctionalDesign = engineProfile === 'functional';
   const rules = mergeConsistencyRules(project.consistencyRules);
 
   let idPatternRegex: RegExp | null = null;
-  if (rules.enforceElementIdPattern && rules.elementIdPattern.trim()) {
+  if (!isFunctionalDesign && rules.enforceElementIdPattern && rules.elementIdPattern.trim()) {
     try {
       idPatternRegex = new RegExp(rules.elementIdPattern.trim());
     } catch {
@@ -236,7 +237,7 @@ export function validateProject(project: WorkspaceProject): ValidationDiagnostic
       });
     }
 
-    if (v.field.inferred) {
+    if (!isFunctionalDesign && v.field.inferred) {
       diagnostics.push({
         id: `diag_inf_${v.field.id}`,
         severity: 'warning',
@@ -348,7 +349,7 @@ export function validateProject(project: WorkspaceProject): ValidationDiagnostic
   // 4. BPMN Process diagnostics (O(N) cross-process indexed checks)
   const seenProcessKeys = new Set<string>();
   for (const process of project.processes) {
-    if (seenProcessKeys.has(process.processKey)) {
+    if (!isFunctionalDesign && seenProcessKeys.has(process.processKey)) {
       diagnostics.push({
         id: `diag_bpmn_dup_prockey_${process.id}`,
         severity: 'error',
@@ -401,6 +402,7 @@ function validateDecisionTable(
   if (
     rules.requireProcessHistoryTtl &&
     engineProfile !== 'camunda8' &&
+    engineProfile !== 'functional' &&
     !(decision.historyTimeToLive || '').trim()
   ) {
     diagnostics.push({
@@ -618,6 +620,8 @@ function validateBpmnProcess(
   idPatternRegex: RegExp | null,
   diagnostics: ValidationDiagnostic[]
 ) {
+  const isFunctionalDesign = engineProfile === 'functional';
+
   if (idPatternRegex && !idPatternRegex.test(process.processKey || '')) {
     diagnostics.push({
       id: `diag_bpmn_prockey_pattern_${process.id}`,
@@ -632,6 +636,7 @@ function validateBpmnProcess(
   }
 
   if (
+    !isFunctionalDesign &&
     rules.requireProcessHistoryTtl &&
     engineProfile !== 'camunda8' &&
     process.isExecutable &&
@@ -754,7 +759,7 @@ function validateBpmnProcess(
               ? 'Select or create a FEEL Expression for this Expression Task.'
               : 'Select or create a DMN Decision Table for this Business Rule Task.',
         });
-      } else {
+      } else if (!isFunctionalDesign) {
         const requiredInputs = getTransitiveDmnInputs(dmnModel, linkedDecision.id);
         const mappedSchemas = new Set(node.inputMappings.map((m) => m.schemaPath));
         const missingInputs = requiredInputs.filter((req) => !mappedSchemas.has(req.schemaPath));
@@ -795,8 +800,9 @@ function validateBpmnProcess(
       }
 
       if (
-        (node.decisionRefBinding === 'version' && !(node.decisionRefVersion || '').trim()) ||
-        (node.decisionRefBinding === 'versionTag' && !(node.decisionRefVersionTag || '').trim())
+        !isFunctionalDesign &&
+        ((node.decisionRefBinding === 'version' && !(node.decisionRefVersion || '').trim()) ||
+          (node.decisionRefBinding === 'versionTag' && !(node.decisionRefVersionTag || '').trim()))
       ) {
         diagnostics.push({
           id: `diag_bpmn_brt_ver_${node.id}`,
@@ -837,8 +843,9 @@ function validateBpmnProcess(
         });
       }
       if (
-        (node.calledElementBinding === 'version' && !(node.calledElementVersion || '').trim()) ||
-        (node.calledElementBinding === 'versionTag' && !(node.calledElementVersionTag || '').trim())
+        !isFunctionalDesign &&
+        ((node.calledElementBinding === 'version' && !(node.calledElementVersion || '').trim()) ||
+          (node.calledElementBinding === 'versionTag' && !(node.calledElementVersionTag || '').trim()))
       ) {
         diagnostics.push({
           id: `diag_bpmn_call_ver_${node.id}`,
@@ -854,6 +861,7 @@ function validateBpmnProcess(
 
     // Service / Send Task implementation rule
     if (
+      !isFunctionalDesign &&
       (node.type === 'serviceTask' || node.type === 'sendTask') &&
       rules.requireServiceImplementation
     ) {
@@ -877,7 +885,7 @@ function validateBpmnProcess(
     }
 
     // User Task assignee/candidate rule
-    if (node.type === 'userTask' && rules.requireUserTaskAssignment) {
+    if (!isFunctionalDesign && node.type === 'userTask' && rules.requireUserTaskAssignment) {
       const hasOwner =
         Boolean((node.assignee || '').trim()) ||
         Boolean((node.candidateUsers || '').trim()) ||
@@ -898,6 +906,7 @@ function validateBpmnProcess(
 
     // Multi-Instance loop validation
     if (
+      !isFunctionalDesign &&
       node.multiInstance &&
       node.multiInstance.mode !== 'none' &&
       rules.requireMultiInstanceConfig
@@ -919,17 +928,19 @@ function validateBpmnProcess(
     }
 
     // Validate custom task input/output mappings
-    for (const m of [...node.inputMappings, ...node.outputMappings]) {
-      if (!m.schemaPath || !varByPath.has(m.schemaPath)) {
-        diagnostics.push({
-          id: `diag_bpmn_map_${node.id}_${m.id}`,
-          severity: 'error',
-          scope: 'bpmn',
-          targetId: node.id,
-          processId: process.id,
-          title: `Invalid variable mapping "${m.localName}" on "${node.name}"`,
-          message: `Mapped schema path "${m.schemaPath || '(none)'}" does not exist in the variable schema.`,
-        });
+    if (!isFunctionalDesign) {
+      for (const m of [...node.inputMappings, ...node.outputMappings]) {
+        if (!m.schemaPath || !varByPath.has(m.schemaPath)) {
+          diagnostics.push({
+            id: `diag_bpmn_map_${node.id}_${m.id}`,
+            severity: 'error',
+            scope: 'bpmn',
+            targetId: node.id,
+            processId: process.id,
+            title: `Invalid variable mapping "${m.localName}" on "${node.name}"`,
+            message: `Mapped schema path "${m.schemaPath || '(none)'}" does not exist in the variable schema.`,
+          });
+        }
       }
     }
 
@@ -953,28 +964,30 @@ function validateBpmnProcess(
           });
         }
 
-        if (!edge.conditionExpression || !edge.conditionExpression.trim()) {
-          diagnostics.push({
-            id: `diag_bpmn_gw_cond_${edge.id}`,
-            severity: 'error',
-            scope: 'bpmn',
-            targetId: edge.id,
-            processId: process.id,
-            title: `Missing JUEL condition on gateway "${node.name}"`,
-            message: `Outgoing sequence flow "${edge.name || edge.elementId}" requires a JUEL condition or Default flag.`,
-          });
-        } else {
-          const juelRes = validateJuelExpression(edge.conditionExpression, allVarsList, true);
-          if (!juelRes.valid) {
+        if (!isFunctionalDesign) {
+          if (!edge.conditionExpression || !edge.conditionExpression.trim()) {
             diagnostics.push({
-              id: `diag_bpmn_juel_${edge.id}`,
+              id: `diag_bpmn_gw_cond_${edge.id}`,
               severity: 'error',
               scope: 'bpmn',
               targetId: edge.id,
               processId: process.id,
-              title: `Invalid JUEL on "${edge.name || edge.elementId}"`,
-              message: juelRes.errors[0],
+              title: `Missing JUEL condition on gateway "${node.name}"`,
+              message: `Outgoing sequence flow "${edge.name || edge.elementId}" requires a JUEL condition or Default flag.`,
             });
+          } else {
+            const juelRes = validateJuelExpression(edge.conditionExpression, allVarsList, true);
+            if (!juelRes.valid) {
+              diagnostics.push({
+                id: `diag_bpmn_juel_${edge.id}`,
+                severity: 'error',
+                scope: 'bpmn',
+                targetId: edge.id,
+                processId: process.id,
+                title: `Invalid JUEL on "${edge.name || edge.elementId}"`,
+                message: juelRes.errors[0],
+              });
+            }
           }
         }
       }

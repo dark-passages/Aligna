@@ -11,6 +11,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { ImportedFilesSummary, importCamundaFiles } from '../engine/camundaXml';
+import alignaLogo from '../assets/images/aligna_smart_girl_logo_1796035693223.jpg';
 import { BrowserStorageEstimate, formatByteSize } from '../engine/projectStorage';
 import { readUploadedModelFiles } from '../engine/zipUpload';
 import { WorkspaceProject } from '../types/model';
@@ -79,9 +80,17 @@ export function LaunchHub({
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
       <header className="h-14 bg-white border-b border-slate-200 px-8 flex items-center justify-between">
-        <span className="font-display text-base font-bold tracking-tight text-slate-900">
-          Aligna
-        </span>
+        <div className="flex items-center gap-2.5">
+          <img
+            src={alignaLogo}
+            alt="Aligna logo"
+            referrerPolicy="no-referrer"
+            className="w-7 h-7 rounded-full object-cover border border-slate-200 shadow-xs shrink-0"
+          />
+          <span className="font-display text-base font-bold tracking-tight text-slate-900">
+            Aligna
+          </span>
+        </div>
         <span className="text-xs text-slate-500">
           Process Variables · DMN DRD &amp; BPMN 2.0
         </span>

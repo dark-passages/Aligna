@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronRight,
   FolderOpen,
+  LayoutGrid,
   Link2,
   Maximize2,
   MessageSquarePlus,
@@ -14,6 +15,7 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
+import { reorganiseBpmnProcessLayout } from '../engine/bpmnAutoLayout';
 import { defaultBpmnNodeSize } from '../engine/camundaXml';
 import { createDecisionItem, ensureDmnDrds } from '../engine/dmnDefaults';
 import {
@@ -21,6 +23,10 @@ import {
   getActiveModelerDragPayload,
   readModelerDragPayload,
 } from '../engine/dragDrop';
+import {
+  DrawingReferenceItem,
+  getDrawingReferencesForBpmnNode,
+} from '../engine/drawingReferences';
 import {
   generatePrefixedId,
   getBpmnNodeIdPrefix,
@@ -72,6 +78,7 @@ import {
 } from './ProductionPropertiesSection';
 import { RenameReferenceRequest } from './SchemaWorkbench';
 import { TaskCreationModal, TaskCreationResult } from './TaskCreationModal';
+import { TaskDrawingReferencesList } from './TaskDrawingReferencesList';
 import {
   CanvasDecisionGlyph,
   DmnTableIcon,
@@ -104,7 +111,12 @@ interface BpmnWorkbenchProps {
   ) => void;
   onCreateVariable: (input: NewVariableInput) => void;
   onJumpToDecision: (decisionId: string) => void;
-  onJumpToProcess?: (processId: string) => void;
+  onJumpToDrd?: (drdId: string, decisionId?: string) => void;
+  onJumpToProcess?: (
+    processId: string,
+    subProcessId?: string | null,
+    elementId?: string | null
+  ) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
 }
 
@@ -516,6 +528,7 @@ export function BpmnWorkbench({
   onCreateTaskWithDecision,
   onCreateVariable,
   onJumpToDecision,
+  onJumpToDrd,
   onJumpToProcess,
   onRequestReferenceCheck,
 }: BpmnWorkbenchProps) {
@@ -1834,6 +1847,14 @@ export function BpmnWorkbench({
     });
   };
 
+  const handleReorganiseLayout = () => {
+    const nextProc = reorganiseBpmnProcessLayout(
+      process,
+      activeSubProcessNode?.id || null
+    );
+    onChangeProcess(nextProc);
+  };
+
   const handleAutoMap = (node: BpmnNode) => {
     const mapped = autoMapBusinessRuleTask(node, dmnModel);
     updateNode(node.id, () => mapped);
@@ -1861,6 +1882,46 @@ export function BpmnWorkbench({
     return validateJuelExpression(selectedEdge.conditionExpression, schemaVariables, true);
   }, [selectedEdge, schemaVariables]);
 
+  const nodeDrawingRefs = useMemo(() => {
+    if (!selectedNode) return [];
+    return getDrawingReferencesForBpmnNode({
+      node: selectedNode,
+      currentProcess: process,
+      allProcesses: allProcesses.length > 0 ? allProcesses : [process],
+      dmnModel,
+      activeSubProcessId,
+    });
+  }, [selectedNode, process, allProcesses, dmnModel, activeSubProcessId]);
+
+  const handleOpenDrawingReference = (item: DrawingReferenceItem) => {
+    if (item.target.type === 'drd') {
+      if (onJumpToDrd) {
+        onJumpToDrd(item.target.drdId, item.target.decisionId);
+      } else {
+        onJumpToDecision(item.target.decisionId);
+      }
+      return;
+    }
+    if (item.target.type === 'decisionEditor') {
+      onJumpToDecision(item.target.decisionId);
+      return;
+    }
+    if (item.target.type === 'bpmn') {
+      if (item.target.processId === process.id) {
+        onChangeActiveSubProcessId?.(item.target.subProcessId || null);
+        if (item.target.elementId) {
+          onSelectElement(item.target.elementId);
+        }
+      } else {
+        onJumpToProcess?.(
+          item.target.processId,
+          item.target.subProcessId,
+          item.target.elementId
+        );
+      }
+    }
+  };
+
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-slate-50">
       {/* Canvas Action Bar */}
@@ -1875,6 +1936,15 @@ export function BpmnWorkbench({
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleReorganiseLayout}
+            title="Reorganise BPMN drawing: align shapes, minimize crossings, remove overlaps & route lines around objects"
+            className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 border border-slate-200 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span>Reorganise</span>
+          </button>
           <div className="flex items-center border border-slate-200 rounded-md overflow-hidden bg-slate-50">
             <button
               type="button"
@@ -4769,6 +4839,17 @@ export function BpmnWorkbench({
                     </button>
                   )}
                 </div>
+              )}
+
+              {/* Referencing Drawings for Task / Activity / Sub-Process */}
+              {(nodeDrawingRefs.length > 0 ||
+                (!isEventType(selectedNode.type) &&
+                  !isGatewayType(selectedNode.type) &&
+                  !isArtifactType(selectedNode.type))) && (
+                <TaskDrawingReferencesList
+                  references={nodeDrawingRefs}
+                  onOpenReference={handleOpenDrawingReference}
+                />
               )}
 
               {/* Event Definition Fields */}

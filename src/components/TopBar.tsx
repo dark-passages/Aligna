@@ -1,4 +1,5 @@
 import { FolderOpen, Redo2, Undo2, Upload } from 'lucide-react';
+import alignaLogo from '../assets/images/aligna_smart_girl_logo_1796035693223.jpg';
 import { EngineTargetProfile, WorkspaceMode } from '../types/model';
 
 interface TopBarProps {
@@ -48,9 +49,15 @@ export function TopBar({
         <button
           type="button"
           onClick={onReturnToLauncher}
-          className="font-display text-base font-bold tracking-tight text-slate-900 hover:text-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+          className="font-display text-base font-bold tracking-tight text-slate-900 hover:text-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded flex items-center gap-2"
         >
-          Aligna
+          <img
+            src={alignaLogo}
+            alt="Aligna logo"
+            referrerPolicy="no-referrer"
+            className="w-7 h-7 rounded-full object-cover border border-slate-200 shadow-xs shrink-0"
+          />
+          <span>Aligna</span>
         </button>
 
         <span className="h-5 w-px bg-slate-200 shrink-0" aria-hidden="true" />
@@ -109,6 +116,7 @@ export function TopBar({
           title="Target execution engine XML namespace & validation profile"
           className="px-2 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-md cursor-pointer whitespace-nowrap"
         >
+          <option value="functional">Functional design</option>
           <option value="operaton">Engine: Operaton</option>
           <option value="camunda7">Engine: Camunda 7</option>
           <option value="camunda8">Engine: Camunda 8</option>

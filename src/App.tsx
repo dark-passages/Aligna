@@ -77,7 +77,14 @@ export default function App() {
   const [pendingRefCheck, setPendingRefCheck] = useState<PendingReferenceCheck | null>(null);
   const [pendingBpmnAddCommand, setPendingBpmnAddCommand] = useState<BpmnAddCommand | null>(null);
   const [pendingDrdAddCommand, setPendingDrdAddCommand] = useState<DrdAddCommand | null>(null);
+  const [dmnViewRequest, setDmnViewRequest] = useState<{
+    id: number;
+    mode: 'table' | 'drd';
+    drdId?: string;
+    decisionId?: string;
+  } | null>(null);
   const addCommandSeqRef = useRef(0);
+  const dmnViewSeqRef = useRef(0);
   const pendingSaveRef = useRef<WorkspaceProject | null>(null);
   const saveTimerRef = useRef<number | null>(null);
 
@@ -649,6 +656,7 @@ export default function App() {
           {activeMode === 'dmn' && (
             <DmnDrdWorkbench
               dmnModel={activeProject.dmnModel}
+              processes={activeProject.processes}
               engineProfile={activeProject.engineProfile || 'operaton'}
               activeDecisionId={activeProject.activeDecisionId}
               schema={activeProject.schema}
@@ -656,6 +664,7 @@ export default function App() {
               databaseSources={activeProject.databaseSources}
               diagnostics={diagnostics}
               pendingAddCommand={pendingDrdAddCommand}
+              preferredViewRequest={dmnViewRequest}
               onChangeDmnModel={(nextDmn) =>
                 commitProjectUpdate((prev) => ({ ...prev, dmnModel: nextDmn }))
               }
@@ -669,6 +678,12 @@ export default function App() {
               onSelectDecision={(decId) =>
                 commitProjectUpdate((prev) => ({ ...prev, activeDecisionId: decId }), false)
               }
+              onOpenBpmnDrawing={(procId, subId, elementId) => {
+                commitProjectUpdate((prev) => ({ ...prev, activeProcessId: procId }), false);
+                setActiveSubProcessId(subId || null);
+                setSelectedBpmnElementId(elementId || null);
+                setActiveMode('bpmn');
+              }}
               onCreateVariable={handleCreateVariableInline}
               onRequestReferenceCheck={handleRequestReferenceCheck}
             />
@@ -719,12 +734,39 @@ export default function App() {
               }}
               onCreateVariable={handleCreateVariableInline}
               onJumpToDecision={(decId) => {
+                dmnViewSeqRef.current += 1;
+                setDmnViewRequest({
+                  id: dmnViewSeqRef.current,
+                  mode: 'table',
+                  decisionId: decId,
+                });
                 commitProjectUpdate((prev) => ({ ...prev, activeDecisionId: decId }), false);
                 setActiveMode('dmn');
               }}
-              onJumpToProcess={(procId) => {
-                setActiveSubProcessId(null);
-                setSelectedBpmnElementId(null);
+              onJumpToDrd={(drdId, decId) => {
+                dmnViewSeqRef.current += 1;
+                setDmnViewRequest({
+                  id: dmnViewSeqRef.current,
+                  mode: 'drd',
+                  drdId,
+                  decisionId: decId,
+                });
+                commitProjectUpdate(
+                  (prev) => ({
+                    ...prev,
+                    activeDecisionId: decId || prev.activeDecisionId,
+                    dmnModel: {
+                      ...prev.dmnModel,
+                      activeDrdId: drdId,
+                    },
+                  }),
+                  false
+                );
+                setActiveMode('dmn');
+              }}
+              onJumpToProcess={(procId, subId, elementId) => {
+                setActiveSubProcessId(subId || null);
+                setSelectedBpmnElementId(elementId || null);
                 commitProjectUpdate((prev) => ({ ...prev, activeProcessId: procId }), false);
                 setActiveMode('bpmn');
               }}

@@ -90,8 +90,20 @@ export function ProcessProductionSection({
   return (
     <>
       <CollapsibleBlock
-        title={`Deployment & ${engineProfile === 'operaton' ? 'Operaton' : engineProfile === 'camunda7' ? 'Camunda 7' : 'Camunda 8'} Engine`}
-        badge={process.historyTimeToLive || (engineProfile === 'camunda8' ? 'Zeebe' : 'No TTL')}
+        title={`Deployment & ${
+          engineProfile === 'functional'
+            ? 'Functional Design'
+            : engineProfile === 'operaton'
+            ? 'Operaton'
+            : engineProfile === 'camunda7'
+            ? 'Camunda 7'
+            : 'Camunda 8'
+        } Engine`}
+        badge={
+          engineProfile === 'functional'
+            ? 'Functional'
+            : process.historyTimeToLive || (engineProfile === 'camunda8' ? 'Zeebe' : 'No TTL')
+        }
         defaultOpen
       >
         <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">

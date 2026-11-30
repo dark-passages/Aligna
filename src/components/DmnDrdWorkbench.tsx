@@ -35,6 +35,10 @@ import {
   syncDrdSourceVariablesToConnectedDecisions,
   syncInputBindingToDrd,
 } from '../engine/drdSync';
+import {
+  DrawingReferenceItem,
+  getDrawingReferencesForDecision,
+} from '../engine/drawingReferences';
 import { generatePrefixedId } from '../engine/idGenerator';
 import { validateUnaryTest } from '../engine/juel';
 import { getObjectColorPreset } from '../engine/objectColors';
@@ -48,6 +52,7 @@ import {
 } from '../engine/schemaSync';
 import { clampSvgSingleLine, wrapSvgTextLines } from '../engine/svgTextWrap';
 import {
+  BpmnProcess,
   CamundaMapDecisionResult,
   CamundaTypeRef,
   DatabaseSource,
@@ -76,6 +81,7 @@ import {
   ParameterPropertiesModal,
 } from './ParameterPropertiesModal';
 import { RenameReferenceRequest } from './SchemaWorkbench';
+import { TaskDrawingReferencesList } from './TaskDrawingReferencesList';
 import {
   CanvasDecisionGlyph,
   DmnTableIcon,
@@ -86,6 +92,7 @@ import { DrdAddCommand } from './WorkspaceSidebar';
 
 interface DmnDrdWorkbenchProps {
   dmnModel: DmnModel;
+  processes?: BpmnProcess[];
   engineProfile?: EngineTargetProfile;
   activeDecisionId: string;
   schema: ProcessSchema;
@@ -93,9 +100,20 @@ interface DmnDrdWorkbenchProps {
   databaseSources: DatabaseSource[];
   diagnostics: ValidationDiagnostic[];
   pendingAddCommand?: DrdAddCommand | null;
+  preferredViewRequest?: {
+    id: number;
+    mode: 'table' | 'drd';
+    drdId?: string;
+    decisionId?: string;
+  } | null;
   onChangeDmnModel: (next: DmnModel) => void;
   onChangeDmnAndSchema: (nextDmn: DmnModel, nextSchema: ProcessSchema) => void;
   onSelectDecision: (id: string) => void;
+  onOpenBpmnDrawing?: (
+    processId: string,
+    subProcessId?: string | null,
+    elementId?: string | null
+  ) => void;
   onCreateVariable: (input: NewVariableInput) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
 }
@@ -167,6 +185,7 @@ function updateFieldByPath(
 
 export function DmnDrdWorkbench({
   dmnModel,
+  processes = [],
   engineProfile = 'operaton',
   activeDecisionId,
   schema,
@@ -174,9 +193,11 @@ export function DmnDrdWorkbench({
   databaseSources,
   diagnostics,
   pendingAddCommand = null,
+  preferredViewRequest = null,
   onChangeDmnModel,
   onChangeDmnAndSchema,
   onSelectDecision,
+  onOpenBpmnDrawing,
   onCreateVariable,
   onRequestReferenceCheck,
 }: DmnDrdWorkbenchProps) {
@@ -222,6 +243,18 @@ export function DmnDrdWorkbench({
   const autoIdSessionRef = useRef<string | null>(null);
   const focusBaselineRef = useRef<Record<string, string>>({});
   const lastHandledCommandIdRef = useRef<number>(0);
+  const lastHandledViewReqIdRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!preferredViewRequest || preferredViewRequest.id === lastHandledViewReqIdRef.current) {
+      return;
+    }
+    lastHandledViewReqIdRef.current = preferredViewRequest.id;
+    setViewMode(preferredViewRequest.mode);
+    if (preferredViewRequest.decisionId) {
+      setDrdSelected({ kind: 'decision', id: preferredViewRequest.decisionId });
+    }
+  }, [preferredViewRequest]);
 
   const { drds, activeDrdId } = useMemo(() => ensureDmnDrds(dmnModel), [dmnModel]);
   const defaultDrdId = drds[0]?.id || 'drd_main';
@@ -234,6 +267,42 @@ export function DmnDrdWorkbench({
   );
 
   const isActiveExpression = activeDecision?.decisionKind === 'literalExpression';
+
+  const decisionDrawingRefs = useMemo(() => {
+    if (!activeDecision) return [];
+    return getDrawingReferencesForDecision({
+      decision: activeDecision,
+      dmnModel,
+      processes,
+      currentDrdId: activeDrdId,
+      currentViewMode: viewMode,
+    });
+  }, [activeDecision, dmnModel, processes, activeDrdId, viewMode]);
+
+  const handleOpenDrawingReference = (item: DrawingReferenceItem) => {
+    if (item.target.type === 'drd') {
+      if (item.target.drdId && item.target.drdId !== activeDrdId) {
+        onChangeDmnModel({ ...dmnModel, activeDrdId: item.target.drdId });
+      }
+      onSelectDecision(item.target.decisionId);
+      setDrdSelected({ kind: 'decision', id: item.target.decisionId });
+      setViewMode('drd');
+      return;
+    }
+    if (item.target.type === 'decisionEditor') {
+      onSelectDecision(item.target.decisionId);
+      setDrdSelected({ kind: 'decision', id: item.target.decisionId });
+      setViewMode('table');
+      return;
+    }
+    if (item.target.type === 'bpmn') {
+      onOpenBpmnDrawing?.(
+        item.target.processId,
+        item.target.subProcessId,
+        item.target.elementId
+      );
+    }
+  };
 
   const drdDecisions = useMemo(
     () => dmnModel.decisions.filter((d) => (d.drdId || defaultDrdId) === activeDrdId),
@@ -1816,6 +1885,28 @@ export function DmnDrdWorkbench({
               </div>
             </div>
 
+            {decisionDrawingRefs.length > 0 && (
+              <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-semibold text-slate-600 shrink-0">
+                  Referencing Drawings:
+                </span>
+                {decisionDrawingRefs.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleOpenDrawingReference(item)}
+                    className="px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md flex items-center gap-1.5 cursor-pointer"
+                    title={`Open ${item.name}`}
+                  >
+                    <span className="text-[9px] font-bold uppercase text-blue-500">
+                      {item.badge}
+                    </span>
+                    <span>{item.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* Two-column Parameter Picker + FEEL Editor */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               {/* Left 5 cols: Input & Output Parameter Lists (Click to insert) */}
@@ -2246,6 +2337,28 @@ export function DmnDrdWorkbench({
                 </div>
               </div>
             </div>
+
+            {decisionDrawingRefs.length > 0 && (
+              <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 mb-4 flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-semibold text-slate-600 shrink-0">
+                  Referencing Drawings:
+                </span>
+                {decisionDrawingRefs.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleOpenDrawingReference(item)}
+                    className="px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md flex items-center gap-1.5 cursor-pointer"
+                    title={`Open ${item.name}`}
+                  >
+                    <span className="text-[9px] font-bold uppercase text-blue-500">
+                      {item.badge}
+                    </span>
+                    <span>{item.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
 
             {/* Decision Table Grid */}
             <div className="bg-white border border-slate-300 rounded-lg overflow-x-auto">
@@ -4230,6 +4343,11 @@ export function DmnDrdWorkbench({
                 >
                   {isActiveExpression ? 'Edit FEEL Expression' : 'Edit Decision Table'}
                 </button>
+
+                <TaskDrawingReferencesList
+                  references={decisionDrawingRefs}
+                  onOpenReference={handleOpenDrawingReference}
+                />
 
                 {/* Input & Output Parameters Summary (Matching BPMN Inspector) */}
                 <div className="pt-3 border-t border-slate-200 space-y-3">

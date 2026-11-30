@@ -124,7 +124,7 @@ export interface DiagramPoint {
   y: number;
 }
 
-export type EngineTargetProfile = 'operaton' | 'camunda7' | 'camunda8';
+export type EngineTargetProfile = 'operaton' | 'camunda7' | 'camunda8' | 'functional';
 
 export type BpmnListenerKind = 'class' | 'expression' | 'delegateExpression' | 'script';
 
