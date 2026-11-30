@@ -7,6 +7,7 @@
 * [x] A new type of task is needed: Expression (with feel language), icon shoud be "{}"
 * [x] The properties of the tasks in the BPMN and the DRD should be the same.
 * [x] When I add a DMN or Expression, a popup should ask what existing DMN or Expression I want to add or if I want to create a new task. If new:  ask what DRD to place the new task on (existing or new).
+* [ ] Add a button that reorganises the BPMN drawing so it looks good? (least amount of crossing lines, lines not going behind objects, objects not overlapping, etc.)
 
 # DRD
 * [x] I should be able to add a DMN or Expression to a DRD.
@@ -26,4 +27,3 @@
 * [x] The representation should be a grid with sub grids for objects and array's.
 * [x] I can only add 1 option to the enumeration data type, the "default value" should be a drop-down list with the options. 
 * [x] It is not possible to add or delete generated Output objects in the Variables editor.
-
