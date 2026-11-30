@@ -12,6 +12,7 @@ import {
   MessageSquarePlus,
   Minimize2,
   Plus,
+  Sparkles,
   Trash2,
   Wand2,
 } from 'lucide-react';
@@ -28,8 +29,15 @@ import {
   getDrawingReferencesForBpmnNode,
 } from '../engine/drawingReferences';
 import {
+  buildJuelConditionSuggestions,
+  getTaskRelatedVariableSuggestions,
+  getUpstreamOutputsForEdge,
+} from '../engine/flowSuggestions';
+import {
   generatePrefixedId,
+  generateSequenceFlowId,
   getBpmnNodeIdPrefix,
+  MAX_BPMN_ID_LENGTH,
 } from '../engine/idGenerator';
 import { normalizeBooleanKeywords, validateJuelExpression } from '../engine/juel';
 import { getObjectColorPreset } from '../engine/objectColors';
@@ -41,7 +49,9 @@ import {
   getBpmnShapeKind,
   getEdgeOrthogonalPoints,
   getEdgeSegments,
+  intersectRayWithShapePerimeter,
   NodeRect,
+  PerimeterShape,
   simplifyOrthogonalPoints,
 } from '../engine/orthogonalRouting';
 import { syncDecisionOutputObject } from '../engine/schemaSync';
@@ -118,6 +128,7 @@ interface BpmnWorkbenchProps {
     elementId?: string | null
   ) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
+  onFixDiagnostic?: (diag: ValidationDiagnostic) => void;
 }
 
 const HIT_POLICIES: DmnHitPolicy[] = [
@@ -531,6 +542,7 @@ export function BpmnWorkbench({
   onJumpToDrd,
   onJumpToProcess,
   onRequestReferenceCheck,
+  onFixDiagnostic,
 }: BpmnWorkbenchProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -554,6 +566,21 @@ export function BpmnWorkbench({
     offsetX: number;
     offsetY: number;
   } | null>(null);
+  const [draggingAnnotation, setDraggingAnnotation] = useState<
+    | {
+        kind: 'textAnnotation';
+        id: string;
+        offsetX: number;
+        offsetY: number;
+      }
+    | {
+        kind: 'nodeAnnotation';
+        nodeId: string;
+        offsetX: number;
+        offsetY: number;
+      }
+    | null
+  >(null);
   const [resizingPool, setResizingPool] = useState<{
     poolId: string;
     handle: PoolResizeHandle;
@@ -739,8 +766,22 @@ export function BpmnWorkbench({
       const box = getNodeBox(n);
       const extraGwX = isGatewayType(n.type) && n.name ? 170 : 0;
       const extraGwY = isGatewayType(n.type) && n.name ? 80 : 0;
-      maxX = Math.max(maxX, n.x + box.w + Math.max(extraGwX, n.annotation ? 190 : 40));
-      maxY = Math.max(maxY, n.y + box.h + Math.max(extraGwY, 40));
+      let nodeMaxX = n.x + box.w + Math.max(extraGwX, 40);
+      let nodeMaxY = n.y + box.h + Math.max(extraGwY, 40);
+      if (n.annotation && n.annotation.trim()) {
+        const ax =
+          n.annotationOffsetX !== undefined
+            ? Math.max(12, n.x + n.annotationOffsetX)
+            : n.x + box.w + 26;
+        const ay =
+          n.annotationOffsetY !== undefined
+            ? Math.max(12, n.y + n.annotationOffsetY)
+            : Math.max(12, n.y - 44);
+        nodeMaxX = Math.max(nodeMaxX, ax + 170);
+        nodeMaxY = Math.max(nodeMaxY, ay + 44);
+      }
+      maxX = Math.max(maxX, nodeMaxX);
+      maxY = Math.max(maxY, nodeMaxY);
     }
     for (const ann of visibleTextAnnotations) {
       maxX = Math.max(maxX, ann.x + ann.width);
@@ -771,9 +812,18 @@ export function BpmnWorkbench({
   ]);
 
   const { minimapItems, minimapEdges } = useMemo(() => {
+    const hasTargetError = (targetId: string) =>
+      (diagnosticsByTarget.get(targetId) || []).some((d) => d.severity === 'error');
     const items: MinimapItem[] = [];
     for (const p of visiblePools) {
-      items.push({ x: p.x, y: p.y, width: p.width, height: p.height, kind: 'container' });
+      items.push({
+        x: p.x,
+        y: p.y,
+        width: p.width,
+        height: p.height,
+        kind: 'container',
+        hasError: hasTargetError(p.id) || p.lanes.some((l) => hasTargetError(l.id)),
+      });
     }
     for (const n of visibleNodes) {
       const box = getNodeBox(n);
@@ -782,6 +832,7 @@ export function BpmnWorkbench({
         y: n.y,
         width: box.w,
         height: box.h,
+        hasError: hasTargetError(n.id),
         kind:
           n.type === 'subProcess'
             ? 'container'
@@ -797,12 +848,20 @@ export function BpmnWorkbench({
       });
     }
     for (const a of visibleTextAnnotations) {
-      items.push({ x: a.x, y: a.y, width: a.width, height: a.height, kind: 'annotation' });
+      items.push({
+        x: a.x,
+        y: a.y,
+        width: a.width,
+        height: a.height,
+        kind: 'annotation',
+        hasError: hasTargetError(a.id),
+      });
     }
 
     const nodeMap = new Map(visibleNodes.map((n) => [n.id, n]));
     const edges: MinimapEdge[] = [];
     for (const e of visibleEdges) {
+      const edgeHasError = hasTargetError(e.id);
       const src = nodeMap.get(e.sourceId);
       const tgt = nodeMap.get(e.targetId);
       if (src && tgt) {
@@ -827,14 +886,18 @@ export function BpmnWorkbench({
             shape: getBpmnShapeKind(tgt.type),
           }
         );
-        edges.push({ points: pts });
+        edges.push({ points: pts, hasError: edgeHasError });
       } else if (e.waypoints && e.waypoints.length >= 2) {
-        edges.push({ points: e.waypoints });
+        edges.push({ points: e.waypoints, hasError: edgeHasError });
       }
     }
     for (const assoc of visibleAssociations) {
       if (assoc.waypoints && assoc.waypoints.length >= 2) {
-        edges.push({ points: assoc.waypoints, dashed: true });
+        edges.push({
+          points: assoc.waypoints,
+          dashed: true,
+          hasError: hasTargetError(assoc.id),
+        });
       }
     }
     return { minimapItems: items, minimapEdges: edges };
@@ -844,6 +907,7 @@ export function BpmnWorkbench({
     visibleNodes,
     visibleEdges,
     visibleAssociations,
+    diagnosticsByTarget,
   ]);
 
   const getViewportCenterPosition = (
@@ -1331,14 +1395,37 @@ export function BpmnWorkbench({
     onSelectElement(null);
   };
 
+  const collectProcessElementIds = (excludeId?: string): string[] => {
+    const ids: string[] = [];
+    if (process.processKey) ids.push(process.processKey);
+    for (const n of process.nodes) if (n.id !== excludeId && n.elementId) ids.push(n.elementId);
+    for (const e of process.edges) if (e.id !== excludeId && e.elementId) ids.push(e.elementId);
+    for (const p of process.pools || []) {
+      if (p.id !== excludeId && p.elementId) ids.push(p.elementId);
+      for (const l of p.lanes) if (l.id !== excludeId && l.elementId) ids.push(l.elementId);
+    }
+    for (const a of process.textAnnotations || []) {
+      if (a.id !== excludeId && a.elementId) ids.push(a.elementId);
+    }
+    for (const assoc of process.associations || []) {
+      if (assoc.id !== excludeId && assoc.elementId) ids.push(assoc.elementId);
+    }
+    return ids;
+  };
+
   const handleNodeClick = (node: BpmnNode) => {
     if (isConnectMode) {
       if (!connectSourceId) {
         setConnectSourceId(node.id);
       } else if (connectSourceId !== node.id) {
+        const srcNode = process.nodes.find((n) => n.id === connectSourceId);
         const edge: BpmnEdge = {
           id: `be_${Math.random().toString(36).slice(2, 8)}`,
-          elementId: `Flow_${process.edges.length + 1}`,
+          elementId: generateSequenceFlowId({
+            upstreamName: srcNode?.name,
+            upstreamElementId: srcNode?.elementId,
+            existingIds: collectProcessElementIds(),
+          }),
           sourceId: connectSourceId,
           targetId: node.id,
         };
@@ -1558,6 +1645,45 @@ export function BpmnWorkbench({
       return;
     }
 
+    if (draggingAnnotation) {
+      didDragRef.current = true;
+      const rect = svgRef.current.getBoundingClientRect();
+      if (draggingAnnotation.kind === 'textAnnotation') {
+        const x = Math.max(12, Math.round(e.clientX - rect.left - draggingAnnotation.offsetX));
+        const y = Math.max(12, Math.round(e.clientY - rect.top - draggingAnnotation.offsetY));
+        onChangeProcess({
+          ...process,
+          textAnnotations: (process.textAnnotations || []).map((a) =>
+            a.id === draggingAnnotation.id ? { ...a, x, y } : a
+          ),
+          associations: process.associations?.map((assoc) =>
+            assoc.sourceId === draggingAnnotation.id ||
+            assoc.targetId === draggingAnnotation.id
+              ? { ...assoc, waypoints: undefined }
+              : assoc
+          ),
+        });
+      } else {
+        const host = process.nodes.find((n) => n.id === draggingAnnotation.nodeId);
+        if (!host) return;
+        const ax = Math.max(12, Math.round(e.clientX - rect.left - draggingAnnotation.offsetX));
+        const ay = Math.max(12, Math.round(e.clientY - rect.top - draggingAnnotation.offsetY));
+        onChangeProcess({
+          ...process,
+          nodes: process.nodes.map((n) =>
+            n.id === host.id
+              ? {
+                  ...n,
+                  annotationOffsetX: ax - host.x,
+                  annotationOffsetY: ay - host.y,
+                }
+              : n
+          ),
+        });
+      }
+      return;
+    }
+
     if (!dragging) return;
     didDragRef.current = true;
     const rect = svgRef.current.getBoundingClientRect();
@@ -1617,6 +1743,9 @@ export function BpmnWorkbench({
     }
     if (draggingPool) {
       setDraggingPool(null);
+    }
+    if (draggingAnnotation) {
+      setDraggingAnnotation(null);
     }
     if (resizingPool) {
       setResizingPool(null);
@@ -1881,6 +2010,62 @@ export function BpmnWorkbench({
     }
     return validateJuelExpression(selectedEdge.conditionExpression, schemaVariables, true);
   }, [selectedEdge, schemaVariables]);
+
+  const edgeSuggestionContext = useMemo(() => {
+    if (!selectedEdge || selectedEdge.isDefault) return null;
+    const upstream = getUpstreamOutputsForEdge(
+      selectedEdge,
+      process,
+      dmnModel,
+      schemaVariables
+    );
+    const juelSuggestions = buildJuelConditionSuggestions(
+      selectedEdge,
+      upstream.outputs,
+      process,
+      schemaVariables
+    );
+    const pickerItems = upstream.outputs.map((o) => ({
+      path: o.path,
+      badge: o.sourceLabel,
+    }));
+    return {
+      ...upstream,
+      juelSuggestions,
+      pickerItems,
+    };
+  }, [selectedEdge, process, dmnModel, schemaVariables]);
+
+  const nodeSuggestionContext = useMemo(() => {
+    if (!selectedNode) return null;
+    const { suggestedInputs, suggestedOutputs } = getTaskRelatedVariableSuggestions(
+      selectedNode,
+      process,
+      dmnModel,
+      schemaVariables
+    );
+    const mappedInPaths = new Set(selectedNode.inputMappings.map((m) => m.schemaPath));
+    const mappedOutPaths = new Set(selectedNode.outputMappings.map((m) => m.schemaPath));
+    return {
+      suggestedInputs,
+      suggestedOutputs,
+      unmappedInputs: suggestedInputs.filter((s) => !mappedInPaths.has(s.path)),
+      unmappedOutputs: suggestedOutputs.filter((s) => !mappedOutPaths.has(s.path)),
+      inputPickerItems: suggestedInputs.map((s) => ({
+        path: s.path,
+        badge: s.sourceLabel,
+      })),
+      outputPickerItems: suggestedOutputs.map((s) => ({
+        path: s.path,
+        badge: s.sourceLabel,
+      })),
+      productionSuggestedVars: suggestedInputs.map((s) => ({
+        path: s.path,
+        label: s.variable?.friendlyName || s.path,
+        sourceLabel: s.sourceLabel,
+      })),
+    };
+  }, [selectedNode, process, dmnModel, schemaVariables]);
 
   const nodeDrawingRefs = useMemo(() => {
     if (!selectedNode) return [];
@@ -2321,11 +2506,13 @@ export function BpmnWorkbench({
                         return (
                           <g
                             key={lane.id}
+                            onMouseDown={startPoolDrag}
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (didDragRef.current) return;
                               onSelectElement(lane.id);
                             }}
-                            className="cursor-pointer"
+                            className="cursor-move"
                           >
                             <rect
                               x={lane.x}
@@ -2569,29 +2756,87 @@ export function BpmnWorkbench({
 
                 {/* Layer 4: Message Flows, Data Associations & Text Associations */}
                 {visibleAssociations.map((assoc) => {
-                  const getAnchor = (refId: string): DiagramPoint | null => {
+                  const getShapeInfo = (
+                    refId: string
+                  ): { shape: PerimeterShape; center: DiagramPoint; isTextAnn?: boolean } | null => {
                     const n = visibleNodes.find((item) => item.id === refId);
                     if (n) {
                       const b = getNodeBox(n);
-                      return { x: n.x + b.w / 2, y: n.y + b.h / 2 };
+                      const kind = getBpmnShapeKind(n.type);
+                      return {
+                        shape: {
+                          x: n.x,
+                          y: n.y,
+                          w: b.w,
+                          h: b.h,
+                          shape: kind,
+                          cornerRadius: kind === 'rect' ? (n.type === 'subProcess' ? 10 : 8) : undefined,
+                        },
+                        center: { x: n.x + b.w / 2, y: n.y + b.h / 2 },
+                      };
                     }
                     const p = visiblePools.find((item) => item.id === refId);
                     if (p) {
-                      return { x: p.x + p.width / 2, y: p.y + p.height / 2 };
+                      return {
+                        shape: { x: p.x, y: p.y, w: p.width, h: p.height, shape: 'rect', cornerRadius: 4 },
+                        center: { x: p.x + p.width / 2, y: p.y + p.height / 2 },
+                      };
                     }
                     const a = visibleTextAnnotations.find((item) => item.id === refId);
                     if (a) {
-                      return { x: a.x, y: a.y + a.height / 2 };
+                      return {
+                        shape: { x: a.x, y: a.y, w: a.width, h: a.height, shape: 'rect', cornerRadius: 0 },
+                        center: { x: a.x + a.width / 2, y: a.y + a.height / 2 },
+                        isTextAnn: true,
+                      };
                     }
                     return null;
                   };
 
-                  let pts = assoc.waypoints && assoc.waypoints.length >= 2 ? assoc.waypoints : null;
+                  const srcInfo = getShapeInfo(assoc.sourceId);
+                  const tgtInfo = getShapeInfo(assoc.targetId);
+
+                  let pts = assoc.waypoints && assoc.waypoints.length >= 2 ? assoc.waypoints.map((p) => ({ ...p })) : null;
                   if (!pts) {
-                    const p1 = getAnchor(assoc.sourceId);
-                    const p2 = getAnchor(assoc.targetId);
-                    if (!p1 || !p2) return null;
+                    if (!srcInfo || !tgtInfo) return null;
+                    const p2Target = srcInfo.isTextAnn
+                      ? {
+                          x: srcInfo.center.x < tgtInfo.center.x ? srcInfo.shape.x + srcInfo.shape.w : srcInfo.shape.x,
+                          y: srcInfo.center.y,
+                        }
+                      : srcInfo.center;
+                    const p1Target = tgtInfo.isTextAnn
+                      ? {
+                          x: tgtInfo.center.x < srcInfo.center.x ? tgtInfo.shape.x + tgtInfo.shape.w : tgtInfo.shape.x,
+                          y: tgtInfo.center.y,
+                        }
+                      : tgtInfo.center;
+
+                    const p1 = srcInfo.isTextAnn
+                      ? p2Target
+                      : intersectRayWithShapePerimeter(srcInfo.shape, p1Target);
+                    const p2 = tgtInfo.isTextAnn
+                      ? p1Target
+                      : intersectRayWithShapePerimeter(tgtInfo.shape, p2Target);
                     pts = [p1, p2];
+                  } else if (srcInfo && tgtInfo && pts.length >= 2) {
+                    const first = pts[0];
+                    const last = pts[pts.length - 1];
+                    if (
+                      !srcInfo.isTextAnn &&
+                      Math.hypot(first.x - srcInfo.center.x, first.y - srcInfo.center.y) <= 2
+                    ) {
+                      pts[0] = intersectRayWithShapePerimeter(srcInfo.shape, pts[1]);
+                    }
+                    if (
+                      !tgtInfo.isTextAnn &&
+                      Math.hypot(last.x - tgtInfo.center.x, last.y - tgtInfo.center.y) <= 2
+                    ) {
+                      pts[pts.length - 1] = intersectRayWithShapePerimeter(
+                        tgtInfo.shape,
+                        pts[pts.length - 2]
+                      );
+                    }
                   }
 
                   const pathD = pts
@@ -3557,11 +3802,22 @@ export function BpmnWorkbench({
                     <g
                       key={ann.id}
                       transform={`translate(${ann.x}, ${ann.y})`}
+                      onMouseDown={(e) => {
+                        if (isConnectMode) return;
+                        const rect = svgRef.current?.getBoundingClientRect();
+                        if (!rect) return;
+                        setDraggingAnnotation({
+                          kind: 'textAnnotation',
+                          id: ann.id,
+                          offsetX: e.clientX - rect.left - ann.x,
+                          offsetY: e.clientY - rect.top - ann.y,
+                        });
+                      }}
                       onClick={(e) => {
                         e.stopPropagation();
                         onSelectElement(ann.id);
                       }}
-                      className="cursor-pointer"
+                      className="cursor-move"
                     >
                       <rect
                         x={1}
@@ -3599,23 +3855,62 @@ export function BpmnWorkbench({
                   .filter((n) => Boolean(n.annotation && n.annotation.trim()))
                   .map((node) => {
                     const box = getNodeBox(node);
-                    const ax = node.x + box.w + 26;
-                    const ay = Math.max(12, node.y - 44);
+                    const ax =
+                      node.annotationOffsetX !== undefined
+                        ? Math.max(12, node.x + node.annotationOffsetX)
+                        : node.x + box.w + 26;
+                    const ay =
+                      node.annotationOffsetY !== undefined
+                        ? Math.max(12, node.y + node.annotationOffsetY)
+                        : Math.max(12, node.y - 44);
+                    const nodeCenterX = node.x + box.w / 2;
+                    const nodeCenterY = node.y + box.h / 2;
+                    const lineTargetX = ax + 80 < nodeCenterX ? ax + 160 : ax;
+                    const lineTargetY = ay + 17;
+                    const nodeShapeKind = getBpmnShapeKind(node.type);
+                    const nodeBorderPt = intersectRayWithShapePerimeter(
+                      {
+                        x: node.x,
+                        y: node.y,
+                        w: box.w,
+                        h: box.h,
+                        shape: nodeShapeKind,
+                        cornerRadius:
+                          nodeShapeKind === 'rect'
+                            ? node.type === 'subProcess'
+                              ? 10
+                              : 8
+                            : undefined,
+                      },
+                      { x: lineTargetX, y: lineTargetY }
+                    );
                     return (
                       <g
                         key={`ann_${node.id}`}
+                        onMouseDown={(e) => {
+                          if (isConnectMode) return;
+                          const rect = svgRef.current?.getBoundingClientRect();
+                          if (!rect) return;
+                          setDraggingAnnotation({
+                            kind: 'nodeAnnotation',
+                            nodeId: node.id,
+                            offsetX: e.clientX - rect.left - ax,
+                            offsetY: e.clientY - rect.top - ay,
+                          });
+                        }}
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (didDragRef.current) return;
                           onSelectElement(node.id);
                           setEditingAnnotationNodeId(node.id);
                         }}
-                        className="cursor-pointer"
+                        className="cursor-move"
                       >
                         <line
-                          x1={node.x + box.w / 2}
-                          y1={node.y}
-                          x2={ax}
-                          y2={ay + 18}
+                          x1={nodeBorderPt.x}
+                          y1={nodeBorderPt.y}
+                          x2={lineTargetX}
+                          y2={lineTargetY}
                           stroke="#64748b"
                           strokeWidth={1.25}
                           strokeDasharray="3 3"
@@ -4003,6 +4298,7 @@ export function BpmnWorkbench({
                 )}
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(activeSubProcessNode.id) || []}
+                  onFix={onFixDiagnostic}
                 />
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -4232,6 +4528,7 @@ export function BpmnWorkbench({
               />
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(process.id) || []}
+                onFix={onFixDiagnostic}
               />
             </div>
           ))}
@@ -4262,7 +4559,9 @@ export function BpmnWorkbench({
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedNode.id) || []}
                 onFix={(diag) => {
-                  if (diag.fixAction?.kind === 'autoMapBpmn') {
+                  if (onFixDiagnostic) {
+                    onFixDiagnostic(diag);
+                  } else if (diag.fixAction?.kind === 'autoMapBpmn') {
                     handleAutoMap(selectedNode);
                   }
                 }}
@@ -4769,6 +5068,64 @@ export function BpmnWorkbench({
                       placeholder="execution.setVariable('done', true);"
                       className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                     />
+                    {(() => {
+                      const scriptVars = [
+                        ...selectedNode.inputMappings
+                          .filter((m) => m.schemaPath || m.localName)
+                          .map((m) => ({
+                            key: m.localName || m.schemaPath,
+                            mode: 'get' as const,
+                            hint: `Input: ${m.schemaPath || m.localName}`,
+                          })),
+                        ...(nodeSuggestionContext?.unmappedInputs || []).map((s) => ({
+                          key: s.localName || s.path.split('.').pop() || s.path,
+                          mode: 'get' as const,
+                          hint: s.sourceLabel,
+                        })),
+                        ...selectedNode.outputMappings
+                          .filter((m) => m.schemaPath || m.localName)
+                          .map((m) => ({
+                            key: m.localName || m.schemaPath,
+                            mode: 'set' as const,
+                            hint: `Output: ${m.schemaPath || m.localName}`,
+                          })),
+                        ...(nodeSuggestionContext?.unmappedOutputs || []).map((s) => ({
+                          key: s.localName || s.path.split('.').pop() || s.path,
+                          mode: 'set' as const,
+                          hint: s.sourceLabel,
+                        })),
+                      ];
+                      if (scriptVars.length === 0) return null;
+                      return (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                          <span className="text-[10px] text-slate-500">Insert snippet:</span>
+                          {scriptVars.slice(0, 6).map((sv, idx) => {
+                            const snippet =
+                              sv.mode === 'get'
+                                ? `var val = execution.getVariable('${sv.key}');`
+                                : `execution.setVariable('${sv.key}', true);`;
+                            return (
+                              <button
+                                key={`${sv.mode}:${sv.key}:${idx}`}
+                                type="button"
+                                title={sv.hint}
+                                onClick={() =>
+                                  updateNode(selectedNode.id, (n) => ({
+                                    ...n,
+                                    script: n.script?.trim()
+                                      ? `${n.script.trimEnd()}\n${snippet}`
+                                      : snippet,
+                                  }))
+                                }
+                                className="px-1.5 py-0.5 text-[10px] font-mono bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-700 border border-slate-200 rounded cursor-pointer"
+                              >
+                                {sv.mode === 'get' ? 'get' : 'set'}:{sv.key}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -4931,6 +5288,7 @@ export function BpmnWorkbench({
                 engineProfile={engineProfile}
                 allProcesses={allProcesses}
                 currentProcessId={process.id}
+                suggestedVariables={nodeSuggestionContext?.productionSuggestedVars || []}
                 onUpdateNode={(updater) => updateNode(selectedNode.id, updater)}
                 onJumpToProcess={onJumpToProcess}
               />
@@ -4961,6 +5319,42 @@ export function BpmnWorkbench({
                         <Plus className="w-3 h-3" /> Add
                       </button>
                     </div>
+                    {nodeSuggestionContext &&
+                      nodeSuggestionContext.unmappedInputs.length > 0 && (
+                        <div className="mb-2 p-2 bg-blue-50/70 border border-blue-200/80 rounded-md space-y-1.5">
+                          <div className="flex items-center gap-1 text-[10px] font-semibold text-blue-800">
+                            <Sparkles className="w-3 h-3 text-blue-600 shrink-0" />
+                            <span>Suggested Inputs (from upstream / DMN)</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {nodeSuggestionContext.unmappedInputs.slice(0, 6).map((s) => (
+                              <button
+                                key={`sug_in_${s.path}`}
+                                type="button"
+                                onClick={() => {
+                                  const leaf = s.localName || s.path.split('.').pop() || s.path;
+                                  const newMap: VariableMapping = {
+                                    id: `mp_${Math.random().toString(36).slice(2, 7)}`,
+                                    localName: leaf,
+                                    schemaPath: s.path,
+                                    expression: `\${${s.path}}`,
+                                    direction: 'input',
+                                  };
+                                  updateNode(selectedNode.id, (n) => ({
+                                    ...n,
+                                    inputMappings: [...n.inputMappings, newMap],
+                                  }));
+                                }}
+                                title={`${s.variable?.friendlyName || s.path} · ${s.sourceLabel}`}
+                                className="px-2 py-0.5 text-[10px] font-mono bg-white hover:bg-blue-100 text-blue-800 border border-blue-200 rounded flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <Plus className="w-2.5 h-2.5" />
+                                <span>{s.path}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     <div className="space-y-2">
                       {selectedNode.inputMappings.map((m) => (
                         <div
@@ -5004,6 +5398,8 @@ export function BpmnWorkbench({
                             variables={schemaVariables}
                             databaseSources={databaseSources}
                             decisions={dmnModel.decisions}
+                            suggestedItems={nodeSuggestionContext?.inputPickerItems}
+                            suggestedGroupTitle="Related Upstream & DMN Inputs"
                             onSelect={(path) =>
                               updateNode(selectedNode.id, (n) => ({
                                 ...n,
@@ -5054,6 +5450,42 @@ export function BpmnWorkbench({
                         <Plus className="w-3 h-3" /> Add
                       </button>
                     </div>
+                    {nodeSuggestionContext &&
+                      nodeSuggestionContext.unmappedOutputs.length > 0 && (
+                        <div className="mb-2 p-2 bg-emerald-50/70 border border-emerald-200/80 rounded-md space-y-1.5">
+                          <div className="flex items-center gap-1 text-[10px] font-semibold text-emerald-800">
+                            <Sparkles className="w-3 h-3 text-emerald-600 shrink-0" />
+                            <span>Suggested Outputs (used downstream / DMN)</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {nodeSuggestionContext.unmappedOutputs.slice(0, 6).map((s) => (
+                              <button
+                                key={`sug_out_${s.path}`}
+                                type="button"
+                                onClick={() => {
+                                  const leaf = s.localName || s.path.split('.').pop() || s.path;
+                                  const newMap: VariableMapping = {
+                                    id: `mp_${Math.random().toString(36).slice(2, 7)}`,
+                                    localName: leaf,
+                                    schemaPath: s.path,
+                                    expression: `\${${leaf}}`,
+                                    direction: 'output',
+                                  };
+                                  updateNode(selectedNode.id, (n) => ({
+                                    ...n,
+                                    outputMappings: [...n.outputMappings, newMap],
+                                  }));
+                                }}
+                                title={`${s.variable?.friendlyName || s.path} · ${s.sourceLabel}`}
+                                className="px-2 py-0.5 text-[10px] font-mono bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <Plus className="w-2.5 h-2.5" />
+                                <span>{s.path}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     <div className="space-y-2">
                       {selectedNode.outputMappings.map((m) => (
                         <div
@@ -5097,6 +5529,8 @@ export function BpmnWorkbench({
                             variables={schemaVariables}
                             databaseSources={databaseSources}
                             decisions={dmnModel.decisions}
+                            suggestedItems={nodeSuggestionContext?.outputPickerItems}
+                            suggestedGroupTitle="Expected Downstream & Form Outputs"
                             onSelect={(path) =>
                               updateNode(selectedNode.id, (n) => ({
                                 ...n,
@@ -5150,6 +5584,7 @@ export function BpmnWorkbench({
 
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedEdge.id) || []}
+                onFix={onFixDiagnostic}
               />
 
               <div>
@@ -5160,7 +5595,21 @@ export function BpmnWorkbench({
                   type="text"
                   value={selectedEdge.name || ''}
                   onFocus={() => {
-                    if (!selectedEdge.elementId.trim()) {
+                    const srcNode = process.nodes.find(
+                      (n) => n.id === selectedEdge.sourceId
+                    );
+                    const curId = selectedEdge.elementId.trim();
+                    const unlabeledAutoId = generateSequenceFlowId({
+                      upstreamName: srcNode?.name,
+                      upstreamElementId: srcNode?.elementId,
+                    });
+                    const isUntouchedAutoId =
+                      !curId ||
+                      /^Flow_\d+$/.test(curId) ||
+                      (!(selectedEdge.name || '').trim() &&
+                        (curId === unlabeledAutoId ||
+                          curId.startsWith(`${unlabeledAutoId}_`)));
+                    if (isUntouchedAutoId) {
                       autoIdSessionRef.current = `edge:${selectedEdge.id}`;
                     }
                   }}
@@ -5171,19 +5620,21 @@ export function BpmnWorkbench({
                       autoIdSessionRef.current === sessionKey ||
                       !selectedEdge.elementId.trim();
                     if (shouldGen) autoIdSessionRef.current = sessionKey;
-                    const siblingIds = process.edges
-                      .filter((edge) => edge.id !== selectedEdge.id)
-                      .map((edge) => edge.elementId);
+                    const srcNode = process.nodes.find(
+                      (n) => n.id === selectedEdge.sourceId
+                    );
+                    const existingIds = collectProcessElementIds(selectedEdge.id);
                     updateEdge(selectedEdge.id, (edge) => ({
                       ...edge,
                       name: nextName,
                       ...(shouldGen
                         ? {
-                            elementId: generatePrefixedId(
-                              'Flow',
-                              nextName,
-                              siblingIds
-                            ),
+                            elementId: generateSequenceFlowId({
+                              flowLabel: nextName,
+                              upstreamName: srcNode?.name,
+                              upstreamElementId: srcNode?.elementId,
+                              existingIds,
+                            }),
                           }
                         : {}),
                     }));
@@ -5211,20 +5662,21 @@ export function BpmnWorkbench({
                         elementId: e.target.value,
                       }));
                     }}
-                    placeholder="Auto-generated from label when empty"
+                    placeholder="Auto-generated from source & label"
                     className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                   />
                   <button
                     type="button"
                     onClick={() => {
-                      const siblingIds = process.edges
-                        .filter((edge) => edge.id !== selectedEdge.id)
-                        .map((edge) => edge.elementId);
-                      const nextFlowId = generatePrefixedId(
-                        'Flow',
-                        selectedEdge.name || 'Flow',
-                        siblingIds
+                      const srcNode = process.nodes.find(
+                        (n) => n.id === selectedEdge.sourceId
                       );
+                      const nextFlowId = generateSequenceFlowId({
+                        flowLabel: selectedEdge.name,
+                        upstreamName: srcNode?.name,
+                        upstreamElementId: srcNode?.elementId,
+                        existingIds: collectProcessElementIds(selectedEdge.id),
+                      });
                       updateEdge(selectedEdge.id, (edge) => ({
                         ...edge,
                         elementId: nextFlowId,
@@ -5237,6 +5689,11 @@ export function BpmnWorkbench({
                     <Wand2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
+                {selectedEdge.elementId.length > MAX_BPMN_ID_LENGTH && (
+                  <p className="mt-1 text-[10px] text-amber-700">
+                    ID is {selectedEdge.elementId.length} chars; Camunda / Operaton limits IDs to {MAX_BPMN_ID_LENGTH} characters.
+                  </p>
+                )}
               </div>
 
               <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
@@ -5281,6 +5738,49 @@ export function BpmnWorkbench({
                     className="w-full px-2.5 py-2 text-xs font-mono border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
 
+                  {!(selectedEdge.conditionExpression || '').trim() &&
+                    edgeSuggestionContext &&
+                    (edgeSuggestionContext.juelSuggestions.length > 0 ? (
+                      <div className="p-2.5 bg-blue-50/75 border border-blue-200 rounded-md space-y-2">
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-blue-900">
+                          <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          <span>
+                            {edgeSuggestionContext.sourceIsGateway
+                              ? `Suggested from Gateway ← ${edgeSuggestionContext.feedingTaskNames.join(', ')}`
+                              : `Suggested from ${edgeSuggestionContext.feedingTaskNames.join(', ')}`}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {edgeSuggestionContext.juelSuggestions.slice(0, 8).map((sug) => (
+                            <button
+                              key={sug.expression}
+                              type="button"
+                              onClick={() =>
+                                updateEdge(selectedEdge.id, (edge) => ({
+                                  ...edge,
+                                  conditionExpression: sug.expression,
+                                }))
+                              }
+                              title={`From ${sug.sourceLabel} · Click to use ${sug.expression}`}
+                              className={`px-2 py-1 text-[11px] font-mono rounded border cursor-pointer transition-colors text-left ${
+                                sug.isLabelMatch
+                                  ? 'bg-blue-600 hover:bg-blue-700 text-white border-blue-700 font-semibold'
+                                  : 'bg-white hover:bg-blue-100 text-blue-800 border-blue-200'
+                              }`}
+                            >
+                              {sug.expression}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : edgeSuggestionContext.sourceNode ? (
+                      <p className="text-[11px] text-slate-500">
+                        {edgeSuggestionContext.sourceIsGateway
+                          ? 'No output parameters found on the task(s) feeding this gateway yet.'
+                          : 'No output parameters found on the source element yet.'}
+                      </p>
+                    ) : null)}
+
                   <div>
                     <p className="text-[11px] font-medium text-slate-600 mb-1">
                       Insert Variable into JUEL
@@ -5291,6 +5791,12 @@ export function BpmnWorkbench({
                       variables={schemaVariables}
                       databaseSources={databaseSources}
                       decisions={dmnModel.decisions}
+                      suggestedItems={edgeSuggestionContext?.pickerItems}
+                      suggestedGroupTitle={
+                        edgeSuggestionContext?.sourceIsGateway
+                          ? 'Outputs of Task(s) Feeding Gateway'
+                          : 'Outputs of Source Object'
+                      }
                       onSelect={(path, v) => {
                         const snippet =
                           v?.type === 'enum' && v.enumValues?.length
@@ -5375,6 +5881,7 @@ export function BpmnWorkbench({
               </div>
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedAssociation.id) || []}
+                onFix={onFixDiagnostic}
               />
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -5441,6 +5948,7 @@ export function BpmnWorkbench({
               </div>
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedPool.id) || []}
+                onFix={onFixDiagnostic}
               />
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -5557,6 +6065,7 @@ export function BpmnWorkbench({
               </div>
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedLaneInfo.lane.id) || []}
+                onFix={onFixDiagnostic}
               />
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -5645,6 +6154,7 @@ export function BpmnWorkbench({
               </div>
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedTextAnnotation.id) || []}
+                onFix={onFixDiagnostic}
               />
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">

@@ -12,7 +12,12 @@ import {
 } from '../types/model';
 import { mergeConsistencyRules } from './consistencyRules';
 import { evaluateFeelExpression, sortDecisionsTopologically } from './dmnEvaluator';
-import { validateJuelExpression, validateUnaryTest } from './juel';
+import {
+  normalizeBooleanKeywords,
+  normalizeDmnBooleanCell,
+  validateJuelExpression,
+  validateUnaryTest,
+} from './juel';
 import { flattenSchemaVariables, toCamundaTypeRef } from './schemaSync';
 
 /**
@@ -301,6 +306,13 @@ export function validateProject(project: WorkspaceProject): ValidationDiagnostic
           targetId: inpData.id,
           title: `Unresolved Input Data variable "${p}"`,
           message: `Input Data "${inpData.name}" references "${p}", which is missing from the variable schema.`,
+          fixAction: p.trim()
+            ? {
+                label: `Create "${p}"`,
+                kind: 'createMissingVariable',
+                schemaPath: p,
+              }
+            : undefined,
         });
       }
     }
@@ -328,6 +340,13 @@ export function validateProject(project: WorkspaceProject): ValidationDiagnostic
           targetId: ks.id,
           title: `Unresolved Knowledge Source variable "${p}"`,
           message: `Knowledge Source "${ks.name}" references unknown variable "${p}".`,
+          fixAction: p.trim()
+            ? {
+                label: `Create "${p}"`,
+                kind: 'createMissingVariable',
+                schemaPath: p,
+              }
+            : undefined,
         });
       }
     }
@@ -358,6 +377,11 @@ export function validateProject(project: WorkspaceProject): ValidationDiagnostic
         processId: process.id,
         title: `Duplicate Process Key "${process.processKey}"`,
         message: 'Each deployable BPMN process must have a unique process ID (processKey).',
+        fixAction: {
+          label: 'Generate Unique Key',
+          kind: 'fixProcessKey',
+          processId: process.id,
+        },
       });
     }
     seenProcessKeys.add(process.processKey);
@@ -396,6 +420,11 @@ function validateDecisionTable(
       ruleId: 'enforceElementIdPattern',
       title: `Invalid Decision ID "${decision.decisionKey || '(empty)'}"`,
       message: `Decision ID in "${decision.name}" must match rule pattern ${rules.elementIdPattern}.`,
+      fixAction: {
+        label: 'Generate Valid ID',
+        kind: 'fixDecisionKey',
+        decisionId: decision.id,
+      },
     });
   }
 
@@ -413,10 +442,15 @@ function validateDecisionTable(
       ruleId: 'requireProcessHistoryTtl',
       title: `Missing DMN historyTimeToLive on "${decision.name}"`,
       message: 'Camunda 7 / Operaton recommends specifying historyTimeToLive (e.g. P180D) on DMN decisions.',
+      fixAction: {
+        label: 'Set P180D',
+        kind: 'setHistoryTtl',
+        decisionId: decision.id,
+      },
     });
   }
 
-  if (decision.inputs.length === 0) {
+  if (decision.inputs.length === 0 && decision.decisionKind !== 'literalExpression') {
     diagnostics.push({
       id: `diag_dmn_no_in_${decision.id}`,
       severity: 'warning',
@@ -424,6 +458,11 @@ function validateDecisionTable(
       targetId: decision.id,
       title: `DMN "${decision.name}" has no input columns`,
       message: 'Add at least one input column bound to a schema variable.',
+      fixAction: {
+        label: 'Add Input Column',
+        kind: 'addDmnInputCol',
+        decisionId: decision.id,
+      },
     });
   }
 
@@ -435,6 +474,11 @@ function validateDecisionTable(
       targetId: decision.id,
       title: `DMN "${decision.name}" has no output columns`,
       message: 'A DMN table requires at least one typed output column.',
+      fixAction: {
+        label: 'Add Output Column',
+        kind: 'addDmnOutputCol',
+        decisionId: decision.id,
+      },
     });
   }
 
@@ -449,6 +493,13 @@ function validateDecisionTable(
         subTargetId: inp.id,
         title: `Unbound DMN input "${inp.label || inp.inputVariable}"`,
         message: `Input "${inp.schemaPath || '(none)'}" in "${decision.name}" is not bound to a valid schema variable.`,
+        fixAction: inp.schemaPath?.trim()
+          ? {
+              label: `Create "${inp.schemaPath}"`,
+              kind: 'createMissingVariable',
+              schemaPath: inp.schemaPath.trim(),
+            }
+          : undefined,
       });
     } else {
       const expectedCamunda = toCamundaTypeRef(schemaVar.type);
@@ -461,6 +512,14 @@ function validateDecisionTable(
           subTargetId: inp.id,
           title: `Type mismatch on DMN input "${inp.label}"`,
           message: `Column typeRef is "${inp.typeRef}", but schema path "${inp.schemaPath}" is "${schemaVar.type}" (${expectedCamunda}).`,
+          fixAction: {
+            label: `Sync Type (${expectedCamunda})`,
+            kind: 'syncDmnColType',
+            decisionId: decision.id,
+            colRole: 'input',
+            colId: inp.id,
+            expectedType: expectedCamunda,
+          },
         });
       }
       if (inp.requiredDecisionId) {
@@ -490,6 +549,13 @@ function validateDecisionTable(
         subTargetId: out.id,
         title: `Unbound DMN output "${out.label || out.name}"`,
         message: `Output "${out.schemaPath || '(none)'}" in "${decision.name}" must bind to a schema variable.`,
+        fixAction: out.schemaPath?.trim()
+          ? {
+              label: `Create "${out.schemaPath}"`,
+              kind: 'createMissingVariable',
+              schemaPath: out.schemaPath.trim(),
+            }
+          : undefined,
       });
     } else {
       const expectedCamunda = toCamundaTypeRef(schemaVar.type);
@@ -502,6 +568,14 @@ function validateDecisionTable(
           subTargetId: out.id,
           title: `Type mismatch on DMN output "${out.label}"`,
           message: `Output typeRef is "${out.typeRef}", but schema path "${out.schemaPath}" is "${schemaVar.type}" (${expectedCamunda}).`,
+          fixAction: {
+            label: `Sync Type (${expectedCamunda})`,
+            kind: 'syncDmnColType',
+            decisionId: decision.id,
+            colRole: 'output',
+            colId: out.id,
+            expectedType: expectedCamunda,
+          },
         });
       }
     }
@@ -585,6 +659,8 @@ function validateDecisionTable(
           });
         }
       } else if (out.typeRef === 'boolean' && cell !== 'true' && cell !== 'false') {
+        const normalizedBool = normalizeDmnBooleanCell(cell, 'boolean');
+        const canFixBool = normalizedBool === 'true' || normalizedBool === 'false';
         diagnostics.push({
           id: `diag_dmn_cell_out_bool_${decision.id}_${rule.id}_${out.id}`,
           severity: 'error',
@@ -593,6 +669,16 @@ function validateDecisionTable(
           subTargetId: rule.id,
           title: `Invalid boolean output in "${decision.name}" Row #${rowIdx + 1}`,
           message: `"${cell}" is not a valid boolean (expected true or false).`,
+          fixAction: canFixBool
+            ? {
+                label: `Row #${rowIdx + 1}: Set "${normalizedBool}"`,
+                kind: 'fixDmnBooleanCell',
+                decisionId: decision.id,
+                subTargetId: rule.id,
+                colId: out.id,
+                targetValue: normalizedBool,
+              }
+            : undefined,
         });
       } else if ((out.typeRef === 'integer' || out.typeRef === 'double') && Number.isNaN(Number(cell))) {
         diagnostics.push({
@@ -632,6 +718,11 @@ function validateBpmnProcess(
       ruleId: 'enforceElementIdPattern',
       title: `Invalid Process Key "${process.processKey || '(empty)'}"`,
       message: `Process "${process.name}" Key must match ${rules.elementIdPattern}.`,
+      fixAction: {
+        label: 'Generate Valid Key',
+        kind: 'fixProcessKey',
+        processId: process.id,
+      },
     });
   }
 
@@ -651,6 +742,11 @@ function validateBpmnProcess(
       ruleId: 'requireProcessHistoryTtl',
       title: `Missing historyTimeToLive on "${process.name}"`,
       message: 'Executable Camunda 7 / Operaton processes require historyTimeToLive (e.g. P180D).',
+      fixAction: {
+        label: 'Set P180D',
+        kind: 'setHistoryTtl',
+        processId: process.id,
+      },
     });
   }
 
@@ -666,6 +762,11 @@ function validateBpmnProcess(
       processId: process.id,
       title: `Process "${process.name}" has no Start Event`,
       message: 'Every BPMN process requires at least one Start Event.',
+      fixAction: {
+        label: 'Add Start Event',
+        kind: 'addStartEvent',
+        processId: process.id,
+      },
     });
   }
   if (!hasEnd) {
@@ -677,6 +778,11 @@ function validateBpmnProcess(
       processId: process.id,
       title: `Process "${process.name}" has no End Event`,
       message: 'Add an End Event to cleanly terminate process instances.',
+      fixAction: {
+        label: 'Add End Event',
+        kind: 'addEndEvent',
+        processId: process.id,
+      },
     });
   }
 
@@ -690,6 +796,79 @@ function validateBpmnProcess(
     const out = outgoingByNode.get(edge.sourceId) || [];
     out.push(edge);
     outgoingByNode.set(edge.sourceId, out);
+  }
+
+  if (!isFunctionalDesign) {
+    const seenElIds = new Map<string, string>();
+    const checkUniqueElementId = (
+      elementId: string | undefined,
+      targetId: string,
+      label: string
+    ) => {
+      const id = (elementId || '').trim();
+      if (!id) {
+        diagnostics.push({
+          id: `diag_bpmn_empty_id_${targetId}`,
+          severity: 'error',
+          scope: 'bpmn',
+          targetId,
+          processId: process.id,
+          title: `Missing BPMN Element ID on "${label}"`,
+          message: 'Every BPMN element and sequence flow requires a unique XML ID.',
+          fixAction: {
+            label: 'Generate ID',
+            kind: 'fixElementId',
+            nodeId: targetId,
+            processId: process.id,
+          },
+        });
+        return;
+      }
+      if (id.length > 64) {
+        diagnostics.push({
+          id: `diag_bpmn_id_len_${targetId}`,
+          severity: 'warning',
+          scope: 'bpmn',
+          targetId,
+          processId: process.id,
+          title: `ID exceeds 64 characters on "${label}"`,
+          message: `ID "${id}" is ${id.length} characters. Camunda 7 and Operaton enforce a 64-character limit on several engine/history ID columns.`,
+          fixAction: {
+            label: 'Generate Short ID',
+            kind: 'fixElementId',
+            nodeId: targetId,
+            processId: process.id,
+          },
+        });
+      }
+      const prevLabel = seenElIds.get(id);
+      if (prevLabel) {
+        diagnostics.push({
+          id: `diag_bpmn_dup_id_${targetId}`,
+          severity: 'error',
+          scope: 'bpmn',
+          targetId,
+          processId: process.id,
+          title: `Duplicate BPMN ID "${id}"`,
+          message: `"${label}" shares the same XML ID "${id}" as "${prevLabel}". All BPMN element and flow IDs must be unique.`,
+          fixAction: {
+            label: 'Generate Unique ID',
+            kind: 'fixElementId',
+            nodeId: targetId,
+            processId: process.id,
+          },
+        });
+      } else {
+        seenElIds.set(id, label);
+      }
+    };
+
+    for (const node of process.nodes) {
+      checkUniqueElementId(node.elementId, node.id, node.name || node.id);
+    }
+    for (const edge of process.edges) {
+      checkUniqueElementId(edge.elementId, edge.id, edge.name || edge.elementId || 'Sequence Flow');
+    }
   }
 
   const allVarsList = Array.from(varByPath.values());
@@ -710,6 +889,12 @@ function validateBpmnProcess(
         ruleId: 'enforceElementIdPattern',
         title: `Invalid Element ID "${node.elementId || '(empty)'}"`,
         message: `Element "${node.name || node.id}" ID must match ${rules.elementIdPattern}.`,
+        fixAction: {
+          label: 'Generate Valid ID',
+          kind: 'fixElementId',
+          nodeId: node.id,
+          processId: process.id,
+        },
       });
     }
 
@@ -747,6 +932,7 @@ function validateBpmnProcess(
         ? decisionByKeyOrId.get(node.decisionRef)
         : undefined;
       if (!node.decisionRef || !linkedDecision) {
+        const isExpr = node.type === 'expressionTask';
         diagnostics.push({
           id: `diag_bpmn_brt_ref_${node.id}`,
           severity: 'error',
@@ -754,10 +940,15 @@ function validateBpmnProcess(
           targetId: node.id,
           processId: process.id,
           title: `Missing DMN decisionRef on "${node.name}"`,
-          message:
-            node.type === 'expressionTask'
-              ? 'Select or create a FEEL Expression for this Expression Task.'
-              : 'Select or create a DMN Decision Table for this Business Rule Task.',
+          message: isExpr
+            ? 'Select or create a FEEL Expression for this Expression Task.'
+            : 'Select or create a DMN Decision Table for this Business Rule Task.',
+          fixAction: {
+            label: isExpr ? 'Create FEEL Expression' : 'Create DMN Table',
+            kind: 'createDecisionRef',
+            nodeId: node.id,
+            processId: process.id,
+          },
         });
       } else if (!isFunctionalDesign) {
         const requiredInputs = getTransitiveDmnInputs(dmnModel, linkedDecision.id);
@@ -812,6 +1003,12 @@ function validateBpmnProcess(
           processId: process.id,
           title: `Missing binding version on "${node.name}"`,
           message: `decisionRefBinding="${node.decisionRefBinding}" requires a target version value.`,
+          fixAction: {
+            label: 'Use Latest Binding',
+            kind: 'resetBindingLatest',
+            nodeId: node.id,
+            processId: process.id,
+          },
         });
       }
     }
@@ -840,6 +1037,13 @@ function validateBpmnProcess(
           ruleId: 'requireCallActivityTargetExists',
           title: `Unresolved Call Activity target "${targetKey}"`,
           message: `Call Activity "${node.name}" references process "${targetKey}", which is not loaded in this workspace.`,
+          fixAction: {
+            label: 'Create Target Process',
+            kind: 'createCallActivityTarget',
+            nodeId: node.id,
+            processId: process.id,
+            targetValue: targetKey,
+          },
         });
       }
       if (
@@ -855,6 +1059,12 @@ function validateBpmnProcess(
           processId: process.id,
           title: `Missing calledElement version on "${node.name}"`,
           message: `calledElementBinding="${node.calledElementBinding}" requires a version number or tag.`,
+          fixAction: {
+            label: 'Use Latest Binding',
+            kind: 'resetBindingLatest',
+            nodeId: node.id,
+            processId: process.id,
+          },
         });
       }
     }
@@ -880,6 +1090,12 @@ function validateBpmnProcess(
           ruleId: 'requireServiceImplementation',
           title: `Missing implementation on "${node.name || node.elementId}"`,
           message: 'Set an External Topic, Delegate Expression, Java Class, or Expression.',
+          fixAction: {
+            label: 'Set External Topic',
+            kind: 'setServiceTopic',
+            nodeId: node.id,
+            processId: process.id,
+          },
         });
       }
     }
@@ -949,6 +1165,7 @@ function validateBpmnProcess(
       (node.type === 'exclusiveGateway' || node.type === 'inclusiveGateway') &&
       outgoing.length > 1
     ) {
+      const hasDefaultEdge = outgoing.some((e) => e.isDefault);
       const nonDefaultEdges = outgoing.filter((e) => !e.isDefault);
       for (const edge of nonDefaultEdges) {
         if (rules.requireGatewayBranchLabels && !(edge.name || '').trim()) {
@@ -974,10 +1191,22 @@ function validateBpmnProcess(
               processId: process.id,
               title: `Missing JUEL condition on gateway "${node.name}"`,
               message: `Outgoing sequence flow "${edge.name || edge.elementId}" requires a JUEL condition or Default flag.`,
+              fixAction: !hasDefaultEdge
+                ? {
+                    label: 'Mark as Default Flow',
+                    kind: 'markGatewayDefaultFlow',
+                    nodeId: edge.id,
+                    processId: process.id,
+                  }
+                : undefined,
             });
           } else {
             const juelRes = validateJuelExpression(edge.conditionExpression, allVarsList, true);
             if (!juelRes.valid) {
+              const normalizedJuel = normalizeBooleanKeywords(edge.conditionExpression);
+              const normalizedValid =
+                normalizedJuel !== edge.conditionExpression &&
+                validateJuelExpression(normalizedJuel, allVarsList, true).valid;
               diagnostics.push({
                 id: `diag_bpmn_juel_${edge.id}`,
                 severity: 'error',
@@ -986,6 +1215,15 @@ function validateBpmnProcess(
                 processId: process.id,
                 title: `Invalid JUEL on "${edge.name || edge.elementId}"`,
                 message: juelRes.errors[0],
+                fixAction: normalizedValid
+                  ? {
+                      label: 'Fix Boolean Keywords',
+                      kind: 'normalizeFlowJuel',
+                      nodeId: edge.id,
+                      processId: process.id,
+                      targetValue: normalizedJuel,
+                    }
+                  : undefined,
               });
             }
           }

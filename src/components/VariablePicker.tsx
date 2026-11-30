@@ -7,6 +7,7 @@ import {
   Layers,
   Plus,
   Search,
+  Sparkles,
   Wand2,
   X,
 } from 'lucide-react';
@@ -33,11 +34,18 @@ export interface NewVariableInput {
   description?: string;
 }
 
+export interface VariableSuggestionItem {
+  path: string;
+  badge?: string;
+}
+
 interface VariablePickerProps {
   value: string;
   variables: FlattenedSchemaVariable[];
   databaseSources: DatabaseSource[];
   decisions: DmnDecisionTable[];
+  suggestedItems?: VariableSuggestionItem[];
+  suggestedGroupTitle?: string;
   onSelect: (variablePath: string, variable?: FlattenedSchemaVariable) => void;
   onCreateVariable: (input: NewVariableInput) => void;
   placeholder?: string;
@@ -76,6 +84,8 @@ export function VariablePicker({
   value,
   variables,
   decisions,
+  suggestedItems,
+  suggestedGroupTitle,
   onSelect,
   onCreateVariable,
   placeholder = 'Select or create variable...',
@@ -133,13 +143,35 @@ export function VariablePicker({
     });
   }, [variables, query, allowSourceKind, excludeObjectContainers]);
 
+  const suggestedBadgeByPath = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of suggestedItems || []) {
+      if (!map.has(item.path)) {
+        map.set(item.path, item.badge || 'Related');
+      }
+    }
+    return map;
+  }, [suggestedItems]);
+
   const grouped = useMemo(() => {
+    const byPath = new Map(filteredVars.map((v) => [v.path, v]));
+    const suggested: FlattenedSchemaVariable[] = [];
+    const seenSuggested = new Set<string>();
+    for (const item of suggestedItems || []) {
+      if (seenSuggested.has(item.path)) continue;
+      const found = byPath.get(item.path);
+      if (found) {
+        seenSuggested.add(item.path);
+        suggested.push(found);
+      }
+    }
     return {
+      suggested,
       process: filteredVars.filter((v) => v.sourceKind === 'process'),
       database: filteredVars.filter((v) => v.sourceKind === 'database'),
       dmnOutput: filteredVars.filter((v) => v.sourceKind === 'dmnOutput'),
     };
-  }, [filteredVars]);
+  }, [filteredVars, suggestedItems]);
 
   const handleAddEnumOption = () => {
     const clean = newEnumOptionInput.trim();
@@ -222,24 +254,39 @@ export function VariablePicker({
   const renderGroup = (
     title: string,
     items: FlattenedSchemaVariable[],
-    icon: 'process' | 'database' | 'dmn'
+    icon: 'suggested' | 'process' | 'database' | 'dmn'
   ) => {
     if (items.length === 0) return null;
+    const isSuggested = icon === 'suggested';
     return (
       <div>
-        <div className="px-4 py-2 text-[11px] font-semibold text-slate-600 flex items-center gap-1.5 bg-slate-50 border-y border-slate-100 sticky top-0">
+        <div
+          className={`px-4 py-2 text-[11px] font-semibold flex items-center gap-1.5 border-y sticky top-0 ${
+            isSuggested
+              ? 'text-blue-800 bg-blue-50/95 border-blue-100'
+              : 'text-slate-600 bg-slate-50 border-slate-100'
+          }`}
+        >
+          {icon === 'suggested' && <Sparkles className="w-3.5 h-3.5 text-blue-600" />}
           {icon === 'database' && <Database className="w-3.5 h-3.5 text-slate-400" />}
           {icon === 'dmn' && <GitBranch className="w-3.5 h-3.5 text-slate-400" />}
           {icon === 'process' && <Layers className="w-3.5 h-3.5 text-slate-400" />}
           <span>{title}</span>
-          <span className="text-slate-400 tabular-nums ml-auto">{items.length}</span>
+          <span
+            className={`tabular-nums ml-auto ${
+              isSuggested ? 'text-blue-500' : 'text-slate-400'
+            }`}
+          >
+            {items.length}
+          </span>
         </div>
         <div className="divide-y divide-slate-100">
           {items.map((v) => {
             const isSelected = v.path === value;
+            const suggestedBadge = isSuggested ? suggestedBadgeByPath.get(v.path) : undefined;
             return (
               <button
-                key={v.path}
+                key={`${icon}:${v.path}`}
                 type="button"
                 onClick={() => {
                   onSelect(v.path, v);
@@ -248,6 +295,8 @@ export function VariablePicker({
                 className={`w-full text-left px-4 py-2.5 flex items-center justify-between gap-4 transition-colors cursor-pointer ${
                   isSelected
                     ? 'bg-blue-50 text-blue-800'
+                    : isSuggested
+                    ? 'bg-blue-50/25 text-slate-800 hover:bg-blue-50/70'
                     : 'text-slate-800 hover:bg-slate-50'
                 }`}
               >
@@ -264,7 +313,13 @@ export function VariablePicker({
                     {v.type}
                     {v.enumValues ? ` (${v.enumValues.length})` : ''}
                   </span>
-                  <p className="text-[10px] text-slate-400 mt-0.5">{v.sourceLabel}</p>
+                  <p
+                    className={`text-[10px] mt-0.5 ${
+                      suggestedBadge ? 'text-blue-600 font-medium' : 'text-slate-400'
+                    }`}
+                  >
+                    {suggestedBadge || v.sourceLabel}
+                  </p>
                 </div>
               </button>
             );
@@ -374,6 +429,11 @@ export function VariablePicker({
                     </div>
                   ) : (
                     <>
+                      {renderGroup(
+                        suggestedGroupTitle || 'Suggested Related Variables',
+                        grouped.suggested,
+                        'suggested'
+                      )}
                       {renderGroup('Process Variables', grouped.process, 'process')}
                       {renderGroup('Database Parameters', grouped.database, 'database')}
                       {renderGroup('DMN & Expression Outputs', grouped.dmnOutput, 'dmn')}

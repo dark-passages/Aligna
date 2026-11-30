@@ -200,6 +200,156 @@ export function intersectAxisRayWithShape(
   }
 }
 
+export interface PerimeterShape extends NodeRect {
+  cornerRadius?: number;
+  chamferCut?: number;
+  bottomOffset?: number;
+}
+
+/**
+ * Intersect a ray originating at the center of `shape` and pointing toward `target`
+ * with the true outer borderline of `shape` (circle, diamond, rounded rect / pill,
+ * dog-ear document, cylinder, or chamfered rectangle).
+ */
+export function intersectRayWithShapePerimeter(
+  shape: PerimeterShape,
+  target: DiagramPoint
+): DiagramPoint {
+  const cx = shape.x + shape.w / 2;
+  const cy = shape.y + shape.h / 2;
+  const dx = target.x - cx;
+  const dy = target.y - cy;
+
+  if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) {
+    return { x: roundCoord(cx), y: roundCoord(cy) };
+  }
+
+  const kind: BpmnShapeKind =
+    shape.shape || (shape.isGateway ? 'diamond' : 'rect');
+
+  if (kind === 'circle') {
+    const r = Math.max(4, Math.min(shape.w, shape.h) / 2 - 1);
+    const len = Math.hypot(dx, dy);
+    return {
+      x: roundCoord(cx + (dx / len) * r),
+      y: roundCoord(cy + (dy / len) * r),
+    };
+  }
+
+  if (kind === 'diamond') {
+    const hw = Math.max(4, shape.w / 2);
+    const hh = Math.max(4, shape.h / 2);
+    const denom = Math.abs(dx) / hw + Math.abs(dy) / hh;
+    const t = denom > 1e-6 ? 1 / denom : 1;
+    return {
+      x: roundCoord(cx + dx * t),
+      y: roundCoord(cy + dy * t),
+    };
+  }
+
+  const effectiveBottom = shape.bottomOffset ? Math.max(4, shape.h - shape.bottomOffset) : shape.h;
+  const boxCenterY = shape.y + effectiveBottom / 2;
+  const hw = Math.max(2, shape.w / 2);
+  const hh = Math.max(2, effectiveBottom / 2);
+  const bDx = target.x - cx;
+  const bDy = target.y - boxCenterY;
+
+  if (Math.abs(bDx) < 1e-6 && Math.abs(bDy) < 1e-6) {
+    return { x: roundCoord(cx), y: roundCoord(boxCenterY) };
+  }
+
+  const txScale = Math.abs(bDx) > 1e-6 ? hw / Math.abs(bDx) : Infinity;
+  const tyScale = Math.abs(bDy) > 1e-6 ? hh / Math.abs(bDy) : Infinity;
+  const t = Math.min(txScale, tyScale);
+  let px = cx + t * bDx;
+  let py = boxCenterY + t * bDy;
+
+  if (kind === 'document') {
+    const fold = Math.min(11, shape.w / 2, shape.h / 2);
+    const cutX = shape.x + shape.w - fold;
+    const cutY = shape.y + fold;
+    if (px > cutX && py < cutY && px - cutX + (cutY - py) > fold) {
+      const denom = bDx - bDy;
+      if (Math.abs(denom) > 1e-6) {
+        const tc = (cutX - shape.y - (cx - boxCenterY)) / denom;
+        if (tc > 0) {
+          px = cx + tc * bDx;
+          py = boxCenterY + tc * bDy;
+        }
+      }
+    }
+    return { x: roundCoord(px), y: roundCoord(py) };
+  }
+
+  if (shape.chamferCut && shape.chamferCut > 0) {
+    const cut = Math.min(shape.chamferCut, hw, hh);
+    if (px - shape.x + (py - shape.y) < cut) {
+      const denom = bDx + bDy;
+      if (Math.abs(denom) > 1e-6) {
+        const tc = (cut - (cx - shape.x) - (boxCenterY - shape.y)) / denom;
+        if (tc > 0) {
+          px = cx + tc * bDx;
+          py = boxCenterY + tc * bDy;
+        }
+      }
+    } else if (shape.x + shape.w - px + (shape.y + shape.h - py) < cut) {
+      const denom = bDx + bDy;
+      if (Math.abs(denom) > 1e-6) {
+        const targetSum = shape.x + shape.w + shape.y + shape.h - cut;
+        const tc = (targetSum - cx - boxCenterY) / denom;
+        if (tc > 0) {
+          px = cx + tc * bDx;
+          py = boxCenterY + tc * bDy;
+        }
+      }
+    }
+    return { x: roundCoord(px), y: roundCoord(py) };
+  }
+
+  if (kind === 'cylinder') {
+    const rx = Math.max(1, shape.w / 2);
+    if (Math.abs(py - shape.y) < 1) {
+      const u = clamp((px - cx) / rx, -1, 1);
+      py = shape.y + 9 - 6 * Math.sqrt(Math.max(0, 1 - u * u));
+    } else if (Math.abs(py - (shape.y + shape.h)) < 1) {
+      const u = clamp((px - cx) / rx, -1, 1);
+      py = shape.y + shape.h - 7 + 5.2 * Math.sqrt(Math.max(0, 1 - u * u));
+    }
+    return { x: roundCoord(px), y: roundCoord(py) };
+  }
+
+  const r =
+    shape.cornerRadius !== undefined
+      ? Math.min(shape.cornerRadius, hw, hh)
+      : Math.min(8, shape.w / 4, shape.h / 4);
+
+  if (r > 0.5) {
+    const innerHw = hw - r;
+    const innerHh = hh - r;
+    const absDx = Math.abs(px - cx);
+    const absDy = Math.abs(py - boxCenterY);
+    if (absDx > innerHw && absDy > innerHh) {
+      const kx = cx + (px >= cx ? innerHw : -innerHw);
+      const ky = boxCenterY + (py >= boxCenterY ? innerHh : -innerHh);
+      const ox = cx - kx;
+      const oy = boxCenterY - ky;
+      const a = bDx * bDx + bDy * bDy;
+      const b = 2 * (ox * bDx + oy * bDy);
+      const c = ox * ox + oy * oy - r * r;
+      const disc = b * b - 4 * a * c;
+      if (disc >= 0 && a > 1e-6) {
+        const tc = (-b + Math.sqrt(disc)) / (2 * a);
+        if (tc > 0) {
+          px = cx + tc * bDx;
+          py = boxCenterY + tc * bDy;
+        }
+      }
+    }
+  }
+
+  return { x: roundCoord(px), y: roundCoord(py) };
+}
+
 function getEdgeSwitchMargin(size: number, kind?: BpmnShapeKind): number {
   if (kind === 'rect') return Math.min(6, size * 0.15);
   return Math.min(8, Math.max(4, size * 0.2));

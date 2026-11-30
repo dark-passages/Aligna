@@ -39,6 +39,10 @@ import {
   DrawingReferenceItem,
   getDrawingReferencesForDecision,
 } from '../engine/drawingReferences';
+import {
+  getDecisionRelatedVariableSuggestions,
+  getDrdSourceRelatedVariableSuggestions,
+} from '../engine/flowSuggestions';
 import { generatePrefixedId } from '../engine/idGenerator';
 import {
   normalizeBooleanKeywords,
@@ -46,6 +50,10 @@ import {
   validateUnaryTest,
 } from '../engine/juel';
 import { getObjectColorPreset } from '../engine/objectColors';
+import {
+  intersectRayWithShapePerimeter,
+  PerimeterShape,
+} from '../engine/orthogonalRouting';
 import {
   addVariableToSchema,
   buildDefaultPayload,
@@ -120,6 +128,7 @@ interface DmnDrdWorkbenchProps {
   ) => void;
   onCreateVariable: (input: NewVariableInput) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
+  onFixDiagnostic?: (diag: ValidationDiagnostic) => void;
 }
 
 const HIT_POLICIES: DmnHitPolicy[] = [
@@ -204,6 +213,7 @@ export function DmnDrdWorkbench({
   onOpenBpmnDrawing,
   onCreateVariable,
   onRequestReferenceCheck,
+  onFixDiagnostic,
 }: DmnDrdWorkbenchProps) {
   const [viewMode, setViewMode] = useState<'table' | 'drd'>('table');
   const [drdSelected, setDrdSelected] = useState<DrdSelectedItem>({
@@ -228,12 +238,22 @@ export function DmnDrdWorkbench({
     id: string;
   } | null>(null);
   const [editingDrdAnnotationKey, setEditingDrdAnnotationKey] = useState<string | null>(null);
-  const [draggingNode, setDraggingNode] = useState<{
-    kind: DrdNodeKind | 'annotation';
-    id: string;
-    offsetX: number;
-    offsetY: number;
-  } | null>(null);
+  const [draggingNode, setDraggingNode] = useState<
+    | {
+        kind: DrdNodeKind | 'annotation';
+        id: string;
+        offsetX: number;
+        offsetY: number;
+      }
+    | {
+        kind: 'attachedAnnotation';
+        targetKind: 'decision' | 'inputData' | 'knowledgeSource';
+        id: string;
+        offsetX: number;
+        offsetY: number;
+      }
+    | null
+  >(null);
   const [draggingRuleId, setDraggingRuleId] = useState<string | null>(null);
   const [dragOverRuleId, setDragOverRuleId] = useState<string | null>(null);
   const [editingParam, setEditingParam] = useState<EditingParamTarget>(null);
@@ -383,6 +403,47 @@ export function DmnDrdWorkbench({
     () => new Map(schemaVariables.map((v) => [v.path, v])),
     [schemaVariables]
   );
+
+  const decisionSuggestions = useMemo(() => {
+    if (!activeDecision) {
+      return { inputItems: [], outputItems: [] };
+    }
+    const { suggestedInputs, suggestedOutputs } =
+      getDecisionRelatedVariableSuggestions(
+        activeDecision,
+        dmnModel,
+        processes,
+        schemaVariables
+      );
+    return {
+      inputItems: suggestedInputs.map((s) => ({
+        path: s.path,
+        badge: s.sourceLabel,
+      })),
+      outputItems: suggestedOutputs.map((s) => ({
+        path: s.path,
+        badge: s.sourceLabel,
+      })),
+    };
+  }, [activeDecision, dmnModel, processes, schemaVariables]);
+
+  const drdSourceSuggestedItems = useMemo(() => {
+    if (
+      !drdSelected ||
+      (drdSelected.kind !== 'inputData' && drdSelected.kind !== 'knowledgeSource')
+    ) {
+      return [];
+    }
+    return getDrdSourceRelatedVariableSuggestions(
+      drdSelected.kind,
+      drdSelected.id,
+      dmnModel,
+      schemaVariables
+    ).map((s) => ({
+      path: s.path,
+      badge: s.sourceLabel,
+    }));
+  }, [drdSelected, dmnModel, schemaVariables]);
 
   useEffect(() => {
     if (viewMode !== 'table' || !activeDecision) return;
@@ -1177,10 +1238,41 @@ export function DmnDrdWorkbench({
       onChangeDmnModel({
         ...dmnModel,
         textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
-          a.id === draggingNode.id ? { ...a, x, y } : a
+          a.id === draggingNode.id ? { ...a, x: Math.max(12, x), y: Math.max(12, y) } : a
         ),
         associations: clearTouchedAssocs,
       });
+    } else if (draggingNode.kind === 'attachedAnnotation') {
+      const ax = Math.max(12, Math.round(e.clientX - rect.left - draggingNode.offsetX));
+      const ay = Math.max(12, Math.round(e.clientY - rect.top - draggingNode.offsetY));
+      if (draggingNode.targetKind === 'decision') {
+        onChangeDmnModel({
+          ...dmnModel,
+          decisions: dmnModel.decisions.map((d) =>
+            d.id === draggingNode.id
+              ? { ...d, annotationOffsetX: ax - d.x, annotationOffsetY: ay - d.y }
+              : d
+          ),
+        });
+      } else if (draggingNode.targetKind === 'inputData') {
+        onChangeDmnModel({
+          ...dmnModel,
+          inputData: dmnModel.inputData.map((i) =>
+            i.id === draggingNode.id
+              ? { ...i, annotationOffsetX: ax - i.x, annotationOffsetY: ay - i.y }
+              : i
+          ),
+        });
+      } else {
+        onChangeDmnModel({
+          ...dmnModel,
+          knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+            k.id === draggingNode.id
+              ? { ...k, annotationOffsetX: ax - k.x, annotationOffsetY: ay - k.y }
+              : k
+          ),
+        });
+      }
     }
   };
 
@@ -1375,6 +1467,49 @@ export function DmnDrdWorkbench({
     return { cx: a.x + w / 2, cy: a.y + h / 2, hw: w / 2, hh: h / 2, x: a.x, y: a.y, w, h };
   };
 
+  const getDrdPerimeterShape = (
+    kind: DrdNodeKind | 'annotation',
+    id: string
+  ): { shape: PerimeterShape; center: DiagramPoint; isTextAnn?: boolean } | null => {
+    const box = getDrdNodeBox(kind, id);
+    if (!box) return null;
+    if (kind === 'decision') {
+      return {
+        shape: { x: box.x, y: box.y, w: box.w, h: box.h, shape: 'rect', cornerRadius: 6 },
+        center: { x: box.cx, y: box.cy },
+      };
+    }
+    if (kind === 'inputData') {
+      return {
+        shape: { x: box.x, y: box.y, w: box.w, h: box.h, shape: 'rect', cornerRadius: box.h / 2 },
+        center: { x: box.cx, y: box.cy },
+      };
+    }
+    if (kind === 'knowledgeSource') {
+      return {
+        shape: { x: box.x, y: box.y, w: box.w, h: box.h, shape: 'rect', cornerRadius: 0, bottomOffset: 7 },
+        center: { x: box.cx, y: box.cy },
+      };
+    }
+    if (kind === 'bkm') {
+      return {
+        shape: { x: box.x, y: box.y, w: box.w, h: box.h, shape: 'rect', chamferCut: 12 },
+        center: { x: box.cx, y: box.cy },
+      };
+    }
+    if (kind === 'decisionService') {
+      return {
+        shape: { x: box.x, y: box.y, w: box.w, h: box.h, shape: 'rect', cornerRadius: 10 },
+        center: { x: box.cx, y: box.cy },
+      };
+    }
+    return {
+      shape: { x: box.x, y: box.y, w: box.w, h: box.h, shape: 'rect', cornerRadius: 0 },
+      center: { x: box.cx, y: box.cy },
+      isTextAnn: true,
+    };
+  };
+
   const getDrdEdgeEndpoints = (
     edge: DmnRequirementEdge
   ): { p1: DiagramPoint; p2: DiagramPoint; waypoints?: DiagramPoint[] } | null => {
@@ -1426,50 +1561,130 @@ export function DmnDrdWorkbench({
   const { drdCanvasWidth, drdCanvasHeight, drdMinimapItems, drdMinimapEdges } = useMemo(() => {
     let maxX = 820;
     let maxY = 440;
+    const hasTargetError = (targetId: string) =>
+      (diagnosticsByTarget.get(targetId) || []).some((d) => d.severity === 'error');
     const items: MinimapItem[] = [];
 
     for (const ds of drdDecisionServices) {
       const { w, h } = getDrdDimensions('decisionService', ds);
       maxX = Math.max(maxX, ds.x + w);
       maxY = Math.max(maxY, ds.y + h);
-      items.push({ x: ds.x, y: ds.y, width: w, height: h, kind: 'container' });
+      items.push({
+        x: ds.x,
+        y: ds.y,
+        width: w,
+        height: h,
+        kind: 'container',
+        hasError: hasTargetError(ds.id),
+      });
     }
     for (const d of drdDecisions) {
       const { w, h } = getDrdDimensions('decision', d);
-      maxX = Math.max(maxX, d.x + w + (d.annotation ? 190 : 30));
-      maxY = Math.max(maxY, d.y + h);
+      let dMaxX = d.x + w + 30;
+      let dMaxY = d.y + h;
+      if (d.annotation && d.annotation.trim()) {
+        const ax =
+          d.annotationOffsetX !== undefined
+            ? Math.max(12, d.x + d.annotationOffsetX)
+            : d.x + w + 26;
+        const ay =
+          d.annotationOffsetY !== undefined
+            ? Math.max(12, d.y + d.annotationOffsetY)
+            : Math.max(12, d.y - 44);
+        dMaxX = Math.max(dMaxX, ax + 170);
+        dMaxY = Math.max(dMaxY, ay + 44);
+      }
+      maxX = Math.max(maxX, dMaxX);
+      maxY = Math.max(maxY, dMaxY);
       items.push({
         x: d.x,
         y: d.y,
         width: w,
         height: h,
+        hasError: hasTargetError(d.id),
         kind: d.decisionKind === 'literalExpression' ? 'expression' : 'decision',
       });
     }
     for (const i of drdInputData) {
       const { w, h } = getDrdDimensions('inputData', i);
-      maxX = Math.max(maxX, i.x + w + (i.annotation ? 190 : 30));
-      maxY = Math.max(maxY, i.y + h);
-      items.push({ x: i.x, y: i.y, width: w, height: h, kind: 'input' });
+      let iMaxX = i.x + w + 30;
+      let iMaxY = i.y + h;
+      if (i.annotation && i.annotation.trim()) {
+        const ax =
+          i.annotationOffsetX !== undefined
+            ? Math.max(12, i.x + i.annotationOffsetX)
+            : i.x + w + 26;
+        const ay =
+          i.annotationOffsetY !== undefined
+            ? Math.max(12, i.y + i.annotationOffsetY)
+            : Math.max(12, i.y - 44);
+        iMaxX = Math.max(iMaxX, ax + 170);
+        iMaxY = Math.max(iMaxY, ay + 44);
+      }
+      maxX = Math.max(maxX, iMaxX);
+      maxY = Math.max(maxY, iMaxY);
+      items.push({
+        x: i.x,
+        y: i.y,
+        width: w,
+        height: h,
+        kind: 'input',
+        hasError: hasTargetError(i.id),
+      });
     }
     for (const k of drdKnowledgeSources) {
       const { w, h } = getDrdDimensions('knowledgeSource', k);
-      maxX = Math.max(maxX, k.x + w + (k.annotation ? 190 : 30));
-      maxY = Math.max(maxY, k.y + h);
-      items.push({ x: k.x, y: k.y, width: w, height: h, kind: 'node' });
+      let kMaxX = k.x + w + 30;
+      let kMaxY = k.y + h;
+      if (k.annotation && k.annotation.trim()) {
+        const ax =
+          k.annotationOffsetX !== undefined
+            ? Math.max(12, k.x + k.annotationOffsetX)
+            : k.x + w + 26;
+        const ay =
+          k.annotationOffsetY !== undefined
+            ? Math.max(12, k.y + k.annotationOffsetY)
+            : Math.max(12, k.y - 44);
+        kMaxX = Math.max(kMaxX, ax + 170);
+        kMaxY = Math.max(kMaxY, ay + 44);
+      }
+      maxX = Math.max(maxX, kMaxX);
+      maxY = Math.max(maxY, kMaxY);
+      items.push({
+        x: k.x,
+        y: k.y,
+        width: w,
+        height: h,
+        kind: 'node',
+        hasError: hasTargetError(k.id),
+      });
     }
     for (const b of drdBkms) {
       const { w, h } = getDrdDimensions('bkm', b);
       maxX = Math.max(maxX, b.x + w);
       maxY = Math.max(maxY, b.y + h);
-      items.push({ x: b.x, y: b.y, width: w, height: h, kind: 'node' });
+      items.push({
+        x: b.x,
+        y: b.y,
+        width: w,
+        height: h,
+        kind: 'node',
+        hasError: hasTargetError(b.id),
+      });
     }
     for (const a of drdAnnotations) {
       const w = a.width || 160;
       const h = a.height || 50;
       maxX = Math.max(maxX, a.x + w);
       maxY = Math.max(maxY, a.y + h);
-      items.push({ x: a.x, y: a.y, width: w, height: h, kind: 'annotation' });
+      items.push({
+        x: a.x,
+        y: a.y,
+        width: w,
+        height: h,
+        kind: 'annotation',
+        hasError: hasTargetError(a.id),
+      });
     }
 
     const edges: MinimapEdge[] = [];
@@ -1482,6 +1697,7 @@ export function DmnDrdWorkbench({
         edges.push({
           points: r.waypoints,
           dashed: r.kind === 'authorityRequirement' || r.kind === 'knowledgeRequirement',
+          hasError: hasTargetError(r.id),
         });
       }
     }
@@ -1507,6 +1723,7 @@ export function DmnDrdWorkbench({
     drdAnnotations,
     drdRequirements,
     drdAssociations,
+    diagnosticsByTarget,
   ]);
 
   const selectedInputData =
@@ -1957,6 +2174,15 @@ export function DmnDrdWorkbench({
               </div>
             )}
 
+            {(diagnosticsByTarget.get(activeDecision.id) || []).length > 0 && (
+              <div className="bg-white border border-slate-200 rounded-lg p-3">
+                <ObjectDiagnosticsPanel
+                  diagnostics={diagnosticsByTarget.get(activeDecision.id) || []}
+                  onFix={onFixDiagnostic}
+                />
+              </div>
+            )}
+
             {/* Two-column Parameter Picker + FEEL Editor */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               {/* Left 5 cols: Input & Output Parameter Lists (Click to insert) */}
@@ -2033,6 +2259,8 @@ export function DmnDrdWorkbench({
                               variables={schemaVariables}
                               databaseSources={databaseSources}
                               decisions={dmnModel.decisions}
+                              suggestedItems={decisionSuggestions.inputItems}
+                              suggestedGroupTitle="Related DRD & BPMN Task Inputs"
                               onSelect={(path, v) => handleBindInputColumn(col.id, path, v)}
                               onCreateVariable={(newVar) => {
                                 onCreateVariable(newVar);
@@ -2424,6 +2652,15 @@ export function DmnDrdWorkbench({
               </div>
             )}
 
+            {(diagnosticsByTarget.get(activeDecision.id) || []).length > 0 && (
+              <div className="bg-white border border-slate-200 rounded-lg p-3 mb-4">
+                <ObjectDiagnosticsPanel
+                  diagnostics={diagnosticsByTarget.get(activeDecision.id) || []}
+                  onFix={onFixDiagnostic}
+                />
+              </div>
+            )}
+
             {/* Decision Table Grid */}
             <div className="bg-white border border-slate-300 rounded-lg overflow-x-auto">
               <table className="w-full border-collapse text-xs">
@@ -2488,6 +2725,8 @@ export function DmnDrdWorkbench({
                                 variables={schemaVariables}
                                 databaseSources={databaseSources}
                                 decisions={dmnModel.decisions}
+                                suggestedItems={decisionSuggestions.inputItems}
+                                suggestedGroupTitle="Related DRD & BPMN Task Inputs"
                                 onSelect={(path, v) => handleBindInputColumn(col.id, path, v)}
                                 onCreateVariable={(newVar) => {
                                   onCreateVariable(newVar);
@@ -2603,6 +2842,8 @@ export function DmnDrdWorkbench({
                                 variables={schemaVariables}
                                 databaseSources={databaseSources}
                                 decisions={dmnModel.decisions}
+                                suggestedItems={decisionSuggestions.outputItems}
+                                suggestedGroupTitle="Expected Downstream & Condition Outputs"
                                 allowCreateDmnOutput
                                 onSelect={(path, v) => handleBindOutputColumn(col.id, path, v)}
                                 onCreateVariable={(newVar) => {
@@ -3204,22 +3445,59 @@ export function DmnDrdWorkbench({
 
                   {/* DRD Dotted Associations */}
                   {drdAssociations.map((assoc) => {
-                    let pts = assoc.waypoints && assoc.waypoints.length >= 2 ? assoc.waypoints : null;
+                    const resolveShape = (id: string) =>
+                      getDrdPerimeterShape('decision', id) ||
+                      getDrdPerimeterShape('inputData', id) ||
+                      getDrdPerimeterShape('knowledgeSource', id) ||
+                      getDrdPerimeterShape('bkm', id) ||
+                      getDrdPerimeterShape('decisionService', id) ||
+                      getDrdPerimeterShape('annotation', id);
+                    const sInfo = resolveShape(assoc.sourceId);
+                    const tInfo = resolveShape(assoc.targetId);
+
+                    let pts =
+                      assoc.waypoints && assoc.waypoints.length >= 2
+                        ? assoc.waypoints.map((p) => ({ ...p }))
+                        : null;
                     if (!pts) {
-                      const resolveAny = (id: string) =>
-                        getDrdNodeBox('decision', id) ||
-                        getDrdNodeBox('inputData', id) ||
-                        getDrdNodeBox('knowledgeSource', id) ||
-                        getDrdNodeBox('bkm', id) ||
-                        getDrdNodeBox('decisionService', id) ||
-                        getDrdNodeBox('annotation', id);
-                      const s = resolveAny(assoc.sourceId);
-                      const t = resolveAny(assoc.targetId);
-                      if (!s || !t) return null;
-                      pts = [
-                        { x: s.cx, y: s.cy },
-                        { x: t.cx, y: t.cy },
-                      ];
+                      if (!sInfo || !tInfo) return null;
+                      const tTarget = sInfo.isTextAnn
+                        ? {
+                            x: sInfo.center.x < tInfo.center.x ? sInfo.shape.x + sInfo.shape.w : sInfo.shape.x,
+                            y: sInfo.center.y,
+                          }
+                        : sInfo.center;
+                      const sTarget = tInfo.isTextAnn
+                        ? {
+                            x: tInfo.center.x < sInfo.center.x ? tInfo.shape.x + tInfo.shape.w : tInfo.shape.x,
+                            y: tInfo.center.y,
+                          }
+                        : tInfo.center;
+                      const p1 = sInfo.isTextAnn
+                        ? tTarget
+                        : intersectRayWithShapePerimeter(sInfo.shape, sTarget);
+                      const p2 = tInfo.isTextAnn
+                        ? sTarget
+                        : intersectRayWithShapePerimeter(tInfo.shape, tTarget);
+                      pts = [p1, p2];
+                    } else if (sInfo && tInfo && pts.length >= 2) {
+                      const first = pts[0];
+                      const last = pts[pts.length - 1];
+                      if (
+                        !sInfo.isTextAnn &&
+                        Math.hypot(first.x - sInfo.center.x, first.y - sInfo.center.y) <= 2
+                      ) {
+                        pts[0] = intersectRayWithShapePerimeter(sInfo.shape, pts[1]);
+                      }
+                      if (
+                        !tInfo.isTextAnn &&
+                        Math.hypot(last.x - tInfo.center.x, last.y - tInfo.center.y) <= 2
+                      ) {
+                        pts[pts.length - 1] = intersectRayWithShapePerimeter(
+                          tInfo.shape,
+                          pts[pts.length - 2]
+                        );
+                      }
                     }
                     const pathD = pts
                       .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
@@ -3555,7 +3833,7 @@ export function DmnDrdWorkbench({
                             offsetY: e.clientY - rect.top - ann.y,
                           });
                         }}
-                        className="cursor-pointer"
+                        className="cursor-move"
                       >
                         <rect
                           x={1}
@@ -3593,53 +3871,102 @@ export function DmnDrdWorkbench({
 
                   {/* Visual Annotations on DRD Graph */}
                   {[
-                    ...drdDecisions.map((d) => ({
-                      key: `decision:${d.id}`,
-                      x: d.x,
-                      y: d.y,
-                      w: getDrdDimensions('decision', d).w,
-                      annotation: d.annotation,
-                      kind: 'decision' as const,
-                      id: d.id,
-                    })),
-                    ...drdInputData.map((i) => ({
-                      key: `inputData:${i.id}`,
-                      x: i.x,
-                      y: i.y,
-                      w: getDrdDimensions('inputData', i).w,
-                      annotation: i.annotation,
-                      kind: 'inputData' as const,
-                      id: i.id,
-                    })),
-                    ...drdKnowledgeSources.map((k) => ({
-                      key: `knowledgeSource:${k.id}`,
-                      x: k.x,
-                      y: k.y,
-                      w: getDrdDimensions('knowledgeSource', k).w,
-                      annotation: k.annotation,
-                      kind: 'knowledgeSource' as const,
-                      id: k.id,
-                    })),
+                    ...drdDecisions.map((d) => {
+                      const dim = getDrdDimensions('decision', d);
+                      return {
+                        key: `decision:${d.id}`,
+                        x: d.x,
+                        y: d.y,
+                        w: dim.w,
+                        h: dim.h,
+                        annotation: d.annotation,
+                        annotationOffsetX: d.annotationOffsetX,
+                        annotationOffsetY: d.annotationOffsetY,
+                        kind: 'decision' as const,
+                        id: d.id,
+                      };
+                    }),
+                    ...drdInputData.map((i) => {
+                      const dim = getDrdDimensions('inputData', i);
+                      return {
+                        key: `inputData:${i.id}`,
+                        x: i.x,
+                        y: i.y,
+                        w: dim.w,
+                        h: dim.h,
+                        annotation: i.annotation,
+                        annotationOffsetX: i.annotationOffsetX,
+                        annotationOffsetY: i.annotationOffsetY,
+                        kind: 'inputData' as const,
+                        id: i.id,
+                      };
+                    }),
+                    ...drdKnowledgeSources.map((k) => {
+                      const dim = getDrdDimensions('knowledgeSource', k);
+                      return {
+                        key: `knowledgeSource:${k.id}`,
+                        x: k.x,
+                        y: k.y,
+                        w: dim.w,
+                        h: dim.h,
+                        annotation: k.annotation,
+                        annotationOffsetX: k.annotationOffsetX,
+                        annotationOffsetY: k.annotationOffsetY,
+                        kind: 'knowledgeSource' as const,
+                        id: k.id,
+                      };
+                    }),
                   ]
                     .filter((item) => Boolean(item.annotation && item.annotation.trim()))
                     .map((item) => {
-                      const ax = item.x + item.w + 26;
-                      const ay = Math.max(12, item.y - 44);
+                      const ax =
+                        item.annotationOffsetX !== undefined
+                          ? Math.max(12, item.x + item.annotationOffsetX)
+                          : item.x + item.w + 26;
+                      const ay =
+                        item.annotationOffsetY !== undefined
+                          ? Math.max(12, item.y + item.annotationOffsetY)
+                          : Math.max(12, item.y - 44);
+                      const itemCenterX = item.x + item.w / 2;
+                      const lineTargetX = ax + 80 < itemCenterX ? ax + 160 : ax;
+                      const lineTargetY = ay + 17;
+                      const itemShape: PerimeterShape =
+                        item.kind === 'inputData'
+                          ? { x: item.x, y: item.y, w: item.w, h: item.h, shape: 'rect', cornerRadius: item.h / 2 }
+                          : item.kind === 'knowledgeSource'
+                          ? { x: item.x, y: item.y, w: item.w, h: item.h, shape: 'rect', cornerRadius: 0, bottomOffset: 7 }
+                          : { x: item.x, y: item.y, w: item.w, h: item.h, shape: 'rect', cornerRadius: 6 };
+                      const itemBorderPt = intersectRayWithShapePerimeter(itemShape, {
+                        x: lineTargetX,
+                        y: lineTargetY,
+                      });
                       return (
                         <g
                           key={`drd_ann_${item.key}`}
+                          onMouseDown={(e) => {
+                            const rect = svgRef.current?.getBoundingClientRect();
+                            if (!rect) return;
+                            setDraggingNode({
+                              kind: 'attachedAnnotation',
+                              targetKind: item.kind,
+                              id: item.id,
+                              offsetX: e.clientX - rect.left - ax,
+                              offsetY: e.clientY - rect.top - ay,
+                            });
+                          }}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (didDragRef.current) return;
                             setDrdSelected({ kind: item.kind, id: item.id });
                             setEditingDrdAnnotationKey(item.key);
                           }}
-                          className="cursor-pointer"
+                          className="cursor-move"
                         >
                           <line
-                            x1={item.x + item.w / 2}
-                            y1={item.y}
-                            x2={ax}
-                            y2={ay + 18}
+                            x1={itemBorderPt.x}
+                            y1={itemBorderPt.y}
+                            x2={lineTargetX}
+                            y2={lineTargetY}
                             stroke="#64748b"
                             strokeWidth={1.25}
                             strokeDasharray="3 3"
@@ -4123,6 +4450,7 @@ export function DmnDrdWorkbench({
                 </div>
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedRequirement.id) || []}
+                  onFix={onFixDiagnostic}
                 />
                 <div className="space-y-2 text-xs bg-slate-50 border border-slate-200 rounded-md p-3">
                   <div>
@@ -4189,6 +4517,7 @@ export function DmnDrdWorkbench({
 
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(activeDecision.id) || []}
+                  onFix={onFixDiagnostic}
                 />
 
                 <div className="space-y-2.5">
@@ -4617,6 +4946,7 @@ export function DmnDrdWorkbench({
                 </div>
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedInputData.id) || []}
+                  onFix={onFixDiagnostic}
                 />
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -4761,6 +5091,8 @@ export function DmnDrdWorkbench({
                     variables={schemaVariables}
                     databaseSources={databaseSources}
                     decisions={dmnModel.decisions}
+                    suggestedItems={drdSourceSuggestedItems}
+                    suggestedGroupTitle="Variables Used by Connected Decisions"
                     onSelect={(path) => {
                       if (!selectedInputData.variablePaths.includes(path)) {
                         const updated = {
@@ -4834,6 +5166,7 @@ export function DmnDrdWorkbench({
                 </div>
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedKnowledgeSource.id) || []}
+                  onFix={onFixDiagnostic}
                 />
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -5042,6 +5375,8 @@ export function DmnDrdWorkbench({
                     variables={schemaVariables}
                     databaseSources={databaseSources}
                     decisions={dmnModel.decisions}
+                    suggestedItems={drdSourceSuggestedItems}
+                    suggestedGroupTitle="Variables Used by Connected Decisions"
                     onSelect={(path) => {
                       if (!selectedKnowledgeSource.referencedPaths.includes(path)) {
                         const updated = {
@@ -5123,6 +5458,7 @@ export function DmnDrdWorkbench({
                 </div>
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedBkm.id) || []}
+                  onFix={onFixDiagnostic}
                 />
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -5213,6 +5549,7 @@ export function DmnDrdWorkbench({
                 </div>
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedDecisionService.id) || []}
+                  onFix={onFixDiagnostic}
                 />
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -5286,6 +5623,7 @@ export function DmnDrdWorkbench({
                 </div>
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedAnnotation.id) || []}
+                  onFix={onFixDiagnostic}
                 />
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -5363,6 +5701,7 @@ export function DmnDrdWorkbench({
                   </div>
                   <ObjectDiagnosticsPanel
                     diagnostics={diagnosticsByTarget.get(selectedAssociation.id) || []}
+                    onFix={onFixDiagnostic}
                   />
                   <div className="space-y-2 text-xs bg-slate-50 border border-slate-200 rounded-md p-3">
                     <div>

@@ -193,6 +193,8 @@ export interface DmnDecisionTable {
   height?: number;
   description?: string;
   annotation?: string;
+  annotationOffsetX?: number;
+  annotationOffsetY?: number;
   backgroundColor?: ObjectBackgroundColor;
   rawExtensionXml?: string[];
 }
@@ -209,6 +211,8 @@ export interface DmnInputData {
   width?: number;
   height?: number;
   annotation?: string;
+  annotationOffsetX?: number;
+  annotationOffsetY?: number;
   backgroundColor?: ObjectBackgroundColor;
 }
 
@@ -227,6 +231,8 @@ export interface DmnKnowledgeSource {
   width?: number;
   height?: number;
   annotation?: string;
+  annotationOffsetX?: number;
+  annotationOffsetY?: number;
   backgroundColor?: ObjectBackgroundColor;
 }
 
@@ -455,6 +461,8 @@ export interface BpmnNode {
   inputMappings: VariableMapping[];
   outputMappings: VariableMapping[];
   annotation?: string;
+  annotationOffsetX?: number;
+  annotationOffsetY?: number;
   backgroundColor?: ObjectBackgroundColor;
   /** Unrecognized extension XML preserved verbatim on round-trip */
   rawExtensionXml?: string[];
@@ -557,6 +565,28 @@ export interface WorkspaceProject {
 export type DiagnosticSeverity = 'error' | 'warning';
 export type DiagnosticScope = 'schema' | 'dmn' | 'drd' | 'bpmn';
 
+export type DiagnosticFixKind =
+  | 'autoMapBpmn'
+  | 'confirmInferred'
+  | 'createDecisionRef'
+  | 'setHistoryTtl'
+  | 'addStartEvent'
+  | 'addEndEvent'
+  | 'fixElementId'
+  | 'fixProcessKey'
+  | 'fixDecisionKey'
+  | 'syncDmnColType'
+  | 'fixDmnBooleanCell'
+  | 'addDmnInputCol'
+  | 'addDmnOutputCol'
+  | 'setServiceTopic'
+  | 'markGatewayDefaultFlow'
+  | 'normalizeFlowJuel'
+  | 'resetBindingLatest'
+  | 'createCallActivityTarget'
+  | 'createMissingVariable'
+  | 'jump';
+
 export interface ValidationDiagnostic {
   id: string;
   severity: DiagnosticSeverity;
@@ -569,8 +599,17 @@ export interface ValidationDiagnostic {
   message: string;
   fixAction?: {
     label: string;
-    kind: 'autoMapBpmn' | 'confirmInferred' | 'jump';
+    kind: DiagnosticFixKind;
     nodeId?: string;
+    processId?: string;
+    decisionId?: string;
+    subTargetId?: string;
+    colRole?: 'input' | 'output';
+    colId?: string;
+    expectedType?: CamundaTypeRef;
+    targetValue?: string;
+    schemaPath?: string;
+    drawerOnly?: boolean;
   };
 }
 

@@ -20,8 +20,19 @@ import {
   createInsuranceClaimDemo,
   createLoanUnderwritingDemo,
 } from './data/templates';
-import { ImportedFilesSummary } from './engine/camundaXml';
-import { createDecisionItem, ensureDmnDrds } from './engine/dmnDefaults';
+import { defaultBpmnNodeSize, ImportedFilesSummary } from './engine/camundaXml';
+import {
+  createDecisionItem,
+  createEmptyInputColumn,
+  createEmptyOutputColumn,
+  ensureDecisionMinimumStructure,
+  ensureDmnDrds,
+} from './engine/dmnDefaults';
+import {
+  generatePrefixedId,
+  generateSequenceFlowId,
+  getBpmnNodeIdPrefix,
+} from './engine/idGenerator';
 import {
   ImportConflictPolicy,
   mergeImportedFilesIntoProject,
@@ -46,10 +57,12 @@ import {
   validateProject,
 } from './engine/validator';
 import {
+  BpmnNode,
   BpmnNodeType,
   BpmnProcess,
   ConsistencyRuleSettings,
   DmnDecisionKind,
+  DmnModel,
   EngineTargetProfile,
   SchemaField,
   ValidationDiagnostic,
@@ -489,6 +502,542 @@ export default function App() {
           fields: clearInferred(prev.schema.fields),
         },
       }));
+    } else if (d.fixAction.kind === 'createDecisionRef' && d.fixAction.nodeId) {
+      const nodeId = d.fixAction.nodeId;
+      const targetProcId = d.fixAction.processId;
+      commitProjectUpdate((prev) => {
+        let targetNode: BpmnNode | undefined;
+        for (const proc of prev.processes) {
+          if (targetProcId && proc.id !== targetProcId) continue;
+          const found = proc.nodes.find((n) => n.id === nodeId);
+          if (found) {
+            targetNode = found;
+            break;
+          }
+        }
+        if (!targetNode) return prev;
+
+        const isExpr = targetNode.type === 'expressionTask';
+        const { drds, activeDrdId } = ensureDmnDrds(prev.dmnModel);
+        const decOnDrdCount = prev.dmnModel.decisions.filter(
+          (dec) => (dec.drdId || drds[0].id) === activeDrdId
+        ).length;
+        const requestedKey = (targetNode.decisionRef || '').trim();
+        const keyAvailable =
+          requestedKey.length > 0 &&
+          !prev.dmnModel.decisions.some((dec) => dec.decisionKey === requestedKey);
+
+        const rawNewDec = createDecisionItem({
+          existingDecisions: prev.dmnModel.decisions,
+          kind: isExpr ? 'literalExpression' : 'decisionTable',
+          name:
+            targetNode.name?.trim() ||
+            (isExpr ? 'FEEL Expression' : 'Decision Table'),
+          decisionKey: keyAvailable ? requestedKey : undefined,
+          drdId: activeDrdId,
+          x: 160 + (decOnDrdCount % 3) * 230,
+          y: 90 + Math.floor(decOnDrdCount / 3) * 140,
+        });
+        const { schema: nextSchema, decision: syncedDec } = syncDecisionOutputObject(
+          prev.schema,
+          rawNewDec
+        );
+        const nextDmn: DmnModel = {
+          ...prev.dmnModel,
+          drds,
+          activeDrdId,
+          decisions: [...prev.dmnModel.decisions, syncedDec],
+        };
+        return {
+          ...prev,
+          schema: nextSchema,
+          dmnModel: nextDmn,
+          activeDecisionId: syncedDec.id,
+          processes: prev.processes.map((proc) => {
+            if (targetProcId && proc.id !== targetProcId) return proc;
+            return {
+              ...proc,
+              nodes: proc.nodes.map((n) =>
+                n.id === nodeId
+                  ? autoMapBusinessRuleTask(
+                      {
+                        ...n,
+                        decisionRef: syncedDec.decisionKey,
+                        mapDecisionResult:
+                          n.mapDecisionResult || (isExpr ? 'singleEntry' : 'singleResult'),
+                      },
+                      nextDmn
+                    )
+                  : n
+              ),
+            };
+          }),
+        };
+      });
+    } else if (d.fixAction.kind === 'setHistoryTtl') {
+      const targetProcId = d.fixAction.processId;
+      const targetDecId = d.fixAction.decisionId;
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        processes: targetProcId
+          ? prev.processes.map((proc) =>
+              proc.id === targetProcId ? { ...proc, historyTimeToLive: 'P180D' } : proc
+            )
+          : prev.processes,
+        dmnModel: targetDecId
+          ? {
+              ...prev.dmnModel,
+              decisions: prev.dmnModel.decisions.map((dec) =>
+                dec.id === targetDecId ? { ...dec, historyTimeToLive: 'P180D' } : dec
+              ),
+            }
+          : prev.dmnModel,
+      }));
+    } else if (
+      (d.fixAction.kind === 'addStartEvent' || d.fixAction.kind === 'addEndEvent') &&
+      d.fixAction.processId
+    ) {
+      const targetProcId = d.fixAction.processId;
+      const isStart = d.fixAction.kind === 'addStartEvent';
+      const nodeType: BpmnNodeType = isStart ? 'startEvent' : 'endEvent';
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        processes: prev.processes.map((proc) => {
+          if (proc.id !== targetProcId) return proc;
+          const sz = defaultBpmnNodeSize(nodeType);
+          const xs = proc.nodes.map((n) => n.x);
+          const ys = proc.nodes.map((n) => n.y);
+          const avgY =
+            ys.length > 0
+              ? Math.round(ys.reduce((a, b) => a + b, 0) / ys.length)
+              : 180;
+          const x =
+            proc.nodes.length === 0
+              ? isStart
+                ? 100
+                : 460
+              : isStart
+              ? Math.max(40, Math.min(...xs) - 100)
+              : Math.max(...proc.nodes.map((n) => n.x + (n.width || 130))) + 80;
+          const siblingIds = proc.nodes.map((n) => n.elementId);
+          const label = isStart ? 'Start' : 'End';
+          const newNode: BpmnNode = {
+            id: `bn_${Math.random().toString(36).slice(2, 8)}`,
+            elementId: generatePrefixedId(getBpmnNodeIdPrefix(nodeType), label, siblingIds),
+            type: nodeType,
+            name: label,
+            x,
+            y: Math.max(40, avgY),
+            width: sz.w,
+            height: sz.h,
+            inputMappings: [],
+            outputMappings: [],
+          };
+          return {
+            ...proc,
+            nodes: [...proc.nodes, newNode],
+          };
+        }),
+      }));
+    } else if (d.fixAction.kind === 'fixElementId' && d.fixAction.nodeId && d.fixAction.processId) {
+      const targetElId = d.fixAction.nodeId;
+      const targetProcId = d.fixAction.processId;
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        processes: prev.processes.map((proc) => {
+          if (proc.id !== targetProcId) return proc;
+          const usedIds = [
+            proc.processKey,
+            ...proc.nodes.filter((n) => n.id !== targetElId).map((n) => n.elementId),
+            ...proc.edges.filter((e) => e.id !== targetElId).map((e) => e.elementId),
+            ...(proc.pools || []).flatMap((p) => [
+              p.elementId,
+              ...p.lanes.map((l) => l.elementId),
+            ]),
+            ...(proc.textAnnotations || []).map((a) => a.elementId),
+            ...(proc.associations || []).map((a) => a.elementId),
+          ].filter(Boolean);
+
+          const isNode = proc.nodes.some((n) => n.id === targetElId);
+          if (isNode) {
+            return {
+              ...proc,
+              nodes: proc.nodes.map((n) =>
+                n.id === targetElId
+                  ? {
+                      ...n,
+                      elementId: generatePrefixedId(
+                        getBpmnNodeIdPrefix(n.type),
+                        n.name || n.type,
+                        usedIds
+                      ),
+                    }
+                  : n
+              ),
+            };
+          }
+          return {
+            ...proc,
+            edges: proc.edges.map((ed) => {
+              if (ed.id !== targetElId) return ed;
+              const srcNode = proc.nodes.find((n) => n.id === ed.sourceId);
+              return {
+                ...ed,
+                elementId: generateSequenceFlowId({
+                  flowLabel: ed.name,
+                  upstreamName: srcNode?.name,
+                  upstreamElementId: srcNode?.elementId,
+                  existingIds: usedIds,
+                }),
+              };
+            }),
+          };
+        }),
+      }));
+    } else if (d.fixAction.kind === 'fixProcessKey' && d.fixAction.processId) {
+      const targetProcId = d.fixAction.processId;
+      commitProjectUpdate((prev) => {
+        const otherKeys = prev.processes
+          .filter((p) => p.id !== targetProcId)
+          .map((p) => p.processKey);
+        return {
+          ...prev,
+          processes: prev.processes.map((proc) =>
+            proc.id === targetProcId
+              ? {
+                  ...proc,
+                  processKey: generatePrefixedId(
+                    'Process',
+                    proc.name || 'Process',
+                    otherKeys
+                  ),
+                }
+              : proc
+          ),
+        };
+      });
+    } else if (d.fixAction.kind === 'fixDecisionKey' && d.fixAction.decisionId) {
+      const targetDecId = d.fixAction.decisionId;
+      commitProjectUpdate((prev) => {
+        const targetDec = prev.dmnModel.decisions.find((dec) => dec.id === targetDecId);
+        if (!targetDec) return prev;
+        const otherKeys = prev.dmnModel.decisions
+          .filter((dec) => dec.id !== targetDecId)
+          .map((dec) => dec.decisionKey);
+        const nextKey = generatePrefixedId(
+          'Decision',
+          targetDec.name || 'Decision',
+          otherKeys
+        );
+        const oldKey = targetDec.decisionKey;
+        return {
+          ...prev,
+          dmnModel: {
+            ...prev.dmnModel,
+            decisions: prev.dmnModel.decisions.map((dec) =>
+              dec.id === targetDecId ? { ...dec, decisionKey: nextKey } : dec
+            ),
+          },
+          processes: oldKey
+            ? prev.processes.map((proc) => ({
+                ...proc,
+                nodes: proc.nodes.map((n) =>
+                  n.decisionRef === oldKey ? { ...n, decisionRef: nextKey } : n
+                ),
+              }))
+            : prev.processes,
+        };
+      });
+    } else if (
+      d.fixAction.kind === 'syncDmnColType' &&
+      d.fixAction.decisionId &&
+      d.fixAction.colId &&
+      d.fixAction.expectedType
+    ) {
+      const { decisionId, colRole, colId, expectedType } = d.fixAction;
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        dmnModel: {
+          ...prev.dmnModel,
+          decisions: prev.dmnModel.decisions.map((dec) => {
+            if (dec.id !== decisionId) return dec;
+            if (colRole === 'input') {
+              return {
+                ...dec,
+                inputs: dec.inputs.map((inp) =>
+                  inp.id === colId ? { ...inp, typeRef: expectedType } : inp
+                ),
+              };
+            }
+            return {
+              ...dec,
+              outputs: dec.outputs.map((out) =>
+                out.id === colId ? { ...out, typeRef: expectedType } : out
+              ),
+            };
+          }),
+        },
+      }));
+    } else if (
+      d.fixAction.kind === 'fixDmnBooleanCell' &&
+      d.fixAction.decisionId &&
+      d.fixAction.subTargetId &&
+      d.fixAction.colId &&
+      d.fixAction.targetValue
+    ) {
+      const { decisionId, subTargetId, colId, targetValue } = d.fixAction;
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        dmnModel: {
+          ...prev.dmnModel,
+          decisions: prev.dmnModel.decisions.map((dec) =>
+            dec.id === decisionId
+              ? {
+                  ...dec,
+                  rules: dec.rules.map((r) =>
+                    r.id === subTargetId
+                      ? {
+                          ...r,
+                          outputEntries: {
+                            ...r.outputEntries,
+                            [colId]: targetValue,
+                          },
+                        }
+                      : r
+                  ),
+                }
+              : dec
+          ),
+        },
+      }));
+    } else if (
+      (d.fixAction.kind === 'addDmnInputCol' || d.fixAction.kind === 'addDmnOutputCol') &&
+      d.fixAction.decisionId
+    ) {
+      const decisionId = d.fixAction.decisionId;
+      const isInput = d.fixAction.kind === 'addDmnInputCol';
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        dmnModel: {
+          ...prev.dmnModel,
+          decisions: prev.dmnModel.decisions.map((dec) => {
+            if (dec.id !== decisionId) return dec;
+            if (isInput) {
+              const newCol = createEmptyInputColumn(dec.inputs.length + 1);
+              return ensureDecisionMinimumStructure({
+                ...dec,
+                inputs: [...dec.inputs, newCol],
+              });
+            }
+            const newCol = createEmptyOutputColumn(dec.outputs.length + 1);
+            return ensureDecisionMinimumStructure({
+              ...dec,
+              outputs: [...dec.outputs, newCol],
+            });
+          }),
+        },
+      }));
+    } else if (
+      d.fixAction.kind === 'setServiceTopic' &&
+      d.fixAction.nodeId &&
+      d.fixAction.processId
+    ) {
+      const { nodeId, processId } = d.fixAction;
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        processes: prev.processes.map((proc) =>
+          proc.id !== processId
+            ? proc
+            : {
+                ...proc,
+                nodes: proc.nodes.map((n) => {
+                  if (n.id !== nodeId) return n;
+                  const topic =
+                    (n.name || 'service-task')
+                      .toLowerCase()
+                      .replace(/[^a-z0-9]+/g, '-')
+                      .replace(/^-+|-+$/g, '') || 'service-task';
+                  return { ...n, topic };
+                }),
+              }
+        ),
+      }));
+    } else if (
+      d.fixAction.kind === 'markGatewayDefaultFlow' &&
+      d.fixAction.nodeId &&
+      d.fixAction.processId
+    ) {
+      const edgeId = d.fixAction.nodeId;
+      const processId = d.fixAction.processId;
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        processes: prev.processes.map((proc) => {
+          if (proc.id !== processId) return proc;
+          const targetEdge = proc.edges.find((e) => e.id === edgeId);
+          if (!targetEdge) return proc;
+          return {
+            ...proc,
+            edges: proc.edges.map((e) =>
+              e.id === edgeId
+                ? { ...e, isDefault: true, conditionExpression: '' }
+                : e.sourceId === targetEdge.sourceId
+                ? { ...e, isDefault: false }
+                : e
+            ),
+          };
+        }),
+      }));
+    } else if (
+      d.fixAction.kind === 'normalizeFlowJuel' &&
+      d.fixAction.nodeId &&
+      d.fixAction.processId &&
+      d.fixAction.targetValue
+    ) {
+      const edgeId = d.fixAction.nodeId;
+      const processId = d.fixAction.processId;
+      const nextExpr = d.fixAction.targetValue;
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        processes: prev.processes.map((proc) =>
+          proc.id !== processId
+            ? proc
+            : {
+                ...proc,
+                edges: proc.edges.map((e) =>
+                  e.id === edgeId ? { ...e, conditionExpression: nextExpr } : e
+                ),
+              }
+        ),
+      }));
+    } else if (
+      d.fixAction.kind === 'resetBindingLatest' &&
+      d.fixAction.nodeId &&
+      d.fixAction.processId
+    ) {
+      const { nodeId, processId } = d.fixAction;
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        processes: prev.processes.map((proc) =>
+          proc.id !== processId
+            ? proc
+            : {
+                ...proc,
+                nodes: proc.nodes.map((n) => {
+                  if (n.id !== nodeId) return n;
+                  if (n.type === 'callActivity') {
+                    return { ...n, calledElementBinding: 'latest' };
+                  }
+                  return { ...n, decisionRefBinding: 'latest' };
+                }),
+              }
+        ),
+      }));
+    } else if (
+      d.fixAction.kind === 'createCallActivityTarget' &&
+      d.fixAction.targetValue
+    ) {
+      const targetKey = d.fixAction.targetValue;
+      commitProjectUpdate((prev) => {
+        if (prev.processes.some((p) => p.processKey === targetKey)) return prev;
+        const startSz = defaultBpmnNodeSize('startEvent');
+        const taskSz = defaultBpmnNodeSize('task');
+        const endSz = defaultBpmnNodeSize('endEvent');
+        const startId = `bn_${Math.random().toString(36).slice(2, 8)}`;
+        const taskId = `bn_${Math.random().toString(36).slice(2, 8)}`;
+        const endId = `bn_${Math.random().toString(36).slice(2, 8)}`;
+        const niceName =
+          targetKey
+            .replace(/[_-]+/g, ' ')
+            .replace(/([a-z])([A-Z])/g, '$1 $2')
+            .trim() || targetKey;
+        const newProc: BpmnProcess = {
+          id: `proc_${Math.random().toString(36).slice(2, 8)}`,
+          processKey: targetKey,
+          name: niceName,
+          isExecutable: true,
+          historyTimeToLive: 'P180D',
+          nodes: [
+            {
+              id: startId,
+              elementId: 'StartEvent_1',
+              type: 'startEvent',
+              name: 'Start',
+              x: 100,
+              y: 162,
+              width: startSz.w,
+              height: startSz.h,
+              inputMappings: [],
+              outputMappings: [],
+            },
+            {
+              id: taskId,
+              elementId: 'Task_Step1',
+              type: 'task',
+              name: 'Process Step',
+              x: 220,
+              y: 140,
+              width: taskSz.w,
+              height: taskSz.h,
+              inputMappings: [],
+              outputMappings: [],
+            },
+            {
+              id: endId,
+              elementId: 'EndEvent_1',
+              type: 'endEvent',
+              name: 'End',
+              x: 430,
+              y: 162,
+              width: endSz.w,
+              height: endSz.h,
+              inputMappings: [],
+              outputMappings: [],
+            },
+          ],
+          edges: [
+            {
+              id: `be_${Math.random().toString(36).slice(2, 8)}`,
+              elementId: 'Flow_Start_1',
+              sourceId: startId,
+              targetId: taskId,
+            },
+            {
+              id: `be_${Math.random().toString(36).slice(2, 8)}`,
+              elementId: 'Flow_ProcessStep_End',
+              sourceId: taskId,
+              targetId: endId,
+            },
+          ],
+        };
+        return {
+          ...prev,
+          processes: [...prev.processes, newProc],
+        };
+      });
+    } else if (d.fixAction.kind === 'createMissingVariable' && d.fixAction.schemaPath) {
+      const path = d.fixAction.schemaPath;
+      const inferredSourceKind = d.id.startsWith('diag_dmn_out_')
+        ? ('dmnOutput' as const)
+        : d.id.startsWith('diag_ks_var')
+        ? ('database' as const)
+        : ('process' as const);
+      const rawType = d.fixAction.expectedType;
+      const inferredType =
+        rawType === 'integer' ||
+        rawType === 'double' ||
+        rawType === 'boolean' ||
+        rawType === 'date' ||
+        rawType === 'string'
+          ? rawType
+          : 'string';
+      commitProjectUpdate((prev) => ({
+        ...prev,
+        schema: addVariableToSchema(prev.schema, path, {
+          type: inferredType,
+          sourceKind: inferredSourceKind,
+          required: true,
+        }),
+      }));
     }
   };
 
@@ -686,6 +1235,7 @@ export default function App() {
               }}
               onCreateVariable={handleCreateVariableInline}
               onRequestReferenceCheck={handleRequestReferenceCheck}
+              onFixDiagnostic={handleFixDiagnostic}
             />
           )}
 
@@ -703,6 +1253,7 @@ export default function App() {
               activeSubProcessId={activeSubProcessId}
               pendingAddCommand={pendingBpmnAddCommand}
               onSelectElement={setSelectedBpmnElementId}
+              onFixDiagnostic={handleFixDiagnostic}
               onChangeActiveSubProcessId={(subId) => {
                 setSelectedBpmnElementId(null);
                 setActiveSubProcessId(subId);

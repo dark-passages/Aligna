@@ -319,6 +319,7 @@ export function NodeProductionSection({
   engineProfile,
   allProcesses,
   currentProcessId,
+  suggestedVariables = [],
   onUpdateNode,
   onJumpToProcess,
 }: {
@@ -326,6 +327,7 @@ export function NodeProductionSection({
   engineProfile: EngineTargetProfile;
   allProcesses: BpmnProcess[];
   currentProcessId: string;
+  suggestedVariables?: { path: string; label: string; sourceLabel: string }[];
   onUpdateNode: (updater: (n: BpmnNode) => BpmnNode) => void;
   onJumpToProcess?: (processId: string) => void;
 }) {
@@ -576,6 +578,26 @@ export function NodeProductionSection({
                   placeholder="${myService.execute(execution)}"
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                 />
+                {!node.expression?.trim() && suggestedVariables.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {suggestedVariables.slice(0, 4).map((sv) => (
+                      <button
+                        key={sv.path}
+                        type="button"
+                        onClick={() =>
+                          onUpdateNode((n) => ({
+                            ...n,
+                            expression: `\${${sv.path}}`,
+                          }))
+                        }
+                        title={`${sv.label} (${sv.sourceLabel})`}
+                        className="px-1.5 py-0.5 text-[10px] font-mono bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded cursor-pointer"
+                      >
+                        ${'{'}{sv.path}{'}'}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
@@ -1223,6 +1245,60 @@ export function NodeProductionSection({
                   />
                 </div>
               </div>
+              {!(node.multiInstance?.collection || '').trim() &&
+                suggestedVariables.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-slate-500">Suggested collections:</span>
+                    {suggestedVariables.slice(0, 4).map((sv) => (
+                      <button
+                        key={`mi_col_${sv.path}`}
+                        type="button"
+                        onClick={() => {
+                          const elemName = sv.path.split('.').pop()?.replace(/s$/, '') || 'item';
+                          onUpdateNode((n) => ({
+                            ...n,
+                            multiInstance: {
+                              ...(n.multiInstance || { mode: miMode }),
+                              collection: `\${${sv.path}}`,
+                              elementVariable:
+                                n.multiInstance?.elementVariable || elemName,
+                            },
+                          }));
+                        }}
+                        title={`${sv.label} (${sv.sourceLabel})`}
+                        className="px-1.5 py-0.5 text-[10px] font-mono bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded cursor-pointer"
+                      >
+                        {sv.path}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              {!(node.multiInstance?.completionCondition || '').trim() && (
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] text-slate-500">Condition presets:</span>
+                  {[
+                    '${nrOfCompletedInstances >= 1}',
+                    '${nrOfCompletedInstances == nrOfInstances}',
+                  ].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        onUpdateNode((n) => ({
+                          ...n,
+                          multiInstance: {
+                            ...(n.multiInstance || { mode: miMode }),
+                            completionCondition: preset,
+                          },
+                        }))
+                      }
+                      className="px-1.5 py-0.5 text-[10px] font-mono bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-700 border border-slate-200 rounded cursor-pointer"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              )}
             </>
           )}
         </CollapsibleBlock>

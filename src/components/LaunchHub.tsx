@@ -38,7 +38,7 @@ export function LaunchHub({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [queuedFiles, setQueuedFiles] = useState<{ name: string; content: string }[]>([]);
   const [importName, setImportName] = useState('Imported Workspace');
-  const [blankName, setBlankName] = useState('New Underwriting Workflow');
+  const [blankName, setBlankName] = useState('New Empty Workflow');
   const [importError, setImportError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 

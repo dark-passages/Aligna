@@ -32,6 +32,11 @@ import {
 import { mergeConsistencyRules } from './consistencyRules';
 import { ensureDecisionMinimumStructure } from './dmnDefaults';
 import { normalizeBooleanKeywords, normalizeDmnBooleanCell } from './juel';
+import {
+  getBpmnShapeKind,
+  intersectRayWithShapePerimeter,
+  PerimeterShape,
+} from './orthogonalRouting';
 import { addVariableToSchema, deriveDatabaseTableData, flattenSchemaVariables, jsonSchemaToProcessSchema } from './schemaSync';
 
 export interface OperatonCompanionData {
@@ -851,12 +856,60 @@ export function exportBpmnXml(
   }
 
   for (const assoc of process.associations || []) {
-    if (!assoc.waypoints || assoc.waypoints.length < 2) continue;
     if (collapsedDescendantIds.has(assoc.sourceId) || collapsedDescendantIds.has(assoc.targetId)) continue;
+    let wps = assoc.waypoints && assoc.waypoints.length >= 2 ? assoc.waypoints : null;
+    if (!wps) {
+      const resolveShape = (id: string): { shape: PerimeterShape; isAnn?: boolean } | null => {
+        const n = nodeById.get(id);
+        if (n) {
+          const sz = getEffectiveBpmnBox(n);
+          const kind = getBpmnShapeKind(n.type);
+          return {
+            shape: {
+              x: n.x,
+              y: n.y,
+              w: sz.w,
+              h: sz.h,
+              shape: kind,
+              cornerRadius: kind === 'rect' ? (n.type === 'subProcess' ? 10 : 8) : undefined,
+            },
+          };
+        }
+        const a = annById.get(id);
+        if (a) {
+          return {
+            shape: { x: a.x, y: a.y, w: a.width, h: a.height, shape: 'rect', cornerRadius: 0 },
+            isAnn: true,
+          };
+        }
+        const p = (process.pools || []).find((pool) => pool.id === id);
+        if (p) {
+          return {
+            shape: { x: p.x, y: p.y, w: p.width, h: p.height, shape: 'rect', cornerRadius: 4 },
+          };
+        }
+        return null;
+      };
+      const sInfo = resolveShape(assoc.sourceId);
+      const tInfo = resolveShape(assoc.targetId);
+      if (!sInfo || !tInfo) continue;
+      const sCenter = { x: sInfo.shape.x + sInfo.shape.w / 2, y: sInfo.shape.y + sInfo.shape.h / 2 };
+      const tCenter = { x: tInfo.shape.x + tInfo.shape.w / 2, y: tInfo.shape.y + tInfo.shape.h / 2 };
+      const tTarget = sInfo.isAnn
+        ? { x: sCenter.x < tCenter.x ? sInfo.shape.x + sInfo.shape.w : sInfo.shape.x, y: sCenter.y }
+        : sCenter;
+      const sTarget = tInfo.isAnn
+        ? { x: tCenter.x < sCenter.x ? tInfo.shape.x + tInfo.shape.w : tInfo.shape.x, y: tCenter.y }
+        : tCenter;
+      wps = [
+        sInfo.isAnn ? tTarget : intersectRayWithShapePerimeter(sInfo.shape, sTarget),
+        tInfo.isAnn ? sTarget : intersectRayWithShapePerimeter(tInfo.shape, tTarget),
+      ];
+    }
     lines.push(
       `      <bpmndi:BPMNEdge id="${escapeXml(assoc.elementId)}_di" bpmnElement="${escapeXml(assoc.elementId)}">`
     );
-    for (const wp of assoc.waypoints) {
+    for (const wp of wps) {
       lines.push(`        <di:waypoint x="${Math.round(wp.x)}" y="${Math.round(wp.y)}" />`);
     }
     lines.push('      </bpmndi:BPMNEdge>');
@@ -1237,8 +1290,28 @@ export function exportDmnXml(
           lines.push(`        <di:waypoint x="${Math.round(wp.x)}" y="${Math.round(wp.y)}" />`);
         }
       } else {
-        lines.push(`        <di:waypoint x="${Math.round(sBox.x)}" y="${Math.round(sBox.y + sBox.h / 2)}" />`);
-        lines.push(`        <di:waypoint x="${Math.round(tBox.x + tBox.w)}" y="${Math.round(tBox.y + tBox.h / 2)}" />`);
+        const toShape = (id: string, box: { x: number; y: number; w: number; h: number }): { shape: PerimeterShape; isAnn?: boolean } => {
+          if (inpById.has(id)) return { shape: { ...box, shape: 'rect', cornerRadius: box.h / 2 } };
+          if (ksById.has(id)) return { shape: { ...box, shape: 'rect', cornerRadius: 0, bottomOffset: 7 } };
+          if (bkmById.has(id)) return { shape: { ...box, shape: 'rect', chamferCut: 12 } };
+          if (dsById.has(id)) return { shape: { ...box, shape: 'rect', cornerRadius: 10 } };
+          if (annById.has(id)) return { shape: { ...box, shape: 'rect', cornerRadius: 0 }, isAnn: true };
+          return { shape: { ...box, shape: 'rect', cornerRadius: 6 } };
+        };
+        const sInfo = toShape(assoc.sourceId, sBox);
+        const tInfo = toShape(assoc.targetId, tBox);
+        const sCenter = { x: sBox.x + sBox.w / 2, y: sBox.y + sBox.h / 2 };
+        const tCenter = { x: tBox.x + tBox.w / 2, y: tBox.y + tBox.h / 2 };
+        const tTarget = sInfo.isAnn
+          ? { x: sCenter.x < tCenter.x ? sBox.x + sBox.w : sBox.x, y: sCenter.y }
+          : sCenter;
+        const sTarget = tInfo.isAnn
+          ? { x: tCenter.x < sCenter.x ? tBox.x + tBox.w : tBox.x, y: tCenter.y }
+          : tCenter;
+        const p1 = sInfo.isAnn ? tTarget : intersectRayWithShapePerimeter(sInfo.shape, sTarget);
+        const p2 = tInfo.isAnn ? sTarget : intersectRayWithShapePerimeter(tInfo.shape, tTarget);
+        lines.push(`        <di:waypoint x="${Math.round(p1.x)}" y="${Math.round(p1.y)}" />`);
+        lines.push(`        <di:waypoint x="${Math.round(p2.x)}" y="${Math.round(p2.y)}" />`);
       }
       lines.push('      </dmndi:DMNEdge>');
     }

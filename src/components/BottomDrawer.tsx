@@ -286,7 +286,7 @@ export function BottomDrawer({
                           </div>
                         </button>
 
-                        {d.fixAction && (
+                        {d.fixAction && (d.scope === 'schema' || d.fixAction.drawerOnly) && (
                           <button
                             type="button"
                             onClick={() => onFixDiagnostic(d)}

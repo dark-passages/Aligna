@@ -6,6 +6,7 @@ export interface MinimapItem {
   y: number;
   width: number;
   height: number;
+  hasError?: boolean;
   kind:
     | 'container'
     | 'node'
@@ -20,6 +21,7 @@ export interface MinimapItem {
 export interface MinimapEdge {
   points: { x: number; y: number }[];
   dashed?: boolean;
+  hasError?: boolean;
 }
 
 interface CanvasMinimapProps {
@@ -221,10 +223,10 @@ export function CanvasMinimap({
                 y={offsetY + it.y * scale}
                 width={Math.max(4, it.width * scale)}
                 height={Math.max(4, it.height * scale)}
-                fill="#eff6ff"
-                fillOpacity={0.55}
-                stroke="#94a3b8"
-                strokeWidth={0.75}
+                fill={it.hasError ? '#fef2f2' : '#eff6ff'}
+                fillOpacity={it.hasError ? 0.8 : 0.55}
+                stroke={it.hasError ? '#dc2626' : '#94a3b8'}
+                strokeWidth={it.hasError ? 1.15 : 0.75}
               />
             ))}
 
@@ -242,8 +244,8 @@ export function CanvasMinimap({
                 key={`me_${i}`}
                 d={d}
                 fill="none"
-                stroke="#94a3b8"
-                strokeWidth={0.75}
+                stroke={edge.hasError ? '#dc2626' : '#94a3b8'}
+                strokeWidth={edge.hasError ? 1.15 : 0.75}
                 strokeDasharray={edge.dashed ? '2 1.5' : undefined}
               />
             );
@@ -265,9 +267,9 @@ export function CanvasMinimap({
                     cx={x + w / 2}
                     cy={y + h / 2}
                     r={Math.max(2.2, Math.min(w, h) / 2)}
-                    fill="#ecfdf5"
-                    stroke="#059669"
-                    strokeWidth={0.9}
+                    fill={it.hasError ? '#fee2e2' : '#ecfdf5'}
+                    stroke={it.hasError ? '#dc2626' : '#059669'}
+                    strokeWidth={it.hasError ? 1.2 : 0.9}
                   />
                 );
               }
@@ -278,31 +280,33 @@ export function CanvasMinimap({
                   <polygon
                     key={`mn_${i}`}
                     points={`${cx},${y} ${x + w},${cy} ${cx},${y + h} ${x},${cy}`}
-                    fill="#fffbeb"
-                    stroke="#d97706"
-                    strokeWidth={0.9}
+                    fill={it.hasError ? '#fee2e2' : '#fffbeb'}
+                    stroke={it.hasError ? '#dc2626' : '#d97706'}
+                    strokeWidth={it.hasError ? 1.2 : 0.9}
                   />
                 );
               }
 
-              const fill =
-                it.kind === 'decision'
-                  ? '#dbeafe'
-                  : it.kind === 'expression'
-                  ? '#ede9fe'
-                  : it.kind === 'input'
-                  ? '#f1f5f9'
-                  : it.kind === 'annotation'
-                  ? '#fef3c7'
-                  : '#ffffff';
-              const stroke =
-                it.kind === 'decision'
-                  ? '#2563eb'
-                  : it.kind === 'expression'
-                  ? '#7c3aed'
-                  : it.kind === 'annotation'
-                  ? '#d97706'
-                  : '#475569';
+              const fill = it.hasError
+                ? '#fee2e2'
+                : it.kind === 'decision'
+                ? '#dbeafe'
+                : it.kind === 'expression'
+                ? '#ede9fe'
+                : it.kind === 'input'
+                ? '#f1f5f9'
+                : it.kind === 'annotation'
+                ? '#fef3c7'
+                : '#ffffff';
+              const stroke = it.hasError
+                ? '#dc2626'
+                : it.kind === 'decision'
+                ? '#2563eb'
+                : it.kind === 'expression'
+                ? '#7c3aed'
+                : it.kind === 'annotation'
+                ? '#d97706'
+                : '#475569';
 
               return (
                 <rect
@@ -314,7 +318,7 @@ export function CanvasMinimap({
                   rx={it.kind === 'input' ? h / 2 : 1.5}
                   fill={fill}
                   stroke={stroke}
-                  strokeWidth={0.85}
+                  strokeWidth={it.hasError ? 1.2 : 0.85}
                 />
               );
             })}
