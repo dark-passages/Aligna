@@ -273,7 +273,8 @@ export function coerceValueToType(raw: unknown, type: SchemaFieldType): unknown 
   }
   if (type === 'boolean') {
     if (typeof raw === 'boolean') return raw;
-    return String(raw).toLowerCase() === 'true';
+    const lower = String(raw).trim().toLowerCase();
+    return lower === 'true' || lower === 'ja' || lower === 'yes';
   }
   return String(raw);
 }
@@ -581,7 +582,9 @@ function jsonSchemaPropToField(
         : existing?.generatedOutput,
     defaultValue:
       node.default !== undefined
-        ? (node.default as string | number | boolean)
+        ? type === 'boolean'
+          ? Boolean(coerceValueToType(node.default, 'boolean'))
+          : (node.default as string | number | boolean)
         : existing?.defaultValue,
   };
 }

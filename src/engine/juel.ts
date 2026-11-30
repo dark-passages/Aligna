@@ -34,6 +34,102 @@ export function stripJuelWrapper(expr: string): string {
   return trimmed;
 }
 
+/**
+ * Normalizes unquoted boolean literals (`True`, `False`, `TRUE`, `FALSE`) to lowercase
+ * `true` / `false` because Camunda and Operaton FEEL/JUEL evaluators are case-sensitive.
+ * Preserves string literals inside quotes and property segments adjacent to `.`.
+ */
+export function normalizeBooleanKeywords(text: string): string {
+  if (!text) return text;
+  let result = '';
+  let i = 0;
+  let inQuote: '"' | "'" | null = null;
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    if (inQuote) {
+      result += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        result += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === inQuote) {
+        inQuote = null;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      result += ch;
+      i++;
+      continue;
+    }
+
+    if (/[a-zA-Z_$]/.test(ch)) {
+      const prevChar = i > 0 ? text[i - 1] : '';
+      let ident = '';
+      const start = i;
+      while (i < text.length && /[a-zA-Z0-9_$]/.test(text[i])) {
+        ident += text[i];
+        i++;
+      }
+      const nextChar = i < text.length ? text[i] : '';
+      const lower = ident.toLowerCase();
+      if (
+        prevChar !== '.' &&
+        nextChar !== '.' &&
+        (start === 0 || !/[a-zA-Z0-9_$]/.test(prevChar)) &&
+        (lower === 'true' || lower === 'false')
+      ) {
+        result += lower;
+      } else {
+        result += ident;
+      }
+      continue;
+    }
+
+    result += ch;
+    i++;
+  }
+
+  return result;
+}
+
+/**
+ * Normalizes DMN / parameter boolean values (`True`/`False`, `Ja`/`Nee`, `Yes`/`No`,
+ * `"Ja"`/`'Nee'`, `not(Ja)`, `Yes, No`) to Camunda/Operaton-compatible lowercase `true` / `false`.
+ */
+export function normalizeDmnBooleanCell(raw: string, typeRef: CamundaTypeRef): string {
+  if (typeRef !== 'boolean') return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return raw;
+
+  const mapBoolWord = (word: string): string | null => {
+    const lower = word.toLowerCase();
+    if (lower === 'true' || lower === 'ja' || lower === 'yes') return 'true';
+    if (lower === 'false' || lower === 'nee' || lower === 'no') return 'false';
+    return null;
+  };
+
+  const unquotedWhole = trimmed.replace(/^(['"])(.*)\1$/, '$2').trim();
+  const direct = mapBoolWord(unquotedWhole);
+  if (direct) return direct;
+
+  const innerMatch = trimmed.match(/^not\s*\(([\s\S]*)\)$/i);
+  const body = innerMatch ? innerMatch[1].trim() : trimmed;
+  const parts = body.split(',').map((p) => {
+    const pt = p.trim();
+    const stripped = pt.replace(/^(['"])(.*)\1$/, '$2').trim();
+    return mapBoolWord(stripped) ?? pt;
+  });
+  const joined = parts.join(', ');
+  return innerMatch ? `not(${joined})` : joined;
+}
+
 function tokenizeJuel(input: string): { tokens: Token[]; error?: string } {
   const tokens: Token[] = [];
   let i = 0;

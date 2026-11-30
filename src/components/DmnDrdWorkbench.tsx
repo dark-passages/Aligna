@@ -40,7 +40,11 @@ import {
   getDrawingReferencesForDecision,
 } from '../engine/drawingReferences';
 import { generatePrefixedId } from '../engine/idGenerator';
-import { validateUnaryTest } from '../engine/juel';
+import {
+  normalizeBooleanKeywords,
+  normalizeDmnBooleanCell,
+  validateUnaryTest,
+} from '../engine/juel';
 import { getObjectColorPreset } from '../engine/objectColors';
 import {
   addVariableToSchema,
@@ -525,6 +529,16 @@ export function DmnDrdWorkbench({
           ? {
               ...d,
               inputs: d.inputs.map((inp) => (inp.id === colId ? updatedCol : inp)),
+              rules:
+                nextTypeRef === 'boolean'
+                  ? d.rules.map((r) => ({
+                      ...r,
+                      inputEntries: {
+                        ...r.inputEntries,
+                        [colId]: normalizeDmnBooleanCell(r.inputEntries[colId] ?? '', 'boolean'),
+                      },
+                    }))
+                  : d.rules,
             }
           : d
       ),
@@ -567,6 +581,16 @@ export function DmnDrdWorkbench({
             }
           : out
       ),
+      rules:
+        nextTypeRef === 'boolean'
+          ? activeDecision.rules.map((r) => ({
+              ...r,
+              outputEntries: {
+                ...r.outputEntries,
+                [colId]: normalizeDmnBooleanCell(r.outputEntries[colId] ?? '', 'boolean'),
+              },
+            }))
+          : activeDecision.rules,
     };
 
     const { schema: nextSchema, decision: syncedDec } = syncDecisionOutputObject(
@@ -770,6 +794,19 @@ export function DmnDrdWorkbench({
               }
             : inp
         ),
+        rules:
+          camundaType === 'boolean'
+            ? dec.rules.map((r) => ({
+                ...r,
+                inputEntries: {
+                  ...r.inputEntries,
+                  [editingParam.colId]: normalizeDmnBooleanCell(
+                    r.inputEntries[editingParam.colId] ?? '',
+                    'boolean'
+                  ),
+                },
+              }))
+            : dec.rules,
       };
     } else {
       updatedDec = {
@@ -786,6 +823,19 @@ export function DmnDrdWorkbench({
               }
             : out
         ),
+        rules:
+          camundaType === 'boolean'
+            ? dec.rules.map((r) => ({
+                ...r,
+                outputEntries: {
+                  ...r.outputEntries,
+                  [editingParam.colId]: normalizeDmnBooleanCell(
+                    r.outputEntries[editingParam.colId] ?? '',
+                    'boolean'
+                  ),
+                },
+              }))
+            : dec.rules,
       };
       const synced = syncDecisionOutputObject(nextSchema, updatedDec);
       nextSchema = synced.schema;
@@ -2155,6 +2205,20 @@ export function DmnDrdWorkbench({
                       expressionText: e.target.value,
                     }))
                   }
+                  onBlur={(e) => {
+                    const isSingleBoolOutput =
+                      activeDecision.outputs.length === 1 &&
+                      activeDecision.outputs[0].typeRef === 'boolean';
+                    const normalized = isSingleBoolOutput
+                      ? normalizeDmnBooleanCell(e.target.value, 'boolean')
+                      : normalizeBooleanKeywords(e.target.value);
+                    if (normalized !== (activeDecision.expressionText || '')) {
+                      updateDecision(activeDecision.id, (d) => ({
+                        ...d,
+                        expressionText: normalized,
+                      }));
+                    }
+                  }}
                   spellCheck={false}
                   placeholder="e.g. round(loan.requestedAmount * 0.015, 2)"
                   className="w-full p-3.5 font-mono text-xs leading-relaxed text-slate-900 bg-slate-50/60 border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-violet-600 focus:bg-white"
@@ -2685,6 +2749,34 @@ export function DmnDrdWorkbench({
                                     ),
                                   }))
                                 }
+                                onBlur={(e) => {
+                                  if (col.typeRef !== 'boolean') return;
+                                  const normalized = normalizeDmnBooleanCell(
+                                    e.target.value,
+                                    col.typeRef
+                                  );
+                                  if (normalized !== cellVal) {
+                                    updateDecision(activeDecision.id, (d) => ({
+                                      ...d,
+                                      rules: d.rules.map((r) =>
+                                        r.id === rule.id
+                                          ? {
+                                              ...r,
+                                              inputEntries: {
+                                                ...r.inputEntries,
+                                                [col.id]: normalized,
+                                              },
+                                            }
+                                          : r
+                                      ),
+                                    }));
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.currentTarget.blur();
+                                  }
+                                }}
                                 className={`w-full px-2 py-1.5 font-mono text-xs rounded border focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white ${
                                   check.valid
                                     ? 'border-transparent hover:border-blue-200 bg-transparent text-slate-900'
@@ -2793,6 +2885,34 @@ export function DmnDrdWorkbench({
                                       ),
                                     }))
                                   }
+                                  onBlur={(e) => {
+                                    if (col.typeRef !== 'boolean') return;
+                                    const normalized = normalizeDmnBooleanCell(
+                                      e.target.value,
+                                      col.typeRef
+                                    );
+                                    if (normalized !== cellVal) {
+                                      updateDecision(activeDecision.id, (d) => ({
+                                        ...d,
+                                        rules: d.rules.map((r) =>
+                                          r.id === rule.id
+                                            ? {
+                                                ...r,
+                                                outputEntries: {
+                                                  ...r.outputEntries,
+                                                  [col.id]: normalized,
+                                                },
+                                              }
+                                            : r
+                                        ),
+                                      }));
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.currentTarget.blur();
+                                    }
+                                  }}
                                   className="w-full px-2 py-1.5 font-mono text-xs text-slate-900 bg-transparent border border-transparent hover:border-emerald-200 rounded focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
                                 />
                               )}

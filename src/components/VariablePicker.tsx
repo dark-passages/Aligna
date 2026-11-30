@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { generateMeaningfulId } from '../engine/idGenerator';
+import { normalizeDmnBooleanCell } from '../engine/juel';
 import { humanizeVariableName } from '../engine/schemaSync';
 import {
   DatabaseSource,
@@ -192,6 +193,11 @@ export function VariablePicker({
       return;
     }
 
+    const normalizedDefault =
+      newType === 'boolean'
+        ? normalizeDmnBooleanCell(newDefault.trim(), 'boolean')
+        : newDefault.trim();
+
     onCreateVariable({
       path: cleanPath,
       friendlyName: cleanFriendly,
@@ -199,7 +205,7 @@ export function VariablePicker({
       sourceKind: newSourceKind,
       sourceRef: newSourceKind === 'dmnOutput' ? newDecId : undefined,
       enumValues,
-      defaultValue: newDefault.trim() || undefined,
+      defaultValue: normalizedDefault || undefined,
     });
 
     setNewFriendlyName('');
@@ -564,6 +570,14 @@ export function VariablePicker({
                       type="text"
                       value={newDefault}
                       onChange={(e) => setNewDefault(e.target.value)}
+                      onBlur={(e) => {
+                        if (newType === 'boolean') {
+                          const normalized = normalizeDmnBooleanCell(e.target.value, 'boolean');
+                          if (normalized !== newDefault) {
+                            setNewDefault(normalized);
+                          }
+                        }
+                      }}
                       placeholder="Used in Simulator"
                       className="w-full px-3 py-2 border border-slate-200 rounded-md font-mono text-xs"
                     />

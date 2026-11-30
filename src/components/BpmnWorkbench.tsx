@@ -31,7 +31,7 @@ import {
   generatePrefixedId,
   getBpmnNodeIdPrefix,
 } from '../engine/idGenerator';
-import { validateJuelExpression } from '../engine/juel';
+import { normalizeBooleanKeywords, validateJuelExpression } from '../engine/juel';
 import { getObjectColorPreset } from '../engine/objectColors';
 import {
   buildRoundedOrthogonalPath,
@@ -5268,6 +5268,15 @@ export function BpmnWorkbench({
                         conditionExpression: e.target.value,
                       }))
                     }
+                    onBlur={(e) => {
+                      const normalized = normalizeBooleanKeywords(e.target.value);
+                      if (normalized !== (selectedEdge.conditionExpression || '')) {
+                        updateEdge(selectedEdge.id, (edge) => ({
+                          ...edge,
+                          conditionExpression: normalized,
+                        }));
+                      }
+                    }}
                     placeholder="${loanDecision.outcome == 'AUTO_APPROVE'}"
                     className="w-full px-2.5 py-2 text-xs font-mono border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />

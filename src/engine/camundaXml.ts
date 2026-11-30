@@ -31,6 +31,7 @@ import {
 } from '../types/model';
 import { mergeConsistencyRules } from './consistencyRules';
 import { ensureDecisionMinimumStructure } from './dmnDefaults';
+import { normalizeBooleanKeywords, normalizeDmnBooleanCell } from './juel';
 import { addVariableToSchema, deriveDatabaseTableData, flattenSchemaVariables, jsonSchemaToProcessSchema } from './schemaSync';
 
 export interface OperatonCompanionData {
@@ -1875,10 +1876,11 @@ export function importCamundaFiles(
 
       if (!dtEl) {
         const varEl = getDirectChildElements(decEl, 'variable')[0];
-        const exprText =
+        const rawExprText =
           decMeta?.expressionText ??
           (litEl ? getDirectChildElements(litEl, 'text')[0]?.textContent?.trim() : '') ??
           '';
+        const exprText = rawExprText ? normalizeBooleanKeywords(rawExprText) : '';
 
         const inputs: DmnInputColumn[] = (decMeta?.inputs || []).map((im, idx) => {
           const schemaPath = im.schemaPath;
@@ -1925,6 +1927,11 @@ export function importCamundaFiles(
                 })(),
               ];
 
+        const resolvedExprText =
+          outputs.length === 1 && outputs[0].typeRef === 'boolean'
+            ? normalizeDmnBooleanCell(exprText, 'boolean')
+            : exprText;
+
         decisions.push({
           id: decId,
           decisionKey: decKey,
@@ -1932,7 +1939,7 @@ export function importCamundaFiles(
           drdId: decMeta?.drdId || pos.drdId,
           decisionKind: litEl ? 'literalExpression' : decMeta?.decisionKind || 'decisionTable',
           expressionLanguage: litEl ? 'feel' : undefined,
-          expressionText: exprText,
+          expressionText: resolvedExprText,
           resultVariable: decMeta?.resultVariable,
           mapDecisionResult: decMeta?.mapDecisionResult || (litEl ? 'singleEntry' : 'singleResult'),
           historyTimeToLive: decTtl,
@@ -2020,7 +2027,7 @@ export function importCamundaFiles(
           const text = inEntries[i]
             ? getDirectChildElements(inEntries[i], 'text')[0]?.textContent?.trim() ?? '-'
             : '-';
-          inputEntries[col.id] = text || '-';
+          inputEntries[col.id] = normalizeDmnBooleanCell(text || '-', col.typeRef);
         });
 
         const outEntries = getDirectChildElements(ruleEl, 'outputEntry');
@@ -2028,7 +2035,7 @@ export function importCamundaFiles(
           const text = outEntries[i]
             ? getDirectChildElements(outEntries[i], 'text')[0]?.textContent?.trim() ?? ''
             : '';
-          outputEntries[col.id] = text;
+          outputEntries[col.id] = normalizeDmnBooleanCell(text, col.typeRef);
         });
 
         rules.push({
@@ -2515,7 +2522,11 @@ export function importCamundaFiles(
           for (const ext of extEls) {
             for (const inpParam of getElementsByLocalName(ext, 'inputParameter')) {
               const localName = inpParam.getAttribute('name') || 'input';
-              const expr = (inpParam.textContent || '').trim();
+              const rawExpr = (inpParam.textContent || '').trim();
+              const expr =
+                rawExpr.startsWith('${') || rawExpr.startsWith('#{')
+                  ? normalizeBooleanKeywords(rawExpr)
+                  : rawExpr;
               const path = expr.replace(/^\$\{/, '').replace(/\}$/, '').trim() || localName;
               ensureVar(path, 'string', 'process');
               inputMappings.push({
@@ -2529,7 +2540,11 @@ export function importCamundaFiles(
 
             for (const outParam of getElementsByLocalName(ext, 'outputParameter')) {
               const targetPath = outParam.getAttribute('name') || 'output';
-              const expr = (outParam.textContent || '').trim();
+              const rawExpr = (outParam.textContent || '').trim();
+              const expr =
+                rawExpr.startsWith('${') || rawExpr.startsWith('#{')
+                  ? normalizeBooleanKeywords(rawExpr)
+                  : rawExpr;
               const localName = expr.replace(/^\$\{/, '').replace(/\}$/, '').trim() || targetPath;
               ensureVar(targetPath, 'string', 'process');
               outputMappings.push({
@@ -2868,7 +2883,10 @@ export function importCamundaFiles(
         if (!sourceId || !targetId) continue;
 
         const condEl = getDirectChildElements(sf, 'conditionExpression')[0];
-        const conditionExpression = condEl?.textContent?.trim();
+        const rawConditionExpression = condEl?.textContent?.trim();
+        const conditionExpression = rawConditionExpression
+          ? normalizeBooleanKeywords(rawConditionExpression)
+          : undefined;
 
         if (conditionExpression) {
           const inner = conditionExpression.replace(/^\$\{/, '').replace(/\}$/, '');
