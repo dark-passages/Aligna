@@ -62,7 +62,7 @@ export function TopBar({
               hideHeaderLogo ? 'opacity-0' : 'opacity-100'
             }`}
           />
-          <span>Aligna</span>
+          <span>Aligna v0.9</span>
         </button>
 
         <span className="h-5 w-px bg-slate-200 shrink-0" aria-hidden="true" />
