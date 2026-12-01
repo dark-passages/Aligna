@@ -159,7 +159,7 @@ export function SchemaWorkbench({
     const newField: SchemaField = {
       id: makeId('fld'),
       name: `variable${idx}`,
-      friendlyName: `Variable ${idx}`,
+      friendlyName: '',
       type: 'string',
       sourceKind: 'process',
       required: true,
@@ -174,7 +174,7 @@ export function SchemaWorkbench({
     const child: SchemaField = {
       id: makeId('fld'),
       name: 'property',
-      friendlyName: 'Property',
+      friendlyName: '',
       type: 'string',
       sourceKind: 'process',
       required: true,

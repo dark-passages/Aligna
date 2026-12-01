@@ -500,6 +500,17 @@ export function exportBpmnXml(
       if (hostElId) attrs.push(`attachedToRef="${escapeXml(hostElId)}"`);
       if (node.cancelActivity === false) attrs.push('cancelActivity="false"');
     }
+    if (node.type === 'startEvent' && node.cancelActivity === false) {
+      attrs.push('isInterrupting="false"');
+    }
+    if (
+      (node.type === 'startEvent' ||
+        node.type === 'intermediateCatchEvent' ||
+        node.type === 'boundaryEvent') &&
+      node.eventDefinition === 'parallelMultiple'
+    ) {
+      attrs.push('parallelMultiple="true"');
+    }
 
     lines.push(`${indent}<${tag} ${attrs.join(' ')}>`);
 
@@ -626,7 +637,13 @@ export function exportBpmnXml(
     }
 
     const evDefTag = eventDefinitionXmlTag(node.eventDefinition);
-    if (evDefTag) {
+    if (
+      node.eventDefinition === 'multiple' ||
+      node.eventDefinition === 'parallelMultiple'
+    ) {
+      lines.push(`${indent}  <bpmn:messageEventDefinition id="EventDef_${escapeXml(node.elementId)}_1" />`);
+      lines.push(`${indent}  <bpmn:signalEventDefinition id="EventDef_${escapeXml(node.elementId)}_2" />`);
+    } else if (evDefTag) {
       if (node.eventDefinition === 'timer') {
         const timerVal = node.eventDetailText?.trim();
         const timerTag =
@@ -1393,16 +1410,21 @@ function sanitizeCamundaTypeRef(typeRef?: string | null): CamundaTypeRef {
 }
 
 function detectEventDefinition(el: Element): BpmnNode['eventDefinition'] {
-  if (getDirectChildElements(el, 'timerEventDefinition').length > 0) return 'timer';
-  if (getDirectChildElements(el, 'messageEventDefinition').length > 0) return 'message';
-  if (getDirectChildElements(el, 'signalEventDefinition').length > 0) return 'signal';
-  if (getDirectChildElements(el, 'errorEventDefinition').length > 0) return 'error';
-  if (getDirectChildElements(el, 'escalationEventDefinition').length > 0) return 'escalation';
-  if (getDirectChildElements(el, 'conditionalEventDefinition').length > 0) return 'conditional';
-  if (getDirectChildElements(el, 'terminateEventDefinition').length > 0) return 'terminate';
-  if (getDirectChildElements(el, 'linkEventDefinition').length > 0) return 'link';
-  if (getDirectChildElements(el, 'compensateEventDefinition').length > 0) return 'compensate';
-  if (getDirectChildElements(el, 'cancelEventDefinition').length > 0) return 'cancel';
+  const matched: BpmnNode['eventDefinition'][] = [];
+  if (getDirectChildElements(el, 'timerEventDefinition').length > 0) matched.push('timer');
+  if (getDirectChildElements(el, 'messageEventDefinition').length > 0) matched.push('message');
+  if (getDirectChildElements(el, 'signalEventDefinition').length > 0) matched.push('signal');
+  if (getDirectChildElements(el, 'errorEventDefinition').length > 0) matched.push('error');
+  if (getDirectChildElements(el, 'escalationEventDefinition').length > 0) matched.push('escalation');
+  if (getDirectChildElements(el, 'conditionalEventDefinition').length > 0) matched.push('conditional');
+  if (getDirectChildElements(el, 'terminateEventDefinition').length > 0) matched.push('terminate');
+  if (getDirectChildElements(el, 'linkEventDefinition').length > 0) matched.push('link');
+  if (getDirectChildElements(el, 'compensateEventDefinition').length > 0) matched.push('compensate');
+  if (getDirectChildElements(el, 'cancelEventDefinition').length > 0) matched.push('cancel');
+  if (matched.length >= 2) {
+    return el.getAttribute('parallelMultiple') === 'true' ? 'parallelMultiple' : 'multiple';
+  }
+  if (matched.length === 1) return matched[0];
   return 'none';
 }
 
@@ -2806,6 +2828,9 @@ export function importCamundaFiles(
             cancelActivity:
               resolvedType === 'boundaryEvent'
                 ? el.getAttribute('cancelActivity') !== 'false'
+                : resolvedType === 'startEvent' &&
+                  el.getAttribute('isInterrupting') === 'false'
+                ? false
                 : undefined,
             decisionRef,
             decisionRefBinding: getCamundaAttr(el, 'decisionRefBinding') as VersionedBindingKind | undefined,

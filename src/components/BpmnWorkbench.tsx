@@ -80,6 +80,7 @@ import {
   VariableMapping,
 } from '../types/model';
 import { CanvasMinimap, MinimapEdge, MinimapItem } from './CanvasMinimap';
+import { DecisionRefPicker } from './DecisionRefPicker';
 import { ObjectColorPickerButton } from './ObjectColorPicker';
 import { ObjectDiagnosticsPanel } from './ObjectDiagnosticsPanel';
 import {
@@ -142,17 +143,91 @@ const HIT_POLICIES: DmnHitPolicy[] = [
 
 const EVENT_DEFINITION_OPTIONS: { value: BpmnEventDefinition; label: string }[] = [
   { value: 'none', label: 'None' },
-  { value: 'timer', label: 'Timer' },
   { value: 'message', label: 'Message' },
-  { value: 'signal', label: 'Signal' },
+  { value: 'timer', label: 'Timer' },
   { value: 'error', label: 'Error' },
+  { value: 'signal', label: 'Signal' },
   { value: 'escalation', label: 'Escalation' },
   { value: 'conditional', label: 'Conditional' },
-  { value: 'terminate', label: 'Terminate' },
   { value: 'link', label: 'Link' },
   { value: 'compensate', label: 'Compensate' },
   { value: 'cancel', label: 'Cancel' },
+  { value: 'terminate', label: 'Terminate' },
+  { value: 'multiple', label: 'Multiple' },
+  { value: 'parallelMultiple', label: 'Parallel Multiple' },
 ];
+
+type BpmnEventNodeType =
+  | 'startEvent'
+  | 'intermediateCatchEvent'
+  | 'intermediateThrowEvent'
+  | 'boundaryEvent'
+  | 'endEvent';
+
+const ALLOWED_EVENT_DEFINITIONS_BY_TYPE: Record<BpmnEventNodeType, BpmnEventDefinition[]> = {
+  startEvent: [
+    'none',
+    'message',
+    'timer',
+    'conditional',
+    'signal',
+    'error',
+    'escalation',
+    'compensate',
+    'multiple',
+    'parallelMultiple',
+  ],
+  intermediateCatchEvent: [
+    'timer',
+    'message',
+    'conditional',
+    'signal',
+    'link',
+    'multiple',
+    'parallelMultiple',
+  ],
+  intermediateThrowEvent: [
+    'none',
+    'message',
+    'escalation',
+    'compensate',
+    'link',
+    'signal',
+    'multiple',
+  ],
+  boundaryEvent: [
+    'timer',
+    'message',
+    'escalation',
+    'conditional',
+    'error',
+    'cancel',
+    'compensate',
+    'signal',
+    'multiple',
+    'parallelMultiple',
+  ],
+  endEvent: [
+    'none',
+    'message',
+    'escalation',
+    'error',
+    'cancel',
+    'compensate',
+    'signal',
+    'terminate',
+    'multiple',
+  ],
+};
+
+function getDefaultEventDefinitionForType(
+  nodeType: BpmnEventNodeType
+): BpmnEventDefinition {
+  if (nodeType === 'intermediateCatchEvent' || nodeType === 'boundaryEvent') {
+    return 'timer';
+  }
+  return 'none';
+}
 
 const GATEWAY_TYPE_OPTIONS: { value: BpmnNodeType; label: string }[] = [
   { value: 'exclusiveGateway', label: 'Exclusive Gateway (XOR)' },
@@ -162,7 +237,7 @@ const GATEWAY_TYPE_OPTIONS: { value: BpmnNodeType; label: string }[] = [
   { value: 'complexGateway', label: 'Complex Gateway' },
 ];
 
-const EVENT_TYPE_OPTIONS: { value: BpmnNodeType; label: string }[] = [
+const EVENT_TYPE_OPTIONS: { value: BpmnEventNodeType; label: string }[] = [
   { value: 'startEvent', label: 'Start Event' },
   { value: 'intermediateCatchEvent', label: 'Intermediate Catch Event' },
   { value: 'intermediateThrowEvent', label: 'Intermediate Throw Event' },
@@ -489,7 +564,7 @@ function renderEventInnerGlyph(
         </g>
       );
     case 'terminate':
-      return <circle cx={cx} cy={cy} r={9} fill="#0f172a" />;
+      return <circle cx={cx} cy={cy} r={9.5} fill="#0f172a" />;
     case 'link':
       return (
         <path
@@ -497,22 +572,44 @@ function renderEventInnerGlyph(
           fill={fill}
           stroke="#0f172a"
           strokeWidth={1.2}
+          strokeLinejoin="round"
         />
       );
     case 'compensate':
       return (
-        <g fill={fill} stroke="#0f172a" strokeWidth={1.2}>
-          <polygon points={`${cx - 1},${cy - 5} ${cx - 7},${cy} ${cx - 1},${cy + 5}`} />
-          <polygon points={`${cx + 6},${cy - 5} ${cx},${cy} ${cx + 6},${cy + 5}`} />
+        <g fill={fill} stroke="#0f172a" strokeWidth={1.25} strokeLinejoin="round">
+          <polygon points={`${cx - 0.5},${cy - 5} ${cx - 7.5},${cy} ${cx - 0.5},${cy + 5}`} />
+          <polygon points={`${cx + 6.5},${cy - 5} ${cx - 0.5},${cy} ${cx + 6.5},${cy + 5}`} />
         </g>
       );
     case 'cancel':
       return (
-        <path
-          d={`M ${cx - 5} ${cy - 5} L ${cx + 5} ${cy + 5} M ${cx + 5} ${cy - 5} L ${cx - 5} ${cy + 5}`}
+        <polygon
+          points={`${cx - 6},${cy - 4.2} ${cx - 4.2},${cy - 6} ${cx},${cy - 1.8} ${cx + 4.2},${cy - 6} ${cx + 6},${cy - 4.2} ${cx + 1.8},${cy} ${cx + 6},${cy + 4.2} ${cx + 4.2},${cy + 6} ${cx},${cy + 1.8} ${cx - 4.2},${cy + 6} ${cx - 6},${cy + 4.2} ${cx - 1.8},${cy}`}
+          fill={fill}
           stroke="#0f172a"
-          strokeWidth={2}
-          strokeLinecap="round"
+          strokeWidth={1.2}
+          strokeLinejoin="round"
+        />
+      );
+    case 'multiple':
+      return (
+        <polygon
+          points={`${cx},${cy - 7} ${cx + 6.7},${cy - 2.1} ${cx + 4.1},${cy + 5.7} ${cx - 4.1},${cy + 5.7} ${cx - 6.7},${cy - 2.1}`}
+          fill={fill}
+          stroke="#0f172a"
+          strokeWidth={1.3}
+          strokeLinejoin="round"
+        />
+      );
+    case 'parallelMultiple':
+      return (
+        <polygon
+          points={`${cx - 2},${cy - 7} ${cx + 2},${cy - 7} ${cx + 2},${cy - 2} ${cx + 7},${cy - 2} ${cx + 7},${cy + 2} ${cx + 2},${cy + 2} ${cx + 2},${cy + 7} ${cx - 2},${cy + 7} ${cx - 2},${cy + 2} ${cx - 7},${cy + 2} ${cx - 7},${cy - 2} ${cx - 2},${cy - 2}`}
+          fill={fill}
+          stroke="#0f172a"
+          strokeWidth={1.2}
+          strokeLinejoin="round"
         />
       );
     default:
@@ -546,6 +643,7 @@ export function BpmnWorkbench({
 }: BpmnWorkbenchProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const nodeAnnotationInputRef = useRef<HTMLTextAreaElement>(null);
   const didDragRef = useRef(false);
   const autoIdSessionRef = useRef<string | null>(null);
   const focusBaselineRef = useRef<Record<string, string>>({});
@@ -553,9 +651,14 @@ export function BpmnWorkbench({
   const pendingDropPosRef = useRef<{ x: number; y: number } | null>(null);
   const [connectSourceId, setConnectSourceId] = useState<string | null>(null);
   const [isConnectMode, setIsConnectMode] = useState(false);
-  const [editingAnnotationNodeId, setEditingAnnotationNodeId] = useState<string | null>(null);
   const [taskCreationKind, setTaskCreationKind] = useState<DmnDecisionKind | null>(null);
   const [dropHintLabel, setDropHintLabel] = useState<string | null>(null);
+
+  const focusNodeAnnotationField = () => {
+    requestAnimationFrame(() => {
+      nodeAnnotationInputRef.current?.focus();
+    });
+  };
   const [dragging, setDragging] = useState<{
     nodeId: string;
     offsetX: number;
@@ -2124,11 +2227,11 @@ export function BpmnWorkbench({
           <button
             type="button"
             onClick={handleReorganiseLayout}
-            title="Reorganise BPMN drawing: align shapes, minimize crossings, remove overlaps & route lines around objects"
+            title="Reorganise BPMN layout: place branches & return flows below the main flow, align shapes, minimize crossings & avoid overlaps"
             className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 border border-slate-200 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <LayoutGrid className="w-3.5 h-3.5" />
-            <span>Reorganise</span>
+            <span>Reorganise Layout</span>
           </button>
           <div className="flex items-center border border-slate-200 rounded-md overflow-hidden bg-slate-50">
             <button
@@ -2247,7 +2350,14 @@ export function BpmnWorkbench({
             ref={scrollContainerRef}
             className="flex-1 relative canvas-dot-grid overflow-auto"
             onDragOver={handleCanvasDragOver}
-            onDragLeave={() => setDropHintLabel(null)}
+            onDragLeave={(e) => {
+              if (
+                !e.relatedTarget ||
+                !e.currentTarget.contains(e.relatedTarget as Node)
+              ) {
+                setDropHintLabel(null);
+              }
+            }}
             onDrop={handleCanvasDrop}
             onClick={() => {
               if (didDragRef.current) {
@@ -2255,7 +2365,6 @@ export function BpmnWorkbench({
                 return;
               }
               onSelectElement(null);
-              setEditingAnnotationNodeId(null);
               setIsConnectMode(false);
               setConnectSourceId(null);
             }}
@@ -2926,7 +3035,8 @@ export function BpmnWorkbench({
                       node.type === 'intermediateThrowEvent' ||
                       node.type === 'boundaryEvent';
                     const isNonInterrupting =
-                      node.type === 'boundaryEvent' && node.cancelActivity === false;
+                      (node.type === 'boundaryEvent' || node.type === 'startEvent') &&
+                      node.cancelActivity === false;
                     const isFilledEventGlyph =
                       node.type === 'endEvent' || node.type === 'intermediateThrowEvent';
 
@@ -3902,7 +4012,7 @@ export function BpmnWorkbench({
                           e.stopPropagation();
                           if (didDragRef.current) return;
                           onSelectElement(node.id);
-                          setEditingAnnotationNodeId(node.id);
+                          focusNodeAnnotationField();
                         }}
                         className="cursor-move"
                       >
@@ -3946,7 +4056,6 @@ export function BpmnWorkbench({
                   const menuTop = Math.max(8, selectedNode.y);
                   const isConnectingFromHere =
                     isConnectMode && connectSourceId === selectedNode.id;
-                  const isEditingAnn = editingAnnotationNodeId === selectedNode.id;
                   return (
                     <div
                       style={{ left: menuLeft, top: menuTop }}
@@ -3959,10 +4068,7 @@ export function BpmnWorkbench({
                             type="button"
                             title="Open subprocess"
                             aria-label="Open subprocess"
-                            onClick={() => {
-                              setEditingAnnotationNodeId(null);
-                              onChangeActiveSubProcessId(selectedNode.id);
-                            }}
+                            onClick={() => onChangeActiveSubProcessId(selectedNode.id)}
                             className="px-2 py-1 rounded text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
                           >
                             <FolderOpen className="w-3.5 h-3.5" />
@@ -3992,15 +4098,11 @@ export function BpmnWorkbench({
                         </button>
                         <button
                           type="button"
-                          title="Add or edit annotation"
-                          aria-label="Add or edit annotation"
-                          onClick={() =>
-                            setEditingAnnotationNodeId((prev) =>
-                              prev === selectedNode.id ? null : selectedNode.id
-                            )
-                          }
+                          title="Edit annotation in properties panel"
+                          aria-label="Edit annotation in properties panel"
+                          onClick={focusNodeAnnotationField}
                           className={`p-1.5 rounded transition-colors cursor-pointer ${
-                            isEditingAnn || selectedNode.annotation
+                            selectedNode.annotation
                               ? 'bg-amber-50 text-amber-700 hover:bg-amber-100'
                               : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
                           }`}
@@ -4020,60 +4122,12 @@ export function BpmnWorkbench({
                           type="button"
                           title="Delete symbol"
                           aria-label="Delete symbol"
-                          onClick={() => {
-                            setEditingAnnotationNodeId(null);
-                            deleteSelected();
-                          }}
+                          onClick={deleteSelected}
                           className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
-
-                      {isEditingAnn && (
-                        <div className="w-56 bg-white border border-slate-200 rounded-md shadow-lg p-2.5 space-y-2">
-                          <label className="block text-[11px] font-medium text-slate-700">
-                            Symbol Annotation
-                          </label>
-                          <textarea
-                            rows={2}
-                            value={selectedNode.annotation || ''}
-                            onChange={(e) =>
-                              updateNode(selectedNode.id, (n) => ({
-                                ...n,
-                                annotation: e.target.value,
-                              }))
-                            }
-                            placeholder="Add workflow note..."
-                            className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
-                            autoFocus
-                          />
-                          <div className="flex items-center justify-end gap-1.5">
-                            {selectedNode.annotation && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  updateNode(selectedNode.id, (n) => ({
-                                    ...n,
-                                    annotation: undefined,
-                                  }));
-                                  setEditingAnnotationNodeId(null);
-                                }}
-                                className="px-2 py-1 text-[11px] text-red-600 hover:bg-red-50 rounded cursor-pointer"
-                              >
-                                Clear
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setEditingAnnotationNodeId(null)}
-                              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
-                            >
-                              Done
-                            </button>
-                          </div>
-                        </div>
-                      )}
                     </div>
                   );
                 })()}
@@ -4127,10 +4181,7 @@ export function BpmnWorkbench({
                         type="button"
                         title="Delete connection"
                         aria-label="Delete connection"
-                        onClick={() => {
-                          setEditingAnnotationNodeId(null);
-                          deleteSelected();
-                        }}
+                        onClick={deleteSelected}
                         className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -4601,21 +4652,39 @@ export function BpmnWorkbench({
                     <select
                       value={selectedNode.type}
                       onChange={(e) => {
-                        const nextType = e.target.value as BpmnNodeType;
-                        updateNode(selectedNode.id, (n) => ({
-                          ...n,
-                          type: nextType,
-                          cancelActivity:
-                            nextType === 'boundaryEvent'
-                              ? n.cancelActivity ?? true
-                              : undefined,
-                          eventDefinition:
-                            (nextType === 'intermediateCatchEvent' ||
-                              nextType === 'boundaryEvent') &&
-                            (!n.eventDefinition || n.eventDefinition === 'none')
-                              ? 'timer'
-                              : n.eventDefinition,
-                        }));
+                        const nextType = e.target.value as BpmnEventNodeType;
+                        const defBox = defaultBpmnNodeSize(nextType);
+                        updateNode(selectedNode.id, (n) => {
+                          const allowedDefs =
+                            ALLOWED_EVENT_DEFINITIONS_BY_TYPE[nextType];
+                          const currentDef = n.eventDefinition || 'none';
+                          const nextDef = allowedDefs.includes(currentDef)
+                            ? currentDef
+                            : getDefaultEventDefinitionForType(nextType);
+                          return {
+                            ...n,
+                            type: nextType,
+                            width: defBox.w,
+                            height: defBox.h,
+                            eventDefinition: nextDef,
+                            cancelActivity:
+                              nextType === 'boundaryEvent'
+                                ? n.cancelActivity ?? true
+                                : nextType === 'startEvent' &&
+                                  nextDef !== 'none' &&
+                                  n.cancelActivity === false
+                                ? false
+                                : undefined,
+                            attachedToNodeId:
+                              nextType === 'boundaryEvent'
+                                ? n.attachedToNodeId
+                                : undefined,
+                            attachedToElementId:
+                              nextType === 'boundaryEvent'
+                                ? n.attachedToElementId
+                                : undefined,
+                          };
+                        });
                       }}
                       className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
                     >
@@ -4817,6 +4886,40 @@ export function BpmnWorkbench({
                     </button>
                   </div>
                 </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] font-medium text-slate-700">
+                      Annotation
+                    </label>
+                    {selectedNode.annotation && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateNode(selectedNode.id, (n) => ({
+                            ...n,
+                            annotation: undefined,
+                          }))
+                        }
+                        className="text-[10px] text-slate-400 hover:text-red-600 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    ref={nodeAnnotationInputRef}
+                    rows={2}
+                    value={selectedNode.annotation || ''}
+                    onChange={(e) =>
+                      updateNode(selectedNode.id, (n) => ({
+                        ...n,
+                        annotation: e.target.value,
+                      }))
+                    }
+                    placeholder="Add workflow note displayed next to element..."
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
               </div>
 
               {/* Business Rule Task / Expression Task Binding & Aligned DRD Properties */}
@@ -4854,10 +4957,16 @@ export function BpmnWorkbench({
                         <label className="block text-[11px] font-medium text-slate-700 mb-1">
                           decisionRef ({isExpr ? 'FEEL Expression' : 'DMN Table'})
                         </label>
-                        <select
+                        <DecisionRefPicker
                           value={selectedNode.decisionRef || ''}
-                          onChange={(e) => {
-                            const nextRef = e.target.value;
+                          decisions={dmnModel.decisions}
+                          drds={ensureDmnDrds(dmnModel).drds}
+                          placeholder={
+                            isExpr
+                              ? 'Select FEEL Expression...'
+                              : 'Select DMN Decision Table...'
+                          }
+                          onSelect={(nextRef) => {
                             const updated = autoMapBusinessRuleTask(
                               {
                                 ...selectedNode,
@@ -4868,18 +4977,7 @@ export function BpmnWorkbench({
                             );
                             updateNode(selectedNode.id, () => updated);
                           }}
-                          className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
-                        >
-                          <option value="">
-                            {isExpr ? 'Select FEEL Expression...' : 'Select DMN Decision Table...'}
-                          </option>
-                          {dmnModel.decisions.map((d) => (
-                            <option key={d.id} value={d.decisionKey}>
-                              {d.decisionKind === 'literalExpression' ? '{} ' : ''}
-                              {d.name} ({d.decisionKey})
-                            </option>
-                          ))}
-                        </select>
+                        />
                       </div>
 
                       {linkedDec && (
@@ -4923,7 +5021,7 @@ export function BpmnWorkbench({
 
                       {linkedDec && (
                         <p className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
-                          Inputs &amp; outputs automatically synchronized with linked DRD.
+                          Inputs &amp; outputs.
                         </p>
                       )}
 
@@ -5210,77 +5308,164 @@ export function BpmnWorkbench({
               )}
 
               {/* Event Definition Fields */}
-              {isEventType(selectedNode.type) && (
-                <div className="pt-3 border-t border-slate-200 space-y-2.5">
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Event Trigger Definition
-                    </label>
-                    <select
-                      value={selectedNode.eventDefinition || 'none'}
-                      onChange={(e) =>
-                        updateNode(selectedNode.id, (n) => ({
-                          ...n,
-                          eventDefinition: e.target.value as BpmnEventDefinition,
-                        }))
-                      }
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
-                    >
-                      {EVENT_DEFINITION_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  {selectedNode.type === 'boundaryEvent' && (
-                    <>
-                      <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={selectedNode.cancelActivity !== false}
-                          onChange={(e) =>
-                            updateNode(selectedNode.id, (n) => ({
-                              ...n,
-                              cancelActivity: e.target.checked,
-                            }))
-                          }
-                          className="rounded border-slate-300 text-blue-600"
-                        />
-                        <span>Interrupting Boundary Event (cancelActivity)</span>
-                      </label>
-                      {selectedNode.attachedToNodeId && (
-                        <p className="text-[11px] text-slate-500">
-                          Attached to:{' '}
-                          <span className="font-medium text-slate-800">
-                            {process.nodes.find((n) => n.id === selectedNode.attachedToNodeId)
-                              ?.name || selectedNode.attachedToNodeId}
-                          </span>
-                        </p>
-                      )}
-                    </>
-                  )}
-                  {selectedNode.eventDefinition && selectedNode.eventDefinition !== 'none' && (
+              {isEventType(selectedNode.type) && (() => {
+                const evType = selectedNode.type as BpmnEventNodeType;
+                const allowedDefs = ALLOWED_EVENT_DEFINITIONS_BY_TYPE[evType];
+                const allowedOptions = EVENT_DEFINITION_OPTIONS.filter((opt) =>
+                  allowedDefs.includes(opt.value)
+                );
+                const attachableHosts = visibleNodes.filter(
+                  (n) =>
+                    n.id !== selectedNode.id &&
+                    !isEventType(n.type) &&
+                    !isGatewayType(n.type) &&
+                    !isArtifactType(n.type)
+                );
+                const detailPlaceholder =
+                  selectedNode.eventDefinition === 'timer'
+                    ? 'e.g. PT15M or R3/PT10M'
+                    : selectedNode.eventDefinition === 'message'
+                    ? 'e.g. Msg_PaymentReceived'
+                    : selectedNode.eventDefinition === 'error'
+                    ? 'e.g. ERR_VALIDATION'
+                    : selectedNode.eventDefinition === 'signal'
+                    ? 'e.g. Signal_Ready'
+                    : selectedNode.eventDefinition === 'escalation'
+                    ? 'e.g. ESC_SLA_BREACH'
+                    : selectedNode.eventDefinition === 'conditional'
+                    ? 'e.g. ${amount > 1000}'
+                    : 'e.g. Link_Step2';
+
+                return (
+                  <div className="pt-3 border-t border-slate-200 space-y-2.5">
                     <div>
                       <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                        Event Expression / Ref
+                        Event Trigger Definition
                       </label>
-                      <input
-                        type="text"
-                        value={selectedNode.eventDetailText || ''}
-                        onChange={(e) =>
+                      <select
+                        value={
+                          allowedDefs.includes(selectedNode.eventDefinition || 'none')
+                            ? selectedNode.eventDefinition || 'none'
+                            : getDefaultEventDefinitionForType(evType)
+                        }
+                        onChange={(e) => {
+                          const nextDef = e.target.value as BpmnEventDefinition;
                           updateNode(selectedNode.id, (n) => ({
                             ...n,
-                            eventDetailText: e.target.value,
-                          }))
-                        }
-                        placeholder="e.g. PT15M or Signal_Ready"
-                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
-                      />
+                            eventDefinition: nextDef,
+                            cancelActivity:
+                              n.type === 'startEvent' && nextDef === 'none'
+                                ? undefined
+                                : n.cancelActivity,
+                          }));
+                        }}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+                      >
+                        {allowedOptions.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
                     </div>
-                  )}
-                </div>
-              )}
+                    {selectedNode.type === 'startEvent' &&
+                      selectedNode.eventDefinition &&
+                      selectedNode.eventDefinition !== 'none' && (
+                        <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={selectedNode.cancelActivity !== false}
+                            onChange={(e) =>
+                              updateNode(selectedNode.id, (n) => ({
+                                ...n,
+                                cancelActivity: e.target.checked ? undefined : false,
+                              }))
+                            }
+                            className="rounded border-slate-300 text-blue-600"
+                          />
+                          <span>Interrupting Start Event (isInterrupting)</span>
+                        </label>
+                      )}
+                    {selectedNode.type === 'boundaryEvent' && (
+                      <>
+                        <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={selectedNode.cancelActivity !== false}
+                            onChange={(e) =>
+                              updateNode(selectedNode.id, (n) => ({
+                                ...n,
+                                cancelActivity: e.target.checked,
+                              }))
+                            }
+                            className="rounded border-slate-300 text-blue-600"
+                          />
+                          <span>Interrupting Boundary Event (cancelActivity)</span>
+                        </label>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Attached Host Activity
+                          </label>
+                          <select
+                            value={selectedNode.attachedToNodeId || ''}
+                            onChange={(e) => {
+                              const hostId = e.target.value;
+                              const host = attachableHosts.find((h) => h.id === hostId);
+                              updateNode(selectedNode.id, (n) => {
+                                if (!host) {
+                                  return {
+                                    ...n,
+                                    attachedToNodeId: undefined,
+                                    attachedToElementId: undefined,
+                                  };
+                                }
+                                const hBox = getNodeBox(host);
+                                const bBox = getNodeBox(n);
+                                return {
+                                  ...n,
+                                  attachedToNodeId: host.id,
+                                  attachedToElementId: host.elementId,
+                                  x: Math.round(host.x + hBox.w * 0.72 - bBox.w / 2),
+                                  y: Math.round(host.y + hBox.h - bBox.h / 2),
+                                };
+                              });
+                            }}
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+                          >
+                            <option value="">(Unattached Boundary Event)</option>
+                            {attachableHosts.map((h) => (
+                              <option key={h.id} value={h.id}>
+                                {h.name || h.elementId} ({h.type})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </>
+                    )}
+                    {selectedNode.eventDefinition &&
+                      selectedNode.eventDefinition !== 'none' &&
+                      selectedNode.eventDefinition !== 'terminate' && (
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Event Expression / Ref
+                          </label>
+                          <input
+                            type="text"
+                            value={selectedNode.eventDetailText || ''}
+                            onChange={(e) =>
+                              updateNode(selectedNode.id, (n) => ({
+                                ...n,
+                                eventDetailText: e.target.value,
+                              }))
+                            }
+                            placeholder={detailPlaceholder}
+                            className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                          />
+                        </div>
+                      )}
+                  </div>
+                );
+              })()}
 
               {/* Production Execution, Versioning, Routing, Async, Multi-Instance & Listeners */}
               <NodeProductionSection

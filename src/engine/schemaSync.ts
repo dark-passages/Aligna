@@ -75,8 +75,12 @@ export function flattenSchemaVariables(
       const path = prefix ? `${prefix}.${field.name.trim()}` : field.name.trim();
       const sourceKind = prefix && inheritedSourceKind ? inheritedSourceKind : field.sourceKind;
       const sourceLabel = prefix && inheritedLabel ? inheritedLabel : getSourceLabel(field);
-      const ownFriendly = field.friendlyName?.trim() || humanizeVariableName(field.name);
-      const friendlyName = parentFriendly ? `${parentFriendly} · ${ownFriendly}` : ownFriendly;
+      const ownFriendly = field.friendlyName?.trim() || '';
+      const friendlyName = ownFriendly
+        ? parentFriendly
+          ? `${parentFriendly} · ${ownFriendly}`
+          : ownFriendly
+        : '';
 
       seenPaths.add(path);
       if (field.sourceKind === 'database' && field.sourceRef) {
@@ -142,7 +146,7 @@ export function flattenSchemaVariables(
       const syntheticField: SchemaField = {
         id: `dbcol_${col.id}`,
         name: colName,
-        friendlyName: humanizeVariableName(colName),
+        friendlyName: '',
         type: col.type,
         sourceKind: 'database',
         sourceRef: db.id,
@@ -156,7 +160,7 @@ export function flattenSchemaVariables(
 
       result.push({
         path,
-        friendlyName: `${db.name || tableKey} · ${humanizeVariableName(colName)}`,
+        friendlyName: '',
         field: syntheticField,
         type: col.type,
         camundaType: toCamundaTypeRef(col.type),
@@ -564,9 +568,7 @@ function jsonSchemaPropToField(
     id,
     name,
     friendlyName:
-      typeof node.title === 'string'
-        ? node.title
-        : existing?.friendlyName || humanizeVariableName(name),
+      typeof node.title === 'string' ? node.title : existing?.friendlyName || '',
     type,
     sourceKind,
     sourceRef: typeof node['x-source-ref'] === 'string' ? node['x-source-ref'] : existing?.sourceRef,
@@ -650,7 +652,7 @@ export function addVariableToSchema(
       const leaf: SchemaField = {
         id: existingIdx >= 0 ? fields[existingIdx].id : makeFieldId(),
         name: key,
-        friendlyName: config.friendlyName?.trim() || humanizeVariableName(key),
+        friendlyName: config.friendlyName?.trim() || '',
         type: config.type,
         sourceKind: config.sourceKind,
         sourceRef: config.sourceRef,
@@ -683,7 +685,7 @@ export function addVariableToSchema(
     const parentObj: SchemaField = {
       id: makeFieldId(),
       name: key,
-      friendlyName: humanizeVariableName(key),
+      friendlyName: '',
       type: 'object',
       sourceKind: config.sourceKind,
       sourceRef: config.sourceRef,
@@ -771,7 +773,7 @@ export function syncDecisionOutputObject(
     const childField: SchemaField = {
       id: matchChild?.id || `fld_out_${out.id}`,
       name: childKey,
-      friendlyName: out.label?.trim() || matchChild?.friendlyName || humanizeVariableName(childKey),
+      friendlyName: matchChild?.friendlyName || '',
       type: resolvedType,
       sourceKind: 'dmnOutput',
       sourceRef: decision.id,
@@ -803,9 +805,7 @@ export function syncDecisionOutputObject(
   const nextObj: SchemaField = {
     id: existingObj?.id || `fld_out_${decision.id}`,
     name: objectName,
-    friendlyName:
-      existingObj?.friendlyName ||
-      `${decision.name || decision.decisionKey} Output`,
+    friendlyName: existingObj?.friendlyName || '',
     type: 'object',
     sourceKind: 'dmnOutput',
     sourceRef: decision.id,

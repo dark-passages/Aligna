@@ -537,7 +537,7 @@ export function SimulatorWorkbench({
                         {v.sourceKind === 'database' && (
                           <Database className="w-3 h-3 text-slate-400 shrink-0" />
                         )}
-                        <span className="truncate">{v.friendlyName}</span>
+                        <span className="truncate">{v.friendlyName || v.path}</span>
                       </span>
                       <span className="text-slate-400 shrink-0">{v.type}</span>
                     </div>

@@ -51,6 +51,16 @@ function isArtifactNode(type: BpmnNodeType): boolean {
   return type === 'dataObjectReference' || type === 'dataStoreReference';
 }
 
+function isEventTypeForLabelPad(type: BpmnNodeType): boolean {
+  return (
+    type === 'startEvent' ||
+    type === 'endEvent' ||
+    type === 'intermediateCatchEvent' ||
+    type === 'intermediateThrowEvent' ||
+    type === 'boundaryEvent'
+  );
+}
+
 function getBox(node: BpmnNode): { w: number; h: number } {
   const def = defaultBpmnNodeSize(node.type);
   return {
@@ -563,6 +573,47 @@ function layoutFlatScope(
     return a.y - b.y;
   });
 
+  // Build directed edge lookup between effective flow nodes for semantic branch priority
+  const edgesBetween = new Map<string, BpmnEdge[]>();
+  for (const edge of scopeEdges) {
+    const s = boundaryHost.get(edge.sourceId) || edge.sourceId;
+    const t = boundaryHost.get(edge.targetId) || edge.targetId;
+    if (!flowNodeIds.has(s) || !flowNodeIds.has(t) || s === t) continue;
+    const key = `${s}->${t}`;
+    const list = edgesBetween.get(key) || [];
+    list.push(edge);
+    edgesBetween.set(key, list);
+  }
+
+  const getEdgeBranchSemantics = (u: string, v: string): number => {
+    const edges = edgesBetween.get(`${u}->${v}`) || [];
+    if (edges.length === 0) return 0;
+    let best = Infinity;
+    for (const edge of edges) {
+      const fromBoundary = boundaryHost.has(edge.sourceId);
+      const lbl = (edge.name || '').trim().toLowerCase();
+      let score = 0;
+      if (fromBoundary) score += 2000;
+      if (
+        /^(no|nee|false|reject|rejected|deny|denied|fail|failed|error|cancel|cancelled|timeout|invalid|retry|loop|back|escalate|escalation)$/.test(
+          lbl
+        )
+      ) {
+        score += 1000;
+      } else if (
+        /^(yes|ja|ok|true|approve|approved|accept|accepted|valid|pass|passed|success|continue|main|normal)$/.test(
+          lbl
+        )
+      ) {
+        score -= 1000;
+      } else if (edge.isDefault) {
+        score -= 300;
+      }
+      best = Math.min(best, score);
+    }
+    return Number.isFinite(best) ? best : 0;
+  };
+
   // DFS cycle-breaking to get forward DAG edges (dagOut / dagIn)
   const dagOut = new Map<string, string[]>();
   const dagIn = new Map<string, string[]>();
@@ -576,6 +627,9 @@ function layoutFlatScope(
   const dfs = (u: string) => {
     color.set(u, 1);
     const neighbors = Array.from(rawOut.get(u) || []).sort((a, b) => {
+      const sa = getEdgeBranchSemantics(u, a);
+      const sb = getEdgeBranchSemantics(u, b);
+      if (sa !== sb) return sa - sb;
       const na = nodeById.get(a)!;
       const nb = nodeById.get(b)!;
       if (Math.abs(na.y - nb.y) > 12) return na.y - nb.y;
@@ -596,6 +650,41 @@ function layoutFlatScope(
 
   for (const fn of sortedFlow) {
     if ((color.get(fn.id) || 0) === 0) dfs(fn.id);
+  }
+
+  // Compute longest downstream path distance so primary main-trunk continuation stays horizontal
+  const sinkDist = new Map<string, number>();
+  const computeSinkDist = (u: string, visiting = new Set<string>()): number => {
+    if (sinkDist.has(u)) return sinkDist.get(u)!;
+    if (visiting.has(u)) return 0;
+    visiting.add(u);
+    const outs = dagOut.get(u) || [];
+    let best = nodeById.get(u)?.type === 'endEvent' ? 2 : 0;
+    for (const v of outs) {
+      best = Math.max(best, 1 + computeSinkDist(v, visiting));
+    }
+    visiting.delete(u);
+    sinkDist.set(u, best);
+    return best;
+  };
+  for (const fn of flowNodes) computeSinkDist(fn.id);
+
+  // Sort every node's dagOut list by (semantic branch priority, longest path)
+  // Rank 0 = main horizontal continuation; rank 1+ = exclusive/parallel/boundary branches below
+  for (const fn of flowNodes) {
+    const outs = dagOut.get(fn.id) || [];
+    outs.sort((a, b) => {
+      const sa = getEdgeBranchSemantics(fn.id, a);
+      const sb = getEdgeBranchSemantics(fn.id, b);
+      if (sa !== sb) return sa - sb;
+      const da = sinkDist.get(a) || 0;
+      const db = sinkDist.get(b) || 0;
+      if (da !== db) return db - da;
+      const na = nodeById.get(a)!;
+      const nb = nodeById.get(b)!;
+      if (Math.abs(na.y - nb.y) > 12) return na.y - nb.y;
+      return na.x - nb.x;
+    });
   }
 
   // Assign layers via Kahn topological longest path
@@ -690,9 +779,14 @@ function layoutFlatScope(
         if (parents.length === 0) {
           bary.set(id, idx);
         } else {
-          const avg =
-            parents.reduce((s, p) => s + prevOrder.get(p)!, 0) / parents.length;
-          bary.set(id, avg + (nodeById.get(id)!.y || 0) * 0.0001);
+          // Bias multi-parent joins toward the earliest (topmost/main) parent & keep branch rank ordering
+          let minParentWeighted = Infinity;
+          for (const p of parents) {
+            const sibIdx = Math.max(0, (dagOut.get(p) || []).indexOf(id));
+            const candidate = prevOrder.get(p)! + sibIdx * 0.35;
+            if (candidate < minParentWeighted) minParentWeighted = candidate;
+          }
+          bary.set(id, minParentWeighted + (nodeById.get(id)!.y || 0) * 0.0001);
         }
       });
       cur.sort((a, b) => {
@@ -716,9 +810,10 @@ function layoutFlatScope(
         if (children.length === 0) {
           bary.set(id, idx);
         } else {
+          const minChild = Math.min(...children.map((c) => nextOrder.get(c)!));
           const avg =
             children.reduce((s, c) => s + nextOrder.get(c)!, 0) / children.length;
-          bary.set(id, avg + (nodeById.get(id)!.y || 0) * 0.0001);
+          bary.set(id, minChild * 0.7 + avg * 0.3 + (nodeById.get(id)!.y || 0) * 0.0001);
         }
       });
       cur.sort((a, b) => {
@@ -928,60 +1023,81 @@ function layoutFlatScope(
       occupiedPerLayer.set(L, new Set());
     }
 
-    const claimNearestFreeRow = (L: number, desired: number): number => {
+    const claimRowAtOrBelow = (L: number, desired: number): number => {
       const used = occupiedPerLayer.get(L)!;
       const base = Math.max(0, Math.round(desired));
       if (!used.has(base)) {
         used.add(base);
         return base;
       }
-      for (let d = 1; d <= 30; d++) {
+      for (let d = 1; d <= 40; d++) {
         if (!used.has(base + d)) {
           used.add(base + d);
           return base + d;
         }
-        if (base - d >= 0 && !used.has(base - d)) {
+      }
+      for (let d = 1; d <= base; d++) {
+        if (!used.has(base - d)) {
           used.add(base - d);
           return base - d;
         }
       }
-      used.add(base + 31);
-      return base + 31;
+      used.add(base + 41);
+      return base + 41;
     };
 
     // Place column 0 first cleanly stacked top-to-bottom
     (layers[0] || []).forEach((id, i) => {
-      nodeRowIdx.set(id, claimNearestFreeRow(0, i));
+      nodeRowIdx.set(id, claimRowAtOrBelow(0, i));
     });
 
-    // Sweep forward so children align cleanly with their parent's centerline (first/primary child stays straight!)
+    // Sweep forward: keep primary trunk on parent's horizontal row and stack
+    // exclusive / parallel / boundary branches strictly UNDER the main flow.
+    // On join/merge nodes with multiple parents, rejoin at the main (minimum) parent row
+    // so secondary branches never pull the main flow downward.
     for (let L = 1; L <= maxLayer; L++) {
-      for (const id of layers[L]) {
+      const candidates = layers[L].map((id, layerOrder) => {
         const parents = (dagIn.get(id) || []).filter((p) => nodeRowIdx.has(p));
-        let desired = 0;
-        if (parents.length > 0) {
-          // If a parent has multiple children in this layer, offset branches cleanly around parent's row
-          const primaryParent = parents[0];
-          const pRow = nodeRowIdx.get(primaryParent)!;
-          const siblingChildren = (dagOut.get(primaryParent) || []).filter(
-            (c) => (layer.get(c) || 0) === L
-          );
-          const posInSiblings = layers[L]
-            .filter((cid) => siblingChildren.includes(cid))
-            .indexOf(id);
-          if (siblingChildren.length <= 1 || posInSiblings <= 0) {
-            desired = pRow;
-          } else {
-            desired = pRow + posInSiblings;
-          }
-          if (parents.length > 1) {
-            const avg =
-              parents.reduce((s, p) => s + nodeRowIdx.get(p)!, 0) / parents.length;
-            desired = Math.round(avg);
+        if (parents.length === 0) {
+          return { id, desired: 0, priority: 2, layerOrder };
+        }
+        let bestDesired = Infinity;
+        let bestBranchRank = Infinity;
+        for (const p of parents) {
+          const pRow = nodeRowIdx.get(p)!;
+          const orderedChildren = dagOut.get(p) || [];
+          const sibRank = Math.max(0, orderedChildren.indexOf(id));
+          const candidateRow = pRow + sibRank;
+          if (
+            candidateRow < bestDesired ||
+            (candidateRow === bestDesired && sibRank < bestBranchRank)
+          ) {
+            bestDesired = candidateRow;
+            bestBranchRank = sibRank;
           }
         }
-        nodeRowIdx.set(id, claimNearestFreeRow(L, desired));
+        if (parents.length > 1) {
+          // Join gateway or merge task aligns back to top-most incoming branch row
+          bestDesired = Math.min(...parents.map((p) => nodeRowIdx.get(p)!));
+        }
+        return {
+          id,
+          desired: Number.isFinite(bestDesired) ? bestDesired : 0,
+          priority: bestBranchRank,
+          layerOrder,
+        };
+      });
+
+      candidates.sort((a, b) => {
+        if (a.desired !== b.desired) return a.desired - b.desired;
+        if (a.priority !== b.priority) return a.priority - b.priority;
+        return a.layerOrder - b.layerOrder;
+      });
+
+      for (const item of candidates) {
+        nodeRowIdx.set(item.id, claimRowAtOrBelow(L, item.desired));
       }
+      layers[L].sort((a, b) => (nodeRowIdx.get(a) || 0) - (nodeRowIdx.get(b) || 0));
     }
 
     // Compute per-row required height across all columns so tall subProcesses/gateways expand their row stride cleanly
@@ -1223,6 +1339,10 @@ function layoutFlatScope(
     return Math.hypot(gata.cx - ga.cx, gata.cy - ga.cy) - Math.hypot(gbtb.cx - gb.cx, gbtb.cy - gb.cy);
   });
 
+  // Collect horizontal return-flow corridors strictly below existing bottom lines
+  const usedReturnTracks: { minX: number; maxX: number; y: number }[] = [];
+  let backEdgeCounter = 0;
+
   for (const edge of orderedEdges) {
     const src = geomMap.get(edge.sourceId);
     const tgt = geomMap.get(edge.targetId);
@@ -1250,8 +1370,24 @@ function layoutFlatScope(
       startSide = 'bottom';
       startOrtho = src.cx;
     } else if (isBackEdge) {
-      startSide = src.cy >= tgt.cy ? 'top' : 'bottom';
-      startOrtho = src.cx;
+      // Return flows always exit from bottom so they travel clearly under the main flow
+      startSide = 'bottom';
+      const backOutSiblings = siblingsOut.filter((e) => {
+        const g = geomMap.get(e.targetId);
+        return (
+          g &&
+          (backEdgePairs.has(`${hostId || src.id}->${g.id}`) ||
+            g.x + g.w <= src.x + 12)
+        );
+      });
+      const bOutIdx = backOutSiblings.findIndex((e) => e.id === edge.id);
+      const offset =
+        backOutSiblings.length > 1
+          ? (bOutIdx - (backOutSiblings.length - 1) / 2) * 14
+          : src.w >= 80
+          ? -Math.min(18, src.w * 0.12)
+          : 0;
+      startOrtho = Math.round(src.cx + offset);
     } else if (
       isGatewayNode(src.type) &&
       siblingsOut.length >= 2 &&
@@ -1269,8 +1405,25 @@ function layoutFlatScope(
     let endSide: 'right' | 'left' | 'top' | 'bottom' = 'left';
     let endOrtho = tgt.cy;
     if (isBackEdge) {
-      endSide = src.cy >= tgt.cy ? 'top' : 'bottom';
-      endOrtho = tgt.cx;
+      // Return flows always enter target from bottom
+      endSide = 'bottom';
+      const backInSiblings = siblingsIn.filter((e) => {
+        const g = geomMap.get(e.sourceId);
+        const h = g ? boundaryHost.get(g.id) : undefined;
+        return (
+          g &&
+          (backEdgePairs.has(`${h || g.id}->${tgt.id}`) ||
+            tgt.x + tgt.w <= g.x + 12)
+        );
+      });
+      const bInIdx = backInSiblings.findIndex((e) => e.id === edge.id);
+      const offset =
+        backInSiblings.length > 1
+          ? (bInIdx - (backInSiblings.length - 1) / 2) * 14
+          : tgt.w >= 80
+          ? Math.min(18, tgt.w * 0.12)
+          : 0;
+      endOrtho = Math.round(tgt.cx + offset);
     } else if (
       isGatewayNode(tgt.type) &&
       siblingsIn.length >= 2 &&
@@ -1288,9 +1441,60 @@ function layoutFlatScope(
     const endPt = intersectAxisRayWithShape(tgtRect, endSide, endOrtho);
 
     let chosenPts: DiagramPoint[] | null = null;
+    let extraCorridorYs = corridorYs;
+
+    // Dedicated bottom return corridor for return/back flows
+    if (isBackEdge) {
+      const spanMinX = Math.min(startPt.x, endPt.x) - 24;
+      const spanMaxX = Math.max(startPt.x, endPt.x) + 24;
+      let bottomFloor = Math.max(startPt.y, endPt.y) + 30;
+      for (const r of placedRects) {
+        if (r.x + r.w >= spanMinX && r.x <= spanMaxX) {
+          const n = nodeById.get(r.id);
+          const lblPad =
+            n &&
+            (isGatewayNode(n.type) || isEventTypeForLabelPad(n.type)) &&
+            n.name?.trim()
+              ? 32
+              : 18;
+          bottomFloor = Math.max(bottomFloor, r.y + r.h + lblPad);
+        }
+      }
+      for (const track of usedReturnTracks) {
+        if (track.maxX >= spanMinX && track.minX <= spanMaxX) {
+          bottomFloor = Math.max(bottomFloor, track.y + 24);
+        }
+      }
+      const returnY = Math.round(bottomFloor + (backEdgeCounter > 0 ? 6 : 12));
+      backEdgeCounter++;
+      extraCorridorYs = [...corridorYs, returnY, returnY + 22];
+
+      const uTurn = snapEndpointsToShapePerimeter(
+        simplifyOrthogonalPoints([
+          startPt,
+          { x: startPt.x, y: returnY },
+          { x: endPt.x, y: returnY },
+          endPt,
+        ]),
+        srcRect,
+        tgtRect
+      );
+      const hitsObs = pathHitsAnyObstacle(uTurn, placedRects, excludeIds, 8);
+      const overlapsSeg = uTurn.some(
+        (p, idx) =>
+          idx < uTurn.length - 1 &&
+          routedSegments.some((rec) =>
+            segmentsOverlapCollinear(p, uTurn[idx + 1], rec.p1, rec.p2, 5)
+          )
+      );
+      if (!hitsObs && !overlapsSeg) {
+        chosenPts = uTurn;
+        usedReturnTracks.push({ minX: spanMinX, maxX: spanMaxX, y: returnY });
+      }
+    }
 
     // Try fast, super-clean 0-bend or 1-bend or Z-bend path if forward and obstacle-free
-    if (!isBackEdge && endPt.x > startPt.x + 14) {
+    if (!chosenPts && !isBackEdge && endPt.x > startPt.x + 14) {
       if (
         startSide === 'right' &&
         endSide === 'left' &&
@@ -1366,10 +1570,18 @@ function layoutFlatScope(
         placedRects,
         excludeIds,
         corridorXs,
-        corridorYs,
+        extraCorridorYs,
         routedSegments
       );
       chosenPts = snapEndpointsToShapePerimeter(hananPts, srcRect, tgtRect);
+      if (isBackEdge && chosenPts.length >= 2) {
+        const maxSegY = Math.max(...chosenPts.map((pt) => pt.y));
+        usedReturnTracks.push({
+          minX: Math.min(startPt.x, endPt.x) - 24,
+          maxX: Math.max(startPt.x, endPt.x) + 24,
+          y: maxSegY,
+        });
+      }
     }
 
     edgeWaypoints.set(edge.id, chosenPts);

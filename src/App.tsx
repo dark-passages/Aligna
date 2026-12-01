@@ -7,6 +7,13 @@ import { ExportModal } from './components/ExportModal';
 import { ImportIntoWorkspaceModal } from './components/ImportIntoWorkspaceModal';
 import { LaunchHub } from './components/LaunchHub';
 import {
+  getHeaderLogoRect,
+  getViewportCenterLogoRect,
+  LogoRect,
+  LogoTransitionOverlay,
+  LogoTransitionPhase,
+} from './components/LogoTransitionOverlay';
+import {
   PendingReferenceCheck,
   ReferenceUpdateModal,
 } from './components/ReferenceUpdateModal';
@@ -20,7 +27,11 @@ import {
   createInsuranceClaimDemo,
   createLoanUnderwritingDemo,
 } from './data/templates';
-import { defaultBpmnNodeSize, ImportedFilesSummary } from './engine/camundaXml';
+import {
+  defaultBpmnNodeSize,
+  importCamundaFiles,
+  ImportedFilesSummary,
+} from './engine/camundaXml';
 import {
   createDecisionItem,
   createEmptyInputColumn,
@@ -100,6 +111,24 @@ export default function App() {
   const dmnViewSeqRef = useRef(0);
   const pendingSaveRef = useRef<WorkspaceProject | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const activeProjectRef = useRef<WorkspaceProject | null>(null);
+  activeProjectRef.current = activeProject;
+
+  const [logoPhase, setLogoPhase] = useState<LogoTransitionPhase>('boot-center');
+  const [logoRect, setLogoRect] = useState<LogoRect>(() => getViewportCenterLogoRect());
+  const bootMountedAtRef = useRef<number>(Date.now());
+  const logoTimersRef = useRef<number[]>([]);
+  const logoRafsRef = useRef<number[]>([]);
+  const bootHandledRef = useRef(false);
+
+  const clearLogoAnimations = useCallback(() => {
+    for (const id of logoTimersRef.current) window.clearTimeout(id);
+    logoTimersRef.current = [];
+    for (const id of logoRafsRef.current) window.cancelAnimationFrame(id);
+    logoRafsRef.current = [];
+  }, []);
+
+  useEffect(() => clearLogoAnimations, [clearLogoAnimations]);
 
   const refreshStorageEstimate = useCallback(() => {
     getBrowserStorageEstimate().then((est) => {
@@ -119,6 +148,66 @@ export default function App() {
       cancelled = true;
     };
   }, [refreshStorageEstimate]);
+
+  // Shrink and move logo from center to header once initial page loading finishes
+  useEffect(() => {
+    if (loadingSaved || bootHandledRef.current) return;
+    bootHandledRef.current = true;
+    const elapsed = Date.now() - bootMountedAtRef.current;
+    const minHoldMs = Math.max(0, 450 - elapsed);
+
+    const t1 = window.setTimeout(() => {
+      setLogoRect(getHeaderLogoRect());
+      setLogoPhase('to-header');
+
+      const t2 = window.setTimeout(() => {
+        setLogoPhase('idle');
+      }, 560);
+      logoTimersRef.current.push(t2);
+    }, minHoldMs);
+    logoTimersRef.current.push(t1);
+  }, [loadingSaved]);
+
+  const runImportWithLogoAnimation = useCallback(
+    (performImport: () => void) => {
+      clearLogoAnimations();
+      bootHandledRef.current = true;
+      const startRect = getHeaderLogoRect();
+      setLogoRect(startRect);
+      setLogoPhase('import-from-header');
+
+      const raf1 = window.requestAnimationFrame(() => {
+        const raf2 = window.requestAnimationFrame(() => {
+          setLogoRect(getViewportCenterLogoRect());
+          setLogoPhase('import-center');
+
+          const tImport = window.setTimeout(() => {
+            try {
+              performImport();
+            } finally {
+              const tHold = window.setTimeout(() => {
+                const raf3 = window.requestAnimationFrame(() => {
+                  setLogoRect(getHeaderLogoRect());
+                  setLogoPhase('to-header');
+
+                  const tDone = window.setTimeout(() => {
+                    setLogoPhase('idle');
+                  }, 560);
+                  logoTimersRef.current.push(tDone);
+                });
+                logoRafsRef.current.push(raf3);
+              }, 240);
+              logoTimersRef.current.push(tHold);
+            }
+          }, 440);
+          logoTimersRef.current.push(tImport);
+        });
+        logoRafsRef.current.push(raf2);
+      });
+      logoRafsRef.current.push(raf1);
+    },
+    [clearLogoAnimations]
+  );
 
   const commitProjectUpdate = useCallback(
     (updater: (prev: WorkspaceProject) => WorkspaceProject, recordHistory = true) => {
@@ -266,19 +355,29 @@ export default function App() {
     };
   }, [flushPendingSave]);
 
-  const handleOpenProject = (
-    project: WorkspaceProject,
-    summary?: ImportedFilesSummary
-  ) => {
-    setActiveProject(project);
-    setUndoStack([]);
-    setRedoStack([]);
-    lastEditTimeRef.current = 0;
-    setSelectedBpmnElementId(null);
-    setActiveSubProcessId(null);
-    setImportBanner(summary || null);
-    setActiveMode(project.processes.length > 0 ? 'bpmn' : 'dmn');
-  };
+  const handleOpenProject = useCallback(
+    (project: WorkspaceProject, summary?: ImportedFilesSummary) => {
+      setActiveProject(project);
+      setUndoStack([]);
+      setRedoStack([]);
+      lastEditTimeRef.current = 0;
+      setSelectedBpmnElementId(null);
+      setActiveSubProcessId(null);
+      setImportBanner(summary || null);
+      setActiveMode(project.processes.length > 0 ? 'bpmn' : 'dmn');
+    },
+    []
+  );
+
+  const handleImportFromLauncher = useCallback(
+    (files: { name: string; content: string }[], workspaceName: string) => {
+      runImportWithLogoAnimation(() => {
+        const { project, summary } = importCamundaFiles(files, workspaceName);
+        handleOpenProject(project, summary);
+      });
+    },
+    [handleOpenProject, runImportWithLogoAnimation]
+  );
 
   const handleOpenDemo = (demoKey: 'loan' | 'claim') => {
     const proj =
@@ -366,26 +465,66 @@ export default function App() {
     [activeProject, commitProjectUpdate]
   );
 
-  const handleAddDecision = (kind: DmnDecisionKind = 'decisionTable') => {
+  const handleAddDecision = (
+    kind: DmnDecisionKind = 'decisionTable',
+    targetDrdId?: string
+  ) => {
+    let createdId = '';
     commitProjectUpdate((prev) => {
       const { drds, activeDrdId } = ensureDmnDrds(prev.dmnModel);
+      const drdId =
+        targetDrdId && drds.some((g) => g.id === targetDrdId)
+          ? targetDrdId
+          : activeDrdId;
       const createdDec = createDecisionItem({
         existingDecisions: prev.dmnModel.decisions,
         kind,
-        drdId: activeDrdId,
+        drdId,
       });
       const synced = syncDecisionOutputObject(prev.schema, createdDec);
+      createdId = synced.decision.id;
       return {
         ...prev,
         activeDecisionId: synced.decision.id,
         dmnModel: {
           ...prev.dmnModel,
           drds,
-          activeDrdId,
+          activeDrdId: drdId,
           decisions: [...prev.dmnModel.decisions, synced.decision],
         },
         schema: synced.schema,
       };
+    });
+    if (createdId) {
+      dmnViewSeqRef.current += 1;
+      setDmnViewRequest({
+        id: dmnViewSeqRef.current,
+        mode: 'table',
+        decisionId: createdId,
+      });
+    }
+    setActiveMode('dmn');
+  };
+
+  const handleAddDrd = () => {
+    const newId = `drd_${Math.random().toString(36).slice(2, 8)}`;
+    commitProjectUpdate((prev) => {
+      const { drds } = ensureDmnDrds(prev.dmnModel);
+      const name = `DRD Diagram ${drds.length + 1}`;
+      return {
+        ...prev,
+        dmnModel: {
+          ...prev.dmnModel,
+          drds: [...drds, { id: newId, name }],
+          activeDrdId: newId,
+        },
+      };
+    });
+    dmnViewSeqRef.current += 1;
+    setDmnViewRequest({
+      id: dmnViewSeqRef.current,
+      mode: 'drd',
+      drdId: newId,
     });
     setActiveMode('dmn');
   };
@@ -1041,23 +1180,10 @@ export default function App() {
     }
   };
 
-  if (!activeProject) {
-    return (
-      <LaunchHub
-        savedProjects={savedProjects}
-        loadingSaved={loadingSaved}
-        storageEstimate={storageEstimate}
-        onOpenProject={handleOpenProject}
-        onCreateBlank={handleCreateBlank}
-        onOpenDemo={handleOpenDemo}
-        onDeleteProject={handleDeleteSavedProject}
-      />
-    );
-  }
-
-  const activeProcess =
-    activeProject.processes.find((p) => p.id === activeProject.activeProcessId) ||
-    activeProject.processes[0];
+  const activeProcess = activeProject
+    ? activeProject.processes.find((p) => p.id === activeProject.activeProcessId) ||
+      activeProject.processes[0]
+    : null;
 
   const handleExitToLauncher = () => {
     void flushPendingSave();
@@ -1067,29 +1193,46 @@ export default function App() {
     setActiveProject(null);
   };
 
+  const hideHeaderLogo = logoPhase !== 'idle';
+
   return (
-    <div className="h-screen flex flex-col overflow-hidden bg-slate-50">
-      <TopBar
-        projectName={activeProject.name}
-        activeMode={activeMode}
-        engineProfile={activeProject.engineProfile || 'operaton'}
-        canUndo={undoStack.length > 0}
-        canRedo={redoStack.length > 0}
-        undoCount={undoStack.length}
-        onSelectMode={setActiveMode}
-        onChangeEngineProfile={(engineProfile: EngineTargetProfile) =>
-          commitProjectUpdate((prev) => ({
-            ...prev,
-            engineProfile,
-          }))
-        }
-        onImportFiles={() => setImportOpen(true)}
-        onExportBundle={() => setExportOpen(true)}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        onOpenLauncher={handleExitToLauncher}
-        onReturnToLauncher={handleExitToLauncher}
-      />
+    <>
+      {!activeProject ? (
+        <LaunchHub
+          savedProjects={savedProjects}
+          loadingSaved={loadingSaved}
+          storageEstimate={storageEstimate}
+          hideHeaderLogo={hideHeaderLogo}
+          onOpenProject={handleOpenProject}
+          onImportFiles={handleImportFromLauncher}
+          onCreateBlank={handleCreateBlank}
+          onOpenDemo={handleOpenDemo}
+          onDeleteProject={handleDeleteSavedProject}
+        />
+      ) : (
+        <div className="h-screen flex flex-col overflow-hidden bg-slate-50">
+          <TopBar
+            projectName={activeProject.name}
+            activeMode={activeMode}
+            engineProfile={activeProject.engineProfile || 'operaton'}
+            canUndo={undoStack.length > 0}
+            canRedo={redoStack.length > 0}
+            undoCount={undoStack.length}
+            hideHeaderLogo={hideHeaderLogo}
+            onSelectMode={setActiveMode}
+            onChangeEngineProfile={(engineProfile: EngineTargetProfile) =>
+              commitProjectUpdate((prev) => ({
+                ...prev,
+                engineProfile,
+              }))
+            }
+            onImportFiles={() => setImportOpen(true)}
+            onExportBundle={() => setExportOpen(true)}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onOpenLauncher={handleExitToLauncher}
+            onReturnToLauncher={handleExitToLauncher}
+          />
 
       {storageWarning && (
         <div className="bg-amber-50 border-b border-amber-200 px-5 py-2 flex items-center justify-between text-xs text-amber-900 shrink-0">
@@ -1140,18 +1283,48 @@ export default function App() {
             setSchemaSubTab(tab);
             setActiveMode('schema');
           }}
-          onSelectDecision={(decId) =>
-            commitProjectUpdate((prev) => ({ ...prev, activeDecisionId: decId }), false)
-          }
-          onSelectDrd={(drdId) =>
-            commitProjectUpdate(
-              (prev) => ({
+          onSelectDecision={(decId) => {
+            dmnViewSeqRef.current += 1;
+            setDmnViewRequest({
+              id: dmnViewSeqRef.current,
+              mode: 'table',
+              decisionId: decId,
+            });
+            commitProjectUpdate((prev) => {
+              const dec = prev.dmnModel.decisions.find((d) => d.id === decId);
+              return {
                 ...prev,
+                activeDecisionId: decId,
+                dmnModel:
+                  dec?.drdId && dec.drdId !== prev.dmnModel.activeDrdId
+                    ? { ...prev.dmnModel, activeDrdId: dec.drdId }
+                    : prev.dmnModel,
+              };
+            }, false);
+            setActiveMode('dmn');
+          }}
+          onSelectDrd={(drdId) => {
+            dmnViewSeqRef.current += 1;
+            setDmnViewRequest({
+              id: dmnViewSeqRef.current,
+              mode: 'drd',
+              drdId,
+            });
+            commitProjectUpdate((prev) => {
+              const { drds } = ensureDmnDrds(prev.dmnModel);
+              const firstDrdId = drds[0]?.id || 'drd_main';
+              const knownIds = new Set(drds.map((g) => g.id));
+              const firstInDrd = prev.dmnModel.decisions.find(
+                (d) => (d.drdId && knownIds.has(d.drdId) ? d.drdId : firstDrdId) === drdId
+              );
+              return {
+                ...prev,
+                activeDecisionId: firstInDrd?.id ?? prev.activeDecisionId,
                 dmnModel: { ...prev.dmnModel, activeDrdId: drdId },
-              }),
-              false
-            )
-          }
+              };
+            }, false);
+            setActiveMode('dmn');
+          }}
           onSelectProcess={(procId) => {
             setActiveSubProcessId(null);
             setSelectedBpmnElementId(null);
@@ -1164,6 +1337,7 @@ export default function App() {
             setActiveMode('bpmn');
           }}
           onAddDecision={handleAddDecision}
+          onAddDrd={handleAddDrd}
           onAddProcess={handleAddProcess}
           onAddBpmnObject={(kind, nodeType?: BpmnNodeType) => {
             setActiveMode('bpmn');
@@ -1349,53 +1523,54 @@ export default function App() {
         </div>
       </div>
 
-      {importOpen && (
-        <ImportIntoWorkspaceModal
-          projectName={activeProject.name}
-          onClose={() => setImportOpen(false)}
-          onImport={(
-            files: UploadedModelFile[],
-            conflictPolicy: ImportConflictPolicy
-          ) => {
-            let capturedSummary: ImportedFilesSummary | null = null;
-            commitProjectUpdate((prev) => {
-              const merged = mergeImportedFilesIntoProject(
-                prev,
-                files,
-                conflictPolicy
-              );
-              capturedSummary = merged.summary;
-              return merged.project;
-            });
-            setImportOpen(false);
-            if (capturedSummary) {
-              setImportBanner(capturedSummary);
-            }
-          }}
-        />
-      )}
+          {importOpen && (
+            <ImportIntoWorkspaceModal
+              projectName={activeProject.name}
+              onClose={() => setImportOpen(false)}
+              onImport={(
+                files: UploadedModelFile[],
+                conflictPolicy: ImportConflictPolicy
+              ) => {
+                setImportOpen(false);
+                runImportWithLogoAnimation(() => {
+                  const currentProj = activeProjectRef.current;
+                  if (!currentProj) return;
+                  const merged = mergeImportedFilesIntoProject(
+                    currentProj,
+                    files,
+                    conflictPolicy
+                  );
+                  commitProjectUpdate(() => merged.project);
+                  setImportBanner(merged.summary);
+                });
+              }}
+            />
+          )}
 
-      {exportOpen && (
-        <ExportModal
-          project={activeProject}
-          diagnostics={diagnostics}
-          onClose={() => setExportOpen(false)}
-        />
-      )}
+          {exportOpen && (
+            <ExportModal
+              project={activeProject}
+              diagnostics={diagnostics}
+              onClose={() => setExportOpen(false)}
+            />
+          )}
 
-      <ReferenceUpdateModal
-        pending={pendingRefCheck}
-        onResolve={(decision) => {
-          if (!pendingRefCheck) return;
-          const current = pendingRefCheck;
-          setPendingRefCheck(null);
-          if (decision === 'cancel') {
-            current.onRevert?.();
-          } else {
-            current.onApply(decision === 'updateAll');
-          }
-        }}
-      />
-    </div>
+          <ReferenceUpdateModal
+            pending={pendingRefCheck}
+            onResolve={(decision) => {
+              if (!pendingRefCheck) return;
+              const current = pendingRefCheck;
+              setPendingRefCheck(null);
+              if (decision === 'cancel') {
+                current.onRevert?.();
+              } else {
+                current.onApply(decision === 'updateAll');
+              }
+            }}
+          />
+        </div>
+      )}
+      <LogoTransitionOverlay phase={logoPhase} rect={logoRect} />
+    </>
   );
 }

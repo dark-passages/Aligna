@@ -17,6 +17,7 @@ interface TopBarProps {
   onOpenLauncher: () => void;
   onUndo: () => void;
   onRedo: () => void;
+  hideHeaderLogo?: boolean;
 }
 
 const MODES: { id: WorkspaceMode; label: string }[] = [
@@ -41,6 +42,7 @@ export function TopBar({
   onOpenLauncher,
   onUndo,
   onRedo,
+  hideHeaderLogo = false,
 }: TopBarProps) {
   return (
     <header className="h-14 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4 shrink-0">
@@ -55,7 +57,10 @@ export function TopBar({
             src={alignaLogo}
             alt="Aligna logo"
             referrerPolicy="no-referrer"
-            className="w-7 h-7 rounded-full object-cover border border-slate-200 shadow-xs shrink-0"
+            data-aligna-header-logo="true"
+            className={`w-7 h-7 rounded-full object-cover border border-slate-200 shadow-xs shrink-0 ${
+              hideHeaderLogo ? 'opacity-0' : 'opacity-100'
+            }`}
           />
           <span>Aligna</span>
         </button>

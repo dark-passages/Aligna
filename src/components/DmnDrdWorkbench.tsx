@@ -57,7 +57,6 @@ import {
 import {
   addVariableToSchema,
   buildDefaultPayload,
-  humanizeVariableName,
   removeDecisionOutputObject,
   syncDecisionOutputObject,
   toCamundaTypeRef,
@@ -237,7 +236,6 @@ export function DmnDrdWorkbench({
     kind: 'decision' | 'inputData' | 'knowledgeSource';
     id: string;
   } | null>(null);
-  const [editingDrdAnnotationKey, setEditingDrdAnnotationKey] = useState<string | null>(null);
   const [draggingNode, setDraggingNode] = useState<
     | {
         kind: DrdNodeKind | 'annotation';
@@ -263,11 +261,19 @@ export function DmnDrdWorkbench({
   const svgRef = useRef<SVGSVGElement>(null);
   const drdScrollRef = useRef<HTMLDivElement>(null);
   const exprTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const drdAnnotationInputRef = useRef<HTMLTextAreaElement>(null);
   const didDragRef = useRef(false);
   const autoIdSessionRef = useRef<string | null>(null);
   const focusBaselineRef = useRef<Record<string, string>>({});
   const lastHandledCommandIdRef = useRef<number>(0);
   const lastHandledViewReqIdRef = useRef<number>(0);
+
+  const focusDrdAnnotationField = () => {
+    requestAnimationFrame(() => {
+      drdAnnotationInputRef.current?.focus();
+      drdAnnotationInputRef.current?.scrollIntoView({ block: 'nearest' });
+    });
+  };
 
   useEffect(() => {
     if (!preferredViewRequest || preferredViewRequest.id === lastHandledViewReqIdRef.current) {
@@ -277,8 +283,14 @@ export function DmnDrdWorkbench({
     setViewMode(preferredViewRequest.mode);
     if (preferredViewRequest.decisionId) {
       setDrdSelected({ kind: 'decision', id: preferredViewRequest.decisionId });
+    } else if (preferredViewRequest.mode === 'drd') {
+      const targetDrd = preferredViewRequest.drdId || dmnModel.activeDrdId;
+      const firstInDrd = dmnModel.decisions.find(
+        (d) => (d.drdId || dmnModel.drds?.[0]?.id || 'drd_main') === targetDrd
+      );
+      setDrdSelected(firstInDrd ? { kind: 'decision', id: firstInDrd.id } : null);
     }
-  }, [preferredViewRequest]);
+  }, [preferredViewRequest, dmnModel.activeDrdId, dmnModel.decisions, dmnModel.drds]);
 
   const { drds, activeDrdId } = useMemo(() => ensureDmnDrds(dmnModel), [dmnModel]);
   const defaultDrdId = drds[0]?.id || 'drd_main';
@@ -751,7 +763,7 @@ export function DmnDrdWorkbench({
         oldPath: col.schemaPath,
         isDbReadonlyPath: vMeta?.sourceKind === 'database' && !schemaField,
         draft: {
-          friendlyName: vMeta?.friendlyName || col.label || humanizeVariableName(col.inputVariable),
+          friendlyName: vMeta?.friendlyName || '',
           path: col.schemaPath || col.inputVariable || `input${activeDecision.inputs.length}`,
           type:
             schemaField?.type ||
@@ -779,7 +791,7 @@ export function DmnDrdWorkbench({
         oldPath: col.schemaPath,
         isDbReadonlyPath: false,
         draft: {
-          friendlyName: vMeta?.friendlyName || col.label || humanizeVariableName(col.name),
+          friendlyName: vMeta?.friendlyName || '',
           path: col.schemaPath || col.name || `output${activeDecision.outputs.length}`,
           type:
             schemaField?.type ||
@@ -848,7 +860,7 @@ export function DmnDrdWorkbench({
           inp.id === editingParam.colId
             ? {
                 ...inp,
-                label: draft.friendlyName,
+                label: draft.friendlyName.trim() || inp.label || leaf,
                 schemaPath: nextPath,
                 inputVariable: leaf,
                 typeRef: camundaType,
@@ -876,7 +888,7 @@ export function DmnDrdWorkbench({
           out.id === editingParam.colId
             ? {
                 ...out,
-                label: draft.friendlyName,
+                label: draft.friendlyName.trim() || out.label || leaf,
                 name: leaf,
                 schemaPath: nextPath,
                 typeRef: camundaType,
@@ -1117,10 +1129,29 @@ export function DmnDrdWorkbench({
   const handleDrdDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     const payload =
       getActiveModelerDragPayload() || readModelerDragPayload(e.dataTransfer);
-    if (!payload || payload.kind !== 'newDrdItem') return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'copy';
-    setDrdDropHint(`Drop to place ${payload.itemKind}`);
+    if (!payload) return;
+    if (payload.kind === 'newDrdItem') {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      setDrdDropHint(`Drop to place ${payload.itemKind}`);
+    } else if (payload.kind === 'existingDecision') {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      setDrdDropHint(`Drop "${payload.name}" onto DRD`);
+    } else if (
+      payload.kind === 'newBpmnNode' &&
+      (payload.nodeType === 'businessRuleTask' ||
+        payload.nodeType === 'expressionTask' ||
+        payload.nodeType === 'task')
+    ) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      setDrdDropHint(
+        payload.nodeType === 'expressionTask'
+          ? 'Drop to add FEEL Expression'
+          : 'Drop to add DMN Decision Table'
+      );
+    }
   };
 
   const handleDrdDrop = (e: React.DragEvent<HTMLDivElement>) => {
@@ -1129,7 +1160,7 @@ export function DmnDrdWorkbench({
     const payload =
       readModelerDragPayload(e.dataTransfer) || getActiveModelerDragPayload();
     clearModelerDrag();
-    if (!payload || payload.kind !== 'newDrdItem') return;
+    if (!payload) return;
     const rect = svgRef.current?.getBoundingClientRect();
     const dropPos = rect
       ? {
@@ -1137,12 +1168,65 @@ export function DmnDrdWorkbench({
           y: Math.max(40, Math.round(e.clientY - rect.top)),
         }
       : undefined;
-    if (payload.itemKind === 'decisionTable' || payload.itemKind === 'literalExpression') {
-      addDecisionOrExpressionOnDrd(payload.itemKind, dropPos);
-    } else if (payload.itemKind === 'inputData') {
-      addDrdInputData(dropPos);
-    } else if (payload.itemKind === 'knowledgeSource') {
-      addDrdKnowledgeSource(dropPos);
+
+    if (payload.kind === 'newDrdItem') {
+      if (payload.itemKind === 'decisionTable' || payload.itemKind === 'literalExpression') {
+        addDecisionOrExpressionOnDrd(payload.itemKind, dropPos);
+      } else if (payload.itemKind === 'inputData') {
+        addDrdInputData(dropPos);
+      } else if (payload.itemKind === 'knowledgeSource') {
+        addDrdKnowledgeSource(dropPos);
+      }
+      return;
+    }
+
+    if (payload.kind === 'existingDecision') {
+      const targetDec = dmnModel.decisions.find(
+        (d) => d.id === payload.decisionId || d.decisionKey === payload.decisionKey
+      );
+      if (!targetDec) return;
+      const dim = getDrdDimensions('decision', targetDec);
+      const placedPos = dropPos
+        ? {
+            x: Math.max(20, Math.round(dropPos.x - dim.w / 2)),
+            y: Math.max(20, Math.round(dropPos.y - dim.h / 2)),
+          }
+        : getDrdViewportCenterPosition(dim.w, dim.h);
+      onChangeDmnModel({
+        ...dmnModel,
+        drds,
+        activeDrdId,
+        decisions: dmnModel.decisions.map((d) =>
+          d.id === targetDec.id
+            ? { ...d, drdId: activeDrdId, x: placedPos.x, y: placedPos.y }
+            : d
+        ),
+        requirements: dmnModel.requirements.map((r) =>
+          r.sourceId === targetDec.id || r.targetDecisionId === targetDec.id
+            ? { ...r, waypoints: undefined, ...(r.targetDecisionId === targetDec.id ? { drdId: activeDrdId } : {}) }
+            : r
+        ),
+        associations: (dmnModel.associations || []).map((a) =>
+          a.sourceId === targetDec.id || a.targetId === targetDec.id
+            ? { ...a, waypoints: undefined }
+            : a
+        ),
+      });
+      onSelectDecision(targetDec.id);
+      setDrdSelected({ kind: 'decision', id: targetDec.id });
+      return;
+    }
+
+    if (
+      payload.kind === 'newBpmnNode' &&
+      (payload.nodeType === 'businessRuleTask' ||
+        payload.nodeType === 'expressionTask' ||
+        payload.nodeType === 'task')
+    ) {
+      addDecisionOrExpressionOnDrd(
+        payload.nodeType === 'expressionTask' ? 'literalExpression' : 'decisionTable',
+        dropPos
+      );
     }
   };
 
@@ -3243,7 +3327,11 @@ export function DmnDrdWorkbench({
               ref={drdScrollRef}
               className="flex-1 relative canvas-dot-grid overflow-auto"
               onDragOver={handleDrdDragOver}
-              onDragLeave={() => setDrdDropHint(null)}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setDrdDropHint(null);
+                }
+              }}
               onDrop={handleDrdDrop}
               onClick={() => {
                 if (didDragRef.current) {
@@ -3252,7 +3340,6 @@ export function DmnDrdWorkbench({
                 }
                 setDrdSelected(null);
                 setConnectingFrom(null);
-                setEditingDrdAnnotationKey(null);
               }}
             >
               {drdDropHint && (
@@ -3335,6 +3422,35 @@ export function DmnDrdWorkbench({
                     >
                       <path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb" />
                     </marker>
+                    <marker
+                      id="drd-arrow-error"
+                      viewBox="0 0 10 10"
+                      refX="9"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 0 L 10 5 L 0 10 z" fill="#dc2626" />
+                    </marker>
+                    <marker
+                      id="drd-arrow-open-error"
+                      viewBox="0 0 10 10"
+                      refX="9"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path
+                        d="M 1 1 L 9 5 L 1 9"
+                        fill="none"
+                        stroke="#dc2626"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </marker>
                   </defs>
 
                   {/* Decision Service Containers */}
@@ -3342,6 +3458,16 @@ export function DmnDrdWorkbench({
                     const { w, h } = getDrdDimensions('decisionService', ds);
                     const isSel =
                       drdSelected?.kind === 'decisionService' && drdSelected.id === ds.id;
+                    const dsDiags = diagnosticsByTarget.get(ds.id) || [];
+                    const hasErr = dsDiags.some((d) => d.severity === 'error');
+                    const hasWarn = !hasErr && dsDiags.some((d) => d.severity === 'warning');
+                    const strokeColor = hasErr
+                      ? '#dc2626'
+                      : isSel
+                      ? '#2563eb'
+                      : hasWarn
+                      ? '#d97706'
+                      : '#475569';
                     return (
                       <g
                         key={ds.id}
@@ -3368,7 +3494,7 @@ export function DmnDrdWorkbench({
                           rx={10}
                           fill={getObjectColorPreset(ds.backgroundColor).fill}
                           fillOpacity={0.82}
-                          stroke={isSel ? '#2563eb' : '#475569'}
+                          stroke={strokeColor}
                           strokeWidth={isSel ? 2.5 : 1.75}
                         />
                         <line
@@ -3383,6 +3509,19 @@ export function DmnDrdWorkbench({
                         <text x={12} y={20} className="text-xs font-semibold fill-slate-800">
                           {ds.name}
                         </text>
+                        {(hasErr || hasWarn) && (
+                          <g transform={`translate(${w - 8}, -6)`}>
+                            <circle cx={8} cy={8} r={8} fill={hasErr ? '#dc2626' : '#d97706'} />
+                            <text
+                              x={8}
+                              y={11.5}
+                              textAnchor="middle"
+                              className="text-[10px] font-bold fill-white tabular-nums"
+                            >
+                              {dsDiags.length}
+                            </text>
+                          </g>
+                        )}
                       </g>
                     );
                   })}
@@ -3395,6 +3534,8 @@ export function DmnDrdWorkbench({
                     const isKnow = edge.kind === 'knowledgeRequirement';
                     const isSel =
                       drdSelected?.kind === 'requirement' && drdSelected.id === edge.id;
+                    const edgeDiags = diagnosticsByTarget.get(edge.id) || [];
+                    const hasErr = edgeDiags.some((d) => d.severity === 'error');
                     const pathD =
                       pts.waypoints && pts.waypoints.length >= 2
                         ? pts.waypoints
@@ -3408,7 +3549,6 @@ export function DmnDrdWorkbench({
                         onClick={(e) => {
                           e.stopPropagation();
                           setConnectingFrom(null);
-                          setEditingDrdAnnotationKey(null);
                           setDrdSelected({ kind: 'requirement', id: edge.id });
                         }}
                         className="cursor-pointer"
@@ -3419,7 +3559,9 @@ export function DmnDrdWorkbench({
                           fill="none"
                           strokeLinejoin="round"
                           stroke={
-                            isSel
+                            hasErr
+                              ? '#dc2626'
+                              : isSel
                               ? '#2563eb'
                               : isKnow
                               ? '#0f766e'
@@ -3430,7 +3572,11 @@ export function DmnDrdWorkbench({
                           strokeWidth={isSel ? 2.5 : 1.75}
                           strokeDasharray={isAuth || isKnow ? '5 4' : undefined}
                           markerEnd={
-                            isSel
+                            hasErr
+                              ? isAuth || isKnow
+                                ? 'url(#drd-arrow-open-error)'
+                                : 'url(#drd-arrow-error)'
+                              : isSel
                               ? 'url(#drd-arrow-active)'
                               : isKnow
                               ? 'url(#drd-arrow-know)'
@@ -3504,13 +3650,14 @@ export function DmnDrdWorkbench({
                       .join(' ');
                     const isSel =
                       drdSelected?.kind === 'association' && drdSelected.id === assoc.id;
+                    const assocDiags = diagnosticsByTarget.get(assoc.id) || [];
+                    const hasErr = assocDiags.some((d) => d.severity === 'error');
                     return (
                       <g
                         key={assoc.id}
                         onClick={(e) => {
                           e.stopPropagation();
                           setConnectingFrom(null);
-                          setEditingDrdAnnotationKey(null);
                           setDrdSelected({ kind: 'association', id: assoc.id });
                         }}
                         className="cursor-pointer"
@@ -3519,7 +3666,7 @@ export function DmnDrdWorkbench({
                         <path
                           d={pathD}
                           fill="none"
-                          stroke={isSel ? '#2563eb' : '#64748b'}
+                          stroke={hasErr ? '#dc2626' : isSel ? '#2563eb' : '#64748b'}
                           strokeWidth={isSel ? 2.2 : 1.3}
                           strokeDasharray="3 3"
                         />
@@ -3533,6 +3680,18 @@ export function DmnDrdWorkbench({
                     const isSel =
                       drdSelected?.kind === 'decision' && drdSelected.id === dec.id;
                     const isExpr = dec.decisionKind === 'literalExpression';
+                    const decDiags = diagnosticsByTarget.get(dec.id) || [];
+                    const hasErr = decDiags.some((d) => d.severity === 'error');
+                    const hasWarn = !hasErr && decDiags.some((d) => d.severity === 'warning');
+                    const strokeColor = hasErr
+                      ? '#dc2626'
+                      : isSel
+                      ? isExpr
+                        ? '#6d28d9'
+                        : '#2563eb'
+                      : hasWarn
+                      ? '#d97706'
+                      : '#0f172a';
                     const footerY = h - 7;
                     const titleStartY = 32;
                     const lineHeight = 13;
@@ -3591,7 +3750,7 @@ export function DmnDrdWorkbench({
                           height={h}
                           rx={6}
                           fill={getObjectColorPreset(dec.backgroundColor).fill}
-                          stroke={isSel ? (isExpr ? '#6d28d9' : '#2563eb') : '#0f172a'}
+                          stroke={strokeColor}
                           strokeWidth={isSel ? 2 : 1.5}
                         />
                         <CanvasDecisionGlyph isExpression={isExpr} x={10} y={8} />
@@ -3614,6 +3773,19 @@ export function DmnDrdWorkbench({
                         <text x={10} y={footerY} className="text-[10px] font-mono fill-slate-500">
                           {footerText}
                         </text>
+                        {(hasErr || hasWarn) && (
+                          <g transform={`translate(${w - 8}, -6)`}>
+                            <circle cx={8} cy={8} r={8} fill={hasErr ? '#dc2626' : '#d97706'} />
+                            <text
+                              x={8}
+                              y={11.5}
+                              textAnchor="middle"
+                              className="text-[10px] font-bold fill-white tabular-nums"
+                            >
+                              {decDiags.length}
+                            </text>
+                          </g>
+                        )}
                       </g>
                     );
                   })}
@@ -3623,6 +3795,16 @@ export function DmnDrdWorkbench({
                     const { w, h } = getDrdDimensions('inputData', inp);
                     const isSel =
                       drdSelected?.kind === 'inputData' && drdSelected.id === inp.id;
+                    const inpDiags = diagnosticsByTarget.get(inp.id) || [];
+                    const hasErr = inpDiags.some((d) => d.severity === 'error');
+                    const hasWarn = !hasErr && inpDiags.some((d) => d.severity === 'warning');
+                    const strokeColor = hasErr
+                      ? '#dc2626'
+                      : isSel
+                      ? '#2563eb'
+                      : hasWarn
+                      ? '#d97706'
+                      : '#475569';
                     const footerY = h - 7;
                     const maxLines = h >= 50 ? 2 : 1;
                     const titleLines = wrapSvgTextLines(
@@ -3665,7 +3847,7 @@ export function DmnDrdWorkbench({
                           height={h}
                           rx={h / 2}
                           fill={getObjectColorPreset(inp.backgroundColor).fill}
-                          stroke={isSel ? '#2563eb' : '#475569'}
+                          stroke={strokeColor}
                           strokeWidth={isSel ? 2 : 1.5}
                         />
                         <text
@@ -3688,6 +3870,19 @@ export function DmnDrdWorkbench({
                         >
                           {footerText}
                         </text>
+                        {(hasErr || hasWarn) && (
+                          <g transform={`translate(${w - 8}, -6)`}>
+                            <circle cx={8} cy={8} r={8} fill={hasErr ? '#dc2626' : '#d97706'} />
+                            <text
+                              x={8}
+                              y={11.5}
+                              textAnchor="middle"
+                              className="text-[10px] font-bold fill-white tabular-nums"
+                            >
+                              {inpDiags.length}
+                            </text>
+                          </g>
+                        )}
                       </g>
                     );
                   })}
@@ -3697,6 +3892,16 @@ export function DmnDrdWorkbench({
                     const { w, h } = getDrdDimensions('knowledgeSource', ks);
                     const isSel =
                       drdSelected?.kind === 'knowledgeSource' && drdSelected.id === ks.id;
+                    const ksDiags = diagnosticsByTarget.get(ks.id) || [];
+                    const hasErr = ksDiags.some((d) => d.severity === 'error');
+                    const hasWarn = !hasErr && ksDiags.some((d) => d.severity === 'warning');
+                    const strokeColor = hasErr
+                      ? '#dc2626'
+                      : isSel
+                      ? '#2563eb'
+                      : hasWarn
+                      ? '#d97706'
+                      : '#64748b';
                     const maxLines = Math.max(1, Math.floor((h - 15 - 31) / 13) + 1);
                     const titleLines = wrapSvgTextLines(
                       ks.name,
@@ -3727,7 +3932,7 @@ export function DmnDrdWorkbench({
                         <path
                           d={`M 0 0 L ${w} 0 L ${w} ${h - 8} Q ${w * 0.75} ${h - 15}, ${w * 0.5} ${h - 6} T 0 ${h - 6} Z`}
                           fill={getObjectColorPreset(ks.backgroundColor, '#f8fafc').fill}
-                          stroke={isSel ? '#2563eb' : '#64748b'}
+                          stroke={strokeColor}
                           strokeWidth={isSel ? 2 : 1.5}
                         />
                         <text x={12} y={17.5} className="text-[10px] font-semibold fill-slate-500">
@@ -3744,6 +3949,19 @@ export function DmnDrdWorkbench({
                             </tspan>
                           ))}
                         </text>
+                        {(hasErr || hasWarn) && (
+                          <g transform={`translate(${w - 8}, -6)`}>
+                            <circle cx={8} cy={8} r={8} fill={hasErr ? '#dc2626' : '#d97706'} />
+                            <text
+                              x={8}
+                              y={11.5}
+                              textAnchor="middle"
+                              className="text-[10px] font-bold fill-white tabular-nums"
+                            >
+                              {ksDiags.length}
+                            </text>
+                          </g>
+                        )}
                       </g>
                     );
                   })}
@@ -3752,6 +3970,16 @@ export function DmnDrdWorkbench({
                   {drdBkms.map((bkm) => {
                     const { w, h } = getDrdDimensions('bkm', bkm);
                     const isSel = drdSelected?.kind === 'bkm' && drdSelected.id === bkm.id;
+                    const bkmDiags = diagnosticsByTarget.get(bkm.id) || [];
+                    const hasErr = bkmDiags.some((d) => d.severity === 'error');
+                    const hasWarn = !hasErr && bkmDiags.some((d) => d.severity === 'warning');
+                    const strokeColor = hasErr
+                      ? '#dc2626'
+                      : isSel
+                      ? '#2563eb'
+                      : hasWarn
+                      ? '#d97706'
+                      : '#0f766e';
                     const cut = 12;
                     const maxLines = Math.max(1, Math.floor((h - 10 - 32) / 13) + 1);
                     const titleLines = wrapSvgTextLines(
@@ -3783,7 +4011,7 @@ export function DmnDrdWorkbench({
                         <polygon
                           points={`${cut},0 ${w},0 ${w},${h - cut} ${w - cut},${h} 0,${h} 0,${cut}`}
                           fill={getObjectColorPreset(bkm.backgroundColor, '#f0fdfa').fill}
-                          stroke={isSel ? '#2563eb' : '#0f766e'}
+                          stroke={strokeColor}
                           strokeWidth={isSel ? 2 : 1.5}
                         />
                         <text x={14} y={18} className="text-[10px] font-semibold fill-teal-700">
@@ -3796,6 +4024,19 @@ export function DmnDrdWorkbench({
                             </tspan>
                           ))}
                         </text>
+                        {(hasErr || hasWarn) && (
+                          <g transform={`translate(${w - 8}, -6)`}>
+                            <circle cx={8} cy={8} r={8} fill={hasErr ? '#dc2626' : '#d97706'} />
+                            <text
+                              x={8}
+                              y={11.5}
+                              textAnchor="middle"
+                              className="text-[10px] font-bold fill-white tabular-nums"
+                            >
+                              {bkmDiags.length}
+                            </text>
+                          </g>
+                        )}
                       </g>
                     );
                   })}
@@ -3806,6 +4047,16 @@ export function DmnDrdWorkbench({
                     const h = ann.height || 50;
                     const isSel =
                       drdSelected?.kind === 'annotation' && drdSelected.id === ann.id;
+                    const annDiags = diagnosticsByTarget.get(ann.id) || [];
+                    const hasErr = annDiags.some((d) => d.severity === 'error');
+                    const hasWarn = !hasErr && annDiags.some((d) => d.severity === 'warning');
+                    const strokeColor = hasErr
+                      ? '#dc2626'
+                      : isSel
+                      ? '#2563eb'
+                      : hasWarn
+                      ? '#d97706'
+                      : '#475569';
                     const maxLines = Math.max(1, Math.floor((h - 12) / 13));
                     const annLines = wrapSvgTextLines(
                       ann.text,
@@ -3820,7 +4071,6 @@ export function DmnDrdWorkbench({
                         onClick={(e) => {
                           e.stopPropagation();
                           setConnectingFrom(null);
-                          setEditingDrdAnnotationKey(null);
                           setDrdSelected({ kind: 'annotation', id: ann.id });
                         }}
                         onMouseDown={(e) => {
@@ -3848,15 +4098,15 @@ export function DmnDrdWorkbench({
                               : '#fffbeb'
                           }
                           fillOpacity={0.95}
-                          stroke={isSel ? '#2563eb' : 'transparent'}
-                          strokeWidth={isSel ? 1.5 : 0}
-                          strokeDasharray={isSel ? '4 3' : undefined}
+                          stroke={hasErr ? '#dc2626' : isSel ? '#2563eb' : 'transparent'}
+                          strokeWidth={hasErr || isSel ? 1.5 : 0}
+                          strokeDasharray={hasErr || isSel ? '4 3' : undefined}
                         />
                         <path
                           d={`M 10 0 L 0 0 L 0 ${h} L 10 ${h}`}
                           fill="none"
-                          stroke={isSel ? '#2563eb' : '#475569'}
-                          strokeWidth={isSel ? 2 : 1.5}
+                          stroke={strokeColor}
+                          strokeWidth={isSel || hasErr ? 2 : 1.5}
                         />
                         <text x={8} y={17} className="text-[11px] fill-slate-800">
                           {annLines.map((line, idx) => (
@@ -3865,6 +4115,19 @@ export function DmnDrdWorkbench({
                             </tspan>
                           ))}
                         </text>
+                        {(hasErr || hasWarn) && (
+                          <g transform={`translate(${w - 8}, -6)`}>
+                            <circle cx={8} cy={8} r={8} fill={hasErr ? '#dc2626' : '#d97706'} />
+                            <text
+                              x={8}
+                              y={11.5}
+                              textAnchor="middle"
+                              className="text-[10px] font-bold fill-white tabular-nums"
+                            >
+                              {annDiags.length}
+                            </text>
+                          </g>
+                        )}
                       </g>
                     );
                   })}
@@ -3958,7 +4221,10 @@ export function DmnDrdWorkbench({
                             e.stopPropagation();
                             if (didDragRef.current) return;
                             setDrdSelected({ kind: item.kind, id: item.id });
-                            setEditingDrdAnnotationKey(item.key);
+                            if (item.kind === 'decision') {
+                              onSelectDecision(item.id);
+                            }
+                            focusDrdAnnotationField();
                           }}
                           className="cursor-move"
                         >
@@ -4011,39 +4277,11 @@ export function DmnDrdWorkbench({
                     const width = getDrdDimensions(drdSelected.kind, targetItem).w;
                     const menuLeft = targetItem.x + width + 10;
                     const menuTop = Math.max(8, targetItem.y);
-                    const selKey = `${drdSelected.kind}:${drdSelected.id}`;
                     const isConnectingHere =
                       connectingFrom?.kind === drdSelected.kind &&
                       connectingFrom?.id === drdSelected.id;
-                    const isEditingAnn = editingDrdAnnotationKey === selKey;
-
-                    const setSymbolAnnotation = (val: string | undefined) => {
-                      if (drdSelected.kind === 'decision') {
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          decisions: dmnModel.decisions.map((d) =>
-                            d.id === drdSelected.id ? { ...d, annotation: val } : d
-                          ),
-                        });
-                      } else if (drdSelected.kind === 'inputData') {
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          inputData: dmnModel.inputData.map((i) =>
-                            i.id === drdSelected.id ? { ...i, annotation: val } : i
-                          ),
-                        });
-                      } else {
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          knowledgeSources: dmnModel.knowledgeSources.map((k) =>
-                            k.id === drdSelected.id ? { ...k, annotation: val } : k
-                          ),
-                        });
-                      }
-                    };
 
                     const handleDeleteSymbol = () => {
-                      setEditingDrdAnnotationKey(null);
                       if (drdSelected.kind === 'decision') {
                         if (dmnModel.decisions.length <= 1) return;
                         const remaining = dmnModel.decisions.filter(
@@ -4125,15 +4363,11 @@ export function DmnDrdWorkbench({
                           </button>
                           <button
                             type="button"
-                            title="Add or edit annotation"
-                            aria-label="Add or edit annotation"
-                            onClick={() =>
-                              setEditingDrdAnnotationKey((prev) =>
-                                prev === selKey ? null : selKey
-                              )
-                            }
+                            title="Edit annotation in properties panel"
+                            aria-label="Edit annotation in properties panel"
+                            onClick={focusDrdAnnotationField}
                             className={`p-1.5 rounded transition-colors cursor-pointer ${
-                              isEditingAnn || targetItem.annotation
+                              targetItem.annotation
                                 ? 'bg-amber-50 text-amber-700 hover:bg-amber-100'
                                 : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
                             }`}
@@ -4180,43 +4414,6 @@ export function DmnDrdWorkbench({
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
-
-                        {isEditingAnn && (
-                          <div className="w-56 bg-white border border-slate-200 rounded-md shadow-lg p-2.5 space-y-2">
-                            <label className="block text-[11px] font-medium text-slate-700">
-                              DRD Symbol Annotation
-                            </label>
-                            <textarea
-                              rows={2}
-                              value={targetItem.annotation || ''}
-                              onChange={(e) => setSymbolAnnotation(e.target.value)}
-                              placeholder="Add decision note..."
-                              className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
-                              autoFocus
-                            />
-                            <div className="flex items-center justify-end gap-1.5">
-                              {targetItem.annotation && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setSymbolAnnotation(undefined);
-                                    setEditingDrdAnnotationKey(null);
-                                  }}
-                                  className="px-2 py-1 text-[11px] text-red-600 hover:bg-red-50 rounded cursor-pointer"
-                                >
-                                  Clear
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => setEditingDrdAnnotationKey(null)}
-                                className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
-                              >
-                                Done
-                              </button>
-                            </div>
-                          </div>
-                        )}
                       </div>
                     );
                   })()}
@@ -4661,6 +4858,40 @@ export function DmnDrdWorkbench({
                       </button>
                     </div>
                   </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[11px] font-medium text-slate-700">
+                        Annotation
+                      </label>
+                      {activeDecision.annotation && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateDecision(activeDecision.id, (d) => ({
+                              ...d,
+                              annotation: undefined,
+                            }))
+                          }
+                          className="text-[11px] text-red-600 hover:underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      ref={drdAnnotationInputRef}
+                      rows={2}
+                      value={activeDecision.annotation || ''}
+                      onChange={(e) =>
+                        updateDecision(activeDecision.id, (d) => ({
+                          ...d,
+                          annotation: e.target.value,
+                        }))
+                      }
+                      placeholder="Add annotation note..."
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
                 </div>
 
                 {/* Aligned Task / Decision Properties (Same as BPMN Task Inspector) */}
@@ -5045,6 +5276,48 @@ export function DmnDrdWorkbench({
                     </button>
                   </div>
                 </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] font-medium text-slate-700">
+                      Annotation
+                    </label>
+                    {selectedInputData.annotation && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            inputData: dmnModel.inputData.map((i) =>
+                              i.id === selectedInputData.id
+                                ? { ...i, annotation: undefined }
+                                : i
+                            ),
+                          })
+                        }
+                        className="text-[11px] text-red-600 hover:underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    ref={drdAnnotationInputRef}
+                    rows={2}
+                    value={selectedInputData.annotation || ''}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        inputData: dmnModel.inputData.map((i) =>
+                          i.id === selectedInputData.id
+                            ? { ...i, annotation: e.target.value }
+                            : i
+                        ),
+                      })
+                    }
+                    placeholder="Add annotation note..."
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
                 <div className="space-y-2 pt-2 border-t border-slate-200">
                   <p className="text-xs font-semibold text-slate-800">
                     Provided Schema Variables
@@ -5293,6 +5566,48 @@ export function DmnDrdWorkbench({
                       <Wand2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] font-medium text-slate-700">
+                      Annotation
+                    </label>
+                    {selectedKnowledgeSource.annotation && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                              k.id === selectedKnowledgeSource.id
+                                ? { ...k, annotation: undefined }
+                                : k
+                            ),
+                          })
+                        }
+                        className="text-[11px] text-red-600 hover:underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    ref={drdAnnotationInputRef}
+                    rows={2}
+                    value={selectedKnowledgeSource.annotation || ''}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                          k.id === selectedKnowledgeSource.id
+                            ? { ...k, annotation: e.target.value }
+                            : k
+                        ),
+                      })
+                    }
+                    placeholder="Add annotation note..."
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
                 </div>
 
                 {selectedKnowledgeSource.sourceType === 'database' && (
@@ -5748,6 +6063,49 @@ export function DmnDrdWorkbench({
                   <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
                     {drds.find((g) => g.id === activeDrdId)?.name || dmnModel.name}
                   </h3>
+                </div>
+                <div>
+                  <label
+                    htmlFor="drd-overview-name-input"
+                    className="block text-[11px] font-medium text-slate-700 mb-1"
+                  >
+                    DRD Name
+                  </label>
+                  <input
+                    id="drd-overview-name-input"
+                    type="text"
+                    value={drds.find((g) => g.id === activeDrdId)?.name ?? ''}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      const nextDrds = drds.map((g) =>
+                        g.id === activeDrdId ? { ...g, name: nextName } : g
+                      );
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        ...(drds.length === 1 ? { name: nextName } : {}),
+                        drds: nextDrds,
+                        activeDrdId,
+                      });
+                    }}
+                    onBlur={(e) => {
+                      if (!e.target.value.trim()) {
+                        const fallbackName = `DRD Diagram ${
+                          drds.findIndex((g) => g.id === activeDrdId) + 1
+                        }`;
+                        const nextDrds = drds.map((g) =>
+                          g.id === activeDrdId ? { ...g, name: fallbackName } : g
+                        );
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          ...(drds.length === 1 ? { name: fallbackName } : {}),
+                          drds: nextDrds,
+                          activeDrdId,
+                        });
+                      }
+                    }}
+                    placeholder="Enter DRD name..."
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
                 </div>
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1.5 text-xs text-slate-600">
                   <p>

@@ -61,7 +61,8 @@ interface WorkspaceSidebarProps {
   onSelectDrd?: (drdId: string) => void;
   onSelectProcess: (processId: string) => void;
   onSelectSubProcess: (processId: string, subProcessId: string) => void;
-  onAddDecision: (kind?: DmnDecisionKind) => void;
+  onAddDecision: (kind?: DmnDecisionKind, drdId?: string) => void;
+  onAddDrd?: () => void;
   onAddProcess: () => void;
   onAddBpmnObject: (kind: 'node' | 'pool', nodeType?: BpmnNodeType) => void;
   onAddDrdObject: (kind: DrdAddCommand['kind']) => void;
@@ -99,6 +100,7 @@ export function WorkspaceSidebar({
   onSelectProcess,
   onSelectSubProcess,
   onAddDecision,
+  onAddDrd,
   onAddProcess,
   onAddBpmnObject,
   onAddDrdObject,
@@ -416,21 +418,12 @@ export function WorkspaceSidebar({
             <div className="flex items-center gap-0.5">
               <button
                 type="button"
-                onClick={() => onAddDecision('decisionTable')}
+                onClick={() => onAddDrd?.()}
                 className="p-1 text-slate-500 hover:text-blue-600 rounded cursor-pointer"
-                title="Add DMN Decision Table"
-                aria-label="Add DMN Decision Table"
+                title="Add DRD"
+                aria-label="Add DRD"
               >
                 <Plus className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onAddDecision('literalExpression')}
-                className="px-1 py-0.5 text-[10px] font-mono font-bold text-violet-700 hover:bg-violet-50 rounded cursor-pointer"
-                title="Add FEEL Expression"
-                aria-label="Add FEEL Expression"
-              >
-                +{'{}'}
               </button>
             </div>
           </div>
@@ -475,7 +468,6 @@ export function WorkspaceSidebar({
                           type="button"
                           onClick={() => {
                             onSelectDrd?.(drd.id);
-                            if (items[0]) onSelectDecision(items[0].id);
                             onSelectMode('dmn');
                           }}
                           title={`Open DRD "${drd.name}"`}
@@ -489,9 +481,40 @@ export function WorkspaceSidebar({
                           <span className="truncate">{drd.name}</span>
                         </button>
                       </div>
-                      <span className="px-1.5 py-0.5 text-[10px] font-mono text-slate-500 bg-slate-100 rounded tabular-nums shrink-0">
-                        {isSearching ? `${items.length}/${totalCount}` : totalCount}
-                      </span>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCollapsedDrds((prev) => ({
+                              ...prev,
+                              [drd.id]: false,
+                            }));
+                            onAddDecision('decisionTable', drd.id);
+                          }}
+                          className="p-1 text-slate-500 hover:text-blue-600 rounded cursor-pointer"
+                          title={`Add DMN Decision Table to "${drd.name}"`}
+                          aria-label={`Add DMN Decision Table to ${drd.name}`}
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCollapsedDrds((prev) => ({
+                              ...prev,
+                              [drd.id]: false,
+                            }));
+                            onAddDecision('literalExpression', drd.id);
+                          }}
+                          className="px-1 py-0.5 text-[10px] font-mono font-bold text-violet-700 hover:bg-violet-50 rounded cursor-pointer"
+                          title={`Add FEEL Expression to "${drd.name}"`}
+                          aria-label={`Add FEEL Expression to ${drd.name}`}
+                        >
+                          +{'{}'}
+                        </button>
+                      </div>
                     </div>
 
                     {isExpanded && (
@@ -521,7 +544,7 @@ export function WorkspaceSidebar({
                                   })
                                 }
                                 onDragEnd={clearModelerDrag}
-                                title="Click to open, or drag onto BPMN canvas to link as a Task"
+                                title="Click to open, or drag onto BPMN or DRD canvas"
                                 onClick={() => {
                                   onSelectDecision(dec.id);
                                   onSelectMode('dmn');

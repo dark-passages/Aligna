@@ -20,7 +20,9 @@ interface LaunchHubProps {
   savedProjects: WorkspaceProject[];
   loadingSaved?: boolean;
   storageEstimate?: BrowserStorageEstimate | null;
+  hideHeaderLogo?: boolean;
   onOpenProject: (project: WorkspaceProject, importSummary?: ImportedFilesSummary) => void;
+  onImportFiles?: (files: { name: string; content: string }[], workspaceName: string) => void;
   onCreateBlank: (name: string) => void;
   onOpenDemo: (demoKey: 'loan' | 'claim') => void;
   onDeleteProject: (projectId: string) => void;
@@ -30,7 +32,9 @@ export function LaunchHub({
   savedProjects,
   loadingSaved = false,
   storageEstimate,
+  hideHeaderLogo = false,
   onOpenProject,
+  onImportFiles,
   onCreateBlank,
   onOpenDemo,
   onDeleteProject,
@@ -70,10 +74,12 @@ export function LaunchHub({
       setImportError('Select at least one .bpmn or .dmn file to open.');
       return;
     }
-    const { project, summary } = importCamundaFiles(
-      queuedFiles,
-      importName.trim() || 'Imported Workspace'
-    );
+    const targetName = importName.trim() || 'Imported Workspace';
+    if (onImportFiles) {
+      onImportFiles(queuedFiles, targetName);
+      return;
+    }
+    const { project, summary } = importCamundaFiles(queuedFiles, targetName);
     onOpenProject(project, summary);
   };
 
@@ -85,7 +91,10 @@ export function LaunchHub({
             src={alignaLogo}
             alt="Aligna logo"
             referrerPolicy="no-referrer"
-            className="w-7 h-7 rounded-full object-cover border border-slate-200 shadow-xs shrink-0"
+            data-aligna-header-logo="true"
+            className={`w-7 h-7 rounded-full object-cover border border-slate-200 shadow-xs shrink-0 ${
+              hideHeaderLogo ? 'opacity-0' : 'opacity-100'
+            }`}
           />
           <span className="font-display text-base font-bold tracking-tight text-slate-900">
             Aligna

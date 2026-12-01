@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Plus, SlidersHorizontal, Wand2, X } from 'lucide-react';
 import { generateMeaningfulId } from '../engine/idGenerator';
-import { humanizeVariableName } from '../engine/schemaSync';
 import { SchemaField, SchemaFieldType } from '../types/model';
 
 export interface ParameterPropertiesDraft {
@@ -112,7 +111,7 @@ export function ParameterPropertiesModal({
       return;
     }
     onSave({
-      friendlyName: friendlyName.trim() || humanizeVariableName(cleanPath),
+      friendlyName: friendlyName.trim(),
       path: cleanPath,
       type,
       enumValues: type === 'enum' ? enumValues : [],

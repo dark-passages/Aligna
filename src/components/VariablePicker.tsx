@@ -13,7 +13,6 @@ import {
 } from 'lucide-react';
 import { generateMeaningfulId } from '../engine/idGenerator';
 import { normalizeDmnBooleanCell } from '../engine/juel';
-import { humanizeVariableName } from '../engine/schemaSync';
 import {
   DatabaseSource,
   DmnDecisionTable,
@@ -204,7 +203,7 @@ export function VariablePicker({
 
   const handleCreateSubmit = () => {
     const cleanPath = newPath.trim();
-    const cleanFriendly = newFriendlyName.trim() || humanizeVariableName(cleanPath);
+    const cleanFriendly = newFriendlyName.trim();
 
     if (!cleanPath) {
       setCreateError('Variable name / path is required (e.g. applicant.annualIncome).');
@@ -301,12 +300,20 @@ export function VariablePicker({
                 }`}
               >
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold text-slate-900 truncate">
-                    {v.friendlyName}
-                  </p>
-                  <p className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
-                    {v.path}
-                  </p>
+                  {v.friendlyName ? (
+                    <>
+                      <p className="text-xs font-semibold text-slate-900 truncate">
+                        {v.friendlyName}
+                      </p>
+                      <p className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                        {v.path}
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-xs font-mono font-semibold text-slate-900 truncate">
+                      {v.path}
+                    </p>
+                  )}
                 </div>
                 <div className="text-right shrink-0">
                   <span className="text-[11px] font-mono text-slate-600">
@@ -683,12 +690,20 @@ export function VariablePicker({
         <div className="min-w-0 flex items-center gap-2">
           {selectedVar ? (
             <div className="min-w-0 flex items-center gap-1.5">
-              <span className="font-medium text-slate-900 truncate">
-                {selectedVar.friendlyName}
-              </span>
-              <span className="text-[11px] font-mono text-slate-400 truncate">
-                ({selectedVar.path})
-              </span>
+              {selectedVar.friendlyName ? (
+                <>
+                  <span className="font-medium text-slate-900 truncate">
+                    {selectedVar.friendlyName}
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-400 truncate">
+                    ({selectedVar.path})
+                  </span>
+                </>
+              ) : (
+                <span className="font-mono font-medium text-slate-900 truncate">
+                  {selectedVar.path}
+                </span>
+              )}
             </div>
           ) : value ? (
             <span className="font-mono text-amber-700 truncate">{value} (unbound)</span>

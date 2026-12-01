@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Plus, Wand2, X } from 'lucide-react';
+import { Plus, Search, Wand2, X } from 'lucide-react';
 import { ensureDmnDrds } from '../engine/dmnDefaults';
 import { generatePrefixedId } from '../engine/idGenerator';
 import { DmnDecisionKind, DmnModel } from '../types/model';
@@ -35,15 +35,28 @@ export function TaskCreationModal({
   const isExpr = taskKind === 'literalExpression';
   const { drds, activeDrdId } = ensureDmnDrds(dmnModel);
 
-  const matchingDecisions = dmnModel.decisions.filter((d) =>
-    isExpr
-      ? d.decisionKind === 'literalExpression'
-      : d.decisionKind !== 'literalExpression'
+  const matchingDecisions = useMemo(
+    () =>
+      dmnModel.decisions
+        .filter((d) =>
+          isExpr
+            ? d.decisionKind === 'literalExpression'
+            : d.decisionKind !== 'literalExpression'
+        )
+        .sort((a, b) =>
+          (a.name || a.decisionKey).localeCompare(
+            b.name || b.decisionKey,
+            undefined,
+            { sensitivity: 'base', numeric: true }
+          )
+        ),
+    [dmnModel.decisions, isExpr]
   );
 
   const [mode, setMode] = useState<'existing' | 'new'>(
     matchingDecisions.length > 0 ? 'existing' : 'new'
   );
+  const [existingQuery, setExistingQuery] = useState('');
   const [selectedExistingId, setSelectedExistingId] = useState<string>(
     matchingDecisions[0]?.id || ''
   );
@@ -55,13 +68,35 @@ export function TaskCreationModal({
   const [newDrdName, setNewDrdName] = useState('');
   const [error, setError] = useState<string | null>(null);
 
+  const filteredMatchingDecisions = useMemo(() => {
+    const q = existingQuery.trim().toLowerCase();
+    if (!q) return matchingDecisions;
+    return matchingDecisions.filter((d) => {
+      const drd = drds.find((g) => g.id === (d.drdId || drds[0]?.id));
+      return (
+        d.name.toLowerCase().includes(q) ||
+        d.decisionKey.toLowerCase().includes(q) ||
+        (drd?.name || '').toLowerCase().includes(q)
+      );
+    });
+  }, [matchingDecisions, existingQuery, drds]);
+
   useEffect(() => {
     if (!open) return;
-    const matched = dmnModel.decisions.filter((d) =>
-      taskKind === 'literalExpression'
-        ? d.decisionKind === 'literalExpression'
-        : d.decisionKind !== 'literalExpression'
-    );
+    const matched = dmnModel.decisions
+      .filter((d) =>
+        taskKind === 'literalExpression'
+          ? d.decisionKind === 'literalExpression'
+          : d.decisionKind !== 'literalExpression'
+      )
+      .sort((a, b) =>
+        (a.name || a.decisionKey).localeCompare(
+          b.name || b.decisionKey,
+          undefined,
+          { sensitivity: 'base', numeric: true }
+        )
+      );
+    setExistingQuery('');
     const { drds: curDrds, activeDrdId: curDrdId } = ensureDmnDrds(dmnModel);
     const nextIdx = dmnModel.decisions.length + 1;
     const defaultName =
@@ -220,40 +255,67 @@ export function TaskCreationModal({
                   </button>
                 </div>
               ) : (
-                <div className="border border-slate-200 rounded-md divide-y divide-slate-100 max-h-56 overflow-y-auto">
-                  {matchingDecisions.map((dec) => {
-                    const drd = drds.find((g) => g.id === (dec.drdId || drds[0]?.id));
-                    const isSel = selectedExistingId === dec.id;
-                    return (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-md">
+                    <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <input
+                      type="text"
+                      value={existingQuery}
+                      onChange={(e) => setExistingQuery(e.target.value)}
+                      placeholder="Search alphabetically by name, decisionRef, or DRD..."
+                      className="w-full bg-transparent text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                    />
+                    {existingQuery && (
                       <button
-                        key={dec.id}
                         type="button"
-                        onClick={() => setSelectedExistingId(dec.id)}
-                        className={`w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
-                          isSel ? 'bg-blue-50 text-blue-900' : 'hover:bg-slate-50'
-                        }`}
+                        onClick={() => setExistingQuery('')}
+                        className="text-slate-400 hover:text-slate-700 cursor-pointer"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          {isExpr ? (
-                            <ExpressionBracesIcon size={14} />
-                          ) : (
-                            <DmnTableIcon size={14} />
-                          )}
-                          <div className="min-w-0">
-                            <p className="font-semibold text-slate-900 truncate">
-                              {dec.name}
-                            </p>
-                            <p className="text-[11px] font-mono text-slate-500 truncate">
-                              {dec.decisionKey} · {drd?.name || 'Main DRD'}
-                            </p>
-                          </div>
-                        </div>
-                        <span className="text-[11px] text-slate-500 shrink-0 tabular-nums">
-                          {dec.inputs.length} in · {dec.outputs.length} out
-                        </span>
+                        <X className="w-3.5 h-3.5" />
                       </button>
-                    );
-                  })}
+                    )}
+                  </div>
+                  <div className="border border-slate-200 rounded-md divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                    {filteredMatchingDecisions.length === 0 ? (
+                      <p className="p-4 text-center text-slate-500">
+                        No matching {isExpr ? 'FEEL Expressions' : 'DMN Decision Tables'}.
+                      </p>
+                    ) : (
+                      filteredMatchingDecisions.map((dec) => {
+                        const drd = drds.find((g) => g.id === (dec.drdId || drds[0]?.id));
+                        const isSel = selectedExistingId === dec.id;
+                        return (
+                          <button
+                            key={dec.id}
+                            type="button"
+                            onClick={() => setSelectedExistingId(dec.id)}
+                            className={`w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                              isSel ? 'bg-blue-50 text-blue-900' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {isExpr ? (
+                                <ExpressionBracesIcon size={14} />
+                              ) : (
+                                <DmnTableIcon size={14} />
+                              )}
+                              <div className="min-w-0">
+                                <p className="font-semibold text-slate-900 truncate">
+                                  {dec.name}
+                                </p>
+                                <p className="text-[11px] font-mono text-slate-500 truncate">
+                                  {dec.decisionKey} · {drd?.name || 'Main DRD'}
+                                </p>
+                              </div>
+                            </div>
+                            <span className="text-[11px] text-slate-500 shrink-0 tabular-nums">
+                              {dec.inputs.length} in · {dec.outputs.length} out
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
               )}
             </div>

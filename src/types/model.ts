@@ -355,7 +355,9 @@ export type BpmnEventDefinition =
   | 'terminate'
   | 'link'
   | 'compensate'
-  | 'cancel';
+  | 'cancel'
+  | 'multiple'
+  | 'parallelMultiple';
 
 export type CamundaMapDecisionResult =
   | 'singleEntry'
