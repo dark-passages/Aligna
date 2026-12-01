@@ -482,6 +482,11 @@ export function sortDecisionsTopologically(dmnModel: DmnModel, targetDecisionId?
   return { orderedDecisionIds: ordered, hasCycle, cycleNodes };
 }
 
+const getDmnInputKey = (col: DmnDecisionTable['inputs'][number]): string =>
+  col.inputMode === 'expression'
+    ? col.inputExpression?.trim() || col.inputVariable || col.label || col.id
+    : col.schemaPath || col.inputVariable || col.id;
+
 export function evaluateSingleDecision(
   decision: DmnDecisionTable,
   contextVars: Record<string, unknown>
@@ -490,18 +495,49 @@ export function evaluateSingleDecision(
   const resolvedInputs: Record<string, unknown> = {};
 
   for (const col of decision.inputs) {
+    const key = getDmnInputKey(col);
+    if (col.inputMode === 'expression') {
+      const expr = (col.inputExpression || '').trim();
+      if (!expr) {
+        errors.push(
+          `Input expression for "${col.label || col.inputVariable || col.id}" is empty.`
+        );
+        resolvedInputs[key] = undefined;
+      } else {
+        try {
+          const evalScope = structuredClone(contextVars) as Record<string, unknown>;
+          if (col.inputVariable && !(col.inputVariable in evalScope)) {
+            const fallbackVal = getValueAtPath(contextVars, col.schemaPath);
+            if (fallbackVal !== undefined) {
+              evalScope[col.inputVariable] = fallbackVal;
+            }
+          }
+          resolvedInputs[key] = evaluateFeelExpression(expr, evalScope);
+        } catch (err) {
+          errors.push(
+            `Input expression "${expr}" failed: ${
+              err instanceof Error ? err.message : 'Invalid FEEL syntax'
+            }`
+          );
+          resolvedInputs[key] = undefined;
+        }
+      }
+      continue;
+    }
+
     let val = getValueAtPath(contextVars, col.schemaPath);
     if (val === undefined && col.inputVariable) {
       val = getValueAtPath(contextVars, col.inputVariable);
     }
-    resolvedInputs[col.schemaPath || col.inputVariable || col.id] = val;
+    resolvedInputs[key] = val;
   }
 
   if (decision.decisionKind === 'literalExpression') {
     const evalScope = structuredClone(contextVars);
     for (const col of decision.inputs) {
-      if (col.inputVariable && !(col.inputVariable in evalScope)) {
-        evalScope[col.inputVariable] = resolvedInputs[col.schemaPath || col.inputVariable || col.id];
+      const key = getDmnInputKey(col);
+      if (col.inputVariable && (!(col.inputVariable in evalScope) || col.inputMode === 'expression')) {
+        evalScope[col.inputVariable] = resolvedInputs[key];
       }
     }
 
@@ -541,7 +577,7 @@ export function evaluateSingleDecision(
   decision.rules.forEach((rule, idx) => {
     const allMatch = decision.inputs.every((col) => {
       const expr = rule.inputEntries[col.id] ?? '-';
-      const inputVal = resolvedInputs[col.schemaPath || col.inputVariable || col.id];
+      const inputVal = resolvedInputs[getDmnInputKey(col)];
       return evaluateUnaryTest(expr, inputVal, col.typeRef);
     });
 

@@ -74,6 +74,10 @@ export type DmnCollectAggregator = 'NONE' | 'SUM' | 'MIN' | 'MAX' | 'COUNT';
 export interface DmnInputColumn {
   id: string;
   label: string;
+  /** Whether this column binds to a schema variable path or evaluates a FEEL expression */
+  inputMode?: 'variable' | 'expression';
+  /** Custom FEEL expression when inputMode === 'expression' (e.g. "applicant.income / 12") */
+  inputExpression?: string;
   /** Strongly typed binding to a path in ProcessSchema (e.g. "applicant.creditScore" or "db.delinquencyCount" or "creditScore.tier") */
   schemaPath: string;
   typeRef: CamundaTypeRef;

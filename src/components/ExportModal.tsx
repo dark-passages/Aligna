@@ -7,6 +7,7 @@ import {
   exportProjectCompanionJson,
 } from '../engine/camundaXml';
 import { schemaToJsonSchema } from '../engine/schemaSync';
+import { sortByAlpha } from '../engine/sortUtils';
 import { ValidationDiagnostic, WorkspaceProject } from '../types/model';
 
 interface ExportModalProps {
@@ -48,12 +49,14 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
 
   const filteredProcesses = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return project.processes;
-    return project.processes.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.processKey.toLowerCase().includes(q)
-    );
+    const list = !q
+      ? project.processes
+      : project.processes.filter(
+          (p) =>
+            p.name.toLowerCase().includes(q) ||
+            p.processKey.toLowerCase().includes(q)
+        );
+    return sortByAlpha(list, (p) => `${p.processKey}.bpmn`);
   }, [project.processes, searchQuery]);
 
   const visibleProcesses = useMemo(() => {

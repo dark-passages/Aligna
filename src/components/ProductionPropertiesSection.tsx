@@ -7,6 +7,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
+import { compareAlpha } from '../engine/sortUtils';
 import {
   BpmnExecutionListener,
   BpmnMultiInstanceConfig,
@@ -410,11 +411,13 @@ export function NodeProductionSection({
               className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
             >
               <option value="">-- Select or type custom key above --</option>
-              {allProcesses.map((p) => (
-                <option key={p.id} value={p.processKey}>
-                  {p.name} ({p.processKey})
-                </option>
-              ))}
+              {[...allProcesses]
+                .sort((a, b) => compareAlpha(a.name || a.processKey, b.name || b.processKey))
+                .map((p) => (
+                  <option key={p.id} value={p.processKey}>
+                    {p.name} ({p.processKey})
+                  </option>
+                ))}
             </select>
           </div>
 

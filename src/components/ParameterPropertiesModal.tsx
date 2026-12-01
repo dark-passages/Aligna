@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Plus, SlidersHorizontal, Wand2, X } from 'lucide-react';
 import { generateMeaningfulId } from '../engine/idGenerator';
+import { sortByAlpha } from '../engine/sortUtils';
 import { SchemaField, SchemaFieldType } from '../types/model';
 
 export interface ParameterPropertiesDraft {
@@ -228,7 +229,7 @@ export function ParameterPropertiesModal({
                   className="w-full px-3 py-2 font-mono border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
                   <option value="">-- Select default --</option>
-                  {enumValues.map((opt) => (
+                  {sortByAlpha(enumValues, (x) => x).map((opt) => (
                     <option key={opt} value={opt}>
                       {opt}
                     </option>
@@ -264,7 +265,7 @@ export function ParameterPropertiesModal({
                 </label>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {enumValues.map((opt) => (
+                {sortByAlpha(enumValues, (x) => x).map((opt) => (
                   <span
                     key={opt}
                     className="inline-flex items-center gap-1 px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded text-slate-800"

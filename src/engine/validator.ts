@@ -18,7 +18,7 @@ import {
   validateJuelExpression,
   validateUnaryTest,
 } from './juel';
-import { flattenSchemaVariables, toCamundaTypeRef } from './schemaSync';
+import { flattenSchemaVariables, setValueAtPath, toCamundaTypeRef } from './schemaSync';
 
 /**
  * Collects all schema paths required by a DMN decision and its upstream DRD dependencies.
@@ -39,6 +39,7 @@ export function getTransitiveDmnInputs(
     if (!dec) continue;
 
     for (const inp of dec.inputs) {
+      if (inp.inputMode === 'expression') continue;
       if (!inp.schemaPath) continue;
       if (inp.sourceKind === 'dmnOutput' && upstreamOutputs.has(inp.schemaPath)) {
         continue;
@@ -483,6 +484,54 @@ function validateDecisionTable(
   }
 
   for (const inp of decision.inputs) {
+    if (inp.inputMode === 'expression') {
+      const expr = (inp.inputExpression || '').trim();
+      if (!expr) {
+        diagnostics.push({
+          id: `diag_dmn_in_expr_empty_${decision.id}_${inp.id}`,
+          severity: 'error',
+          scope: 'dmn',
+          targetId: decision.id,
+          subTargetId: inp.id,
+          title: `Empty DMN input expression "${inp.label || inp.inputVariable || inp.id}"`,
+          message: `Input "${inp.label || inp.id}" in "${decision.name}" is set to Expression mode and needs a valid FEEL expression.`,
+        });
+      } else {
+        try {
+          const sampleCtx: Record<string, unknown> = {};
+          for (const sv of varByPath.values()) {
+            const sampleVal =
+              sv.type === 'integer' || sv.type === 'double'
+                ? 1
+                : sv.type === 'boolean'
+                ? false
+                : sv.type === 'date'
+                ? '2025-01-01'
+                : 'sample';
+            setValueAtPath(sampleCtx, sv.path, sampleVal);
+          }
+          if (inp.inputVariable && !(inp.inputVariable in sampleCtx)) {
+            sampleCtx[inp.inputVariable] = 0;
+          }
+          evaluateFeelExpression(expr, sampleCtx);
+        } catch (err) {
+          diagnostics.push({
+            id: `diag_dmn_in_expr_syntax_${decision.id}_${inp.id}`,
+            severity: 'error',
+            scope: 'dmn',
+            targetId: decision.id,
+            subTargetId: inp.id,
+            title: `Invalid DMN input expression "${inp.label || inp.inputVariable || inp.id}"`,
+            message:
+              err instanceof Error
+                ? err.message
+                : `Unable to parse FEEL expression "${expr}".`,
+          });
+        }
+      }
+      continue;
+    }
+
     const schemaVar = varByPath.get(inp.schemaPath);
     if (!inp.schemaPath || !schemaVar) {
       diagnostics.push({
@@ -614,7 +663,8 @@ function validateDecisionTable(
 
   decision.rules.forEach((rule, rowIdx) => {
     for (const inp of decision.inputs) {
-      const schemaVar = varByPath.get(inp.schemaPath);
+      const schemaVar =
+        inp.inputMode === 'expression' ? undefined : varByPath.get(inp.schemaPath);
       const cell = rule.inputEntries[inp.id] ?? '-';
       const check = validateUnaryTest(cell, inp.typeRef, schemaVar?.enumValues);
       if (!check.valid) {

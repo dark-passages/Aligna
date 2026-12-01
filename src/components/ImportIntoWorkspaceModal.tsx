@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { FileCode2, Trash2, Upload, X } from 'lucide-react';
 import { ImportConflictPolicy } from '../engine/mergeImport';
+import { sortByAlpha } from '../engine/sortUtils';
 import { readUploadedModelFiles, UploadedModelFile } from '../engine/zipUpload';
 
 interface ImportIntoWorkspaceModalProps {
@@ -139,7 +140,7 @@ export function ImportIntoWorkspaceModal({
               </button>
             </div>
             <div className="divide-y divide-slate-100 border border-slate-200 rounded-md max-h-36 overflow-y-auto">
-              {queuedFiles.map((f) => (
+              {sortByAlpha(queuedFiles, (f) => f.name).map((f) => (
                 <div
                   key={f.name}
                   className="px-3 py-1.5 flex items-center justify-between text-xs bg-white"

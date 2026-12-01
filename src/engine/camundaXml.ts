@@ -64,7 +64,16 @@ export interface OperatonCompanionData {
       versionTag?: string;
       description?: string;
       annotation?: string;
-      inputs?: { id?: string; label?: string; inputVariable?: string; typeRef?: CamundaTypeRef; schemaPath: string; sourceKind?: 'process' | 'database' | 'dmnOutput' }[];
+      inputs?: {
+        id?: string;
+        label?: string;
+        inputMode?: 'variable' | 'expression';
+        inputExpression?: string;
+        inputVariable?: string;
+        typeRef?: CamundaTypeRef;
+        schemaPath: string;
+        sourceKind?: 'process' | 'database' | 'dmnOutput';
+      }[];
       outputs?: { id?: string; label?: string; name: string; schemaPath: string; typeRef?: CamundaTypeRef; allowedValues?: string[] }[];
     }[];
     inputData?: {
@@ -120,6 +129,8 @@ export function exportProjectCompanionJson(project: WorkspaceProject): string {
         inputs: dec.inputs.map((inp) => ({
           id: inp.id,
           label: inp.label,
+          inputMode: inp.inputMode,
+          inputExpression: inp.inputExpression,
           inputVariable: inp.inputVariable,
           typeRef: inp.typeRef,
           schemaPath: inp.schemaPath,
@@ -1160,13 +1171,20 @@ export function exportDmnXml(
     lines.push(`    <decisionTable id="DecisionTable_${escapeXml(dec.decisionKey)}" hitPolicy="${escapeXml(dec.hitPolicy)}"${aggAttr}>`);
 
     for (const col of dec.inputs) {
+      const exprText =
+        col.inputMode === 'expression'
+          ? col.inputExpression || ''
+          : col.schemaPath;
+      const inputVarName =
+        col.inputVariable ||
+        (col.inputMode === 'expression' ? col.id : col.schemaPath);
       const inputVarAttr =
         engineProfile !== 'camunda8'
-          ? ` ${extPrefix}:inputVariable="${escapeXml(col.inputVariable || col.schemaPath)}"`
+          ? ` ${extPrefix}:inputVariable="${escapeXml(inputVarName)}"`
           : '';
       lines.push(`      <input id="${escapeXml(col.id)}" label="${escapeXml(col.label)}"${inputVarAttr}>`);
       lines.push(`        <inputExpression id="InputExpr_${escapeXml(col.id)}" typeRef="${escapeXml(col.typeRef)}">`);
-      lines.push(`          <text>${escapeXml(col.schemaPath)}</text>`);
+      lines.push(`          <text>${escapeXml(exprText)}</text>`);
       lines.push('        </inputExpression>');
       lines.push('      </input>');
     }
@@ -2067,24 +2085,43 @@ export function importCamundaFiles(
           getDirectChildElements(exprEl || inEl, 'text')[0]?.textContent?.trim() ||
           inputVariable ||
           label;
-        const schemaPath = exprText.replace(/\s+/g, '');
         const inpMeta = decMeta?.inputs?.find(
-          (im) => im.id === colId || im.schemaPath === schemaPath
+          (im) => im.id === colId || (im.schemaPath && im.schemaPath === exprText.replace(/\s+/g, ''))
         );
-        const inferredKind =
-          inpMeta?.sourceKind ||
-          (dbExposedPaths.has(schemaPath) ? 'database' : 'process');
+        const isPlainVarPath =
+          /^[a-zA-Z_][a-zA-Z0-9_.]*$/.test(exprText) && !exprText.endsWith('.');
+        const isExpressionMode =
+          inpMeta?.inputMode === 'expression' || !isPlainVarPath;
 
-        ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), inferredKind);
+        if (isExpressionMode) {
+          inputs.push({
+            id: colId,
+            label,
+            inputMode: 'expression',
+            inputExpression: inpMeta?.inputExpression ?? exprText,
+            schemaPath: '',
+            typeRef,
+            sourceKind: 'process',
+            inputVariable: inputVariable || colId,
+          });
+        } else {
+          const schemaPath = exprText.replace(/\s+/g, '');
+          const inferredKind =
+            inpMeta?.sourceKind ||
+            (dbExposedPaths.has(schemaPath) ? 'database' : 'process');
 
-        inputs.push({
-          id: colId,
-          label,
-          schemaPath,
-          typeRef,
-          sourceKind: inferredKind,
-          inputVariable: inputVariable || schemaPath.split('.').pop() || colId,
-        });
+          ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), inferredKind);
+
+          inputs.push({
+            id: colId,
+            label,
+            inputMode: 'variable',
+            schemaPath,
+            typeRef,
+            sourceKind: inferredKind,
+            inputVariable: inputVariable || schemaPath.split('.').pop() || colId,
+          });
+        }
       }
 
       const outputs: DmnOutputColumn[] = [];

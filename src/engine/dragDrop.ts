@@ -12,6 +12,10 @@ export type ModelerDragPayload =
       label?: string;
     }
   | {
+      kind: 'newBpmnTextAnnotation';
+      label?: string;
+    }
+  | {
       kind: 'existingProcess';
       processId: string;
       processKey: string;

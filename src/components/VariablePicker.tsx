@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { generateMeaningfulId } from '../engine/idGenerator';
 import { normalizeDmnBooleanCell } from '../engine/juel';
+import { sortByAlpha } from '../engine/sortUtils';
 import {
   DatabaseSource,
   DmnDecisionTable,
@@ -164,11 +165,21 @@ export function VariablePicker({
         suggested.push(found);
       }
     }
+    const byLabel = (v: FlattenedSchemaVariable) => v.friendlyName || v.path;
     return {
-      suggested,
-      process: filteredVars.filter((v) => v.sourceKind === 'process'),
-      database: filteredVars.filter((v) => v.sourceKind === 'database'),
-      dmnOutput: filteredVars.filter((v) => v.sourceKind === 'dmnOutput'),
+      suggested: sortByAlpha(suggested, byLabel),
+      process: sortByAlpha(
+        filteredVars.filter((v) => v.sourceKind === 'process'),
+        byLabel
+      ),
+      database: sortByAlpha(
+        filteredVars.filter((v) => v.sourceKind === 'database'),
+        byLabel
+      ),
+      dmnOutput: sortByAlpha(
+        filteredVars.filter((v) => v.sourceKind === 'dmnOutput'),
+        byLabel
+      ),
     };
   }, [filteredVars, suggestedItems]);
 
@@ -557,7 +568,7 @@ export function VariablePicker({
                       onChange={(e) => setNewDecId(e.target.value)}
                       className="w-full px-3 py-2 border border-slate-200 rounded-md text-xs bg-white"
                     >
-                      {decisions.map((d) => (
+                      {sortByAlpha(decisions, (d) => `${d.name || d.decisionKey} ${d.decisionKey}`).map((d) => (
                         <option key={d.id} value={d.id}>
                           {d.name} ({d.decisionKey})
                         </option>
@@ -572,7 +583,7 @@ export function VariablePicker({
                       Enumeration Options ({newEnumValues.length})
                     </label>
                     <div className="flex flex-wrap gap-1.5">
-                      {newEnumValues.map((opt) => (
+                      {sortByAlpha(newEnumValues, (x) => x).map((opt) => (
                         <span
                           key={opt}
                           className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono bg-white border border-slate-200 rounded text-slate-800"
@@ -626,7 +637,7 @@ export function VariablePicker({
                       className="w-full px-3 py-2 border border-slate-200 rounded-md font-mono text-xs bg-white"
                     >
                       <option value="">-- Select default option --</option>
-                      {newEnumValues.map((opt) => (
+                      {sortByAlpha(newEnumValues, (x) => x).map((opt) => (
                         <option key={opt} value={opt}>
                           {opt}
                         </option>

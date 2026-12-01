@@ -23,11 +23,14 @@ import {
   Search,
   Square,
   SquarePlus,
+  StickyNote,
   Workflow,
   X,
 } from 'lucide-react';
 import { ensureDmnDrds } from '../engine/dmnDefaults';
 import { clearModelerDrag, startModelerDrag } from '../engine/dragDrop';
+import { compareAlpha } from '../engine/sortUtils';
+import { useResizablePanel } from '../hooks/useResizablePanel';
 import {
   BpmnNodeType,
   DmnDecisionKind,
@@ -36,11 +39,12 @@ import {
   WorkspaceMode,
   WorkspaceProject,
 } from '../types/model';
+import { PanelResizeHandle } from './PanelResizeHandle';
 import { DmnTableIcon, ExpressionBracesIcon } from './TaskIcons';
 
 export interface BpmnAddCommand {
   id: number;
-  kind: 'node' | 'pool';
+  kind: 'node' | 'pool' | 'textAnnotation';
   nodeType?: BpmnNodeType;
 }
 
@@ -64,7 +68,7 @@ interface WorkspaceSidebarProps {
   onAddDecision: (kind?: DmnDecisionKind, drdId?: string) => void;
   onAddDrd?: () => void;
   onAddProcess: () => void;
-  onAddBpmnObject: (kind: 'node' | 'pool', nodeType?: BpmnNodeType) => void;
+  onAddBpmnObject: (kind: 'node' | 'pool' | 'textAnnotation', nodeType?: BpmnNodeType) => void;
   onAddDrdObject: (kind: DrdAddCommand['kind']) => void;
   onOpenDiagnosticsDrawer: () => void;
 }
@@ -72,7 +76,7 @@ interface WorkspaceSidebarProps {
 const BPMN_ADD_BUTTONS: {
   key: string;
   label: string;
-  kind: 'node' | 'pool';
+  kind: 'node' | 'pool' | 'textAnnotation';
   nodeType?: BpmnNodeType;
   hint: string;
 }[] = [
@@ -83,6 +87,7 @@ const BPMN_ADD_BUTTONS: {
   { key: 'pool', label: 'Pool / Participant', kind: 'pool', hint: 'Click or drag onto canvas to add Pool / Participant' },
   { key: 'dataObjectReference', label: 'Data Object', kind: 'node', nodeType: 'dataObjectReference', hint: 'Click or drag onto canvas to add Data Object' },
   { key: 'dataStoreReference', label: 'Data Store', kind: 'node', nodeType: 'dataStoreReference', hint: 'Click or drag onto canvas to add Data Store' },
+  { key: 'textAnnotation', label: 'Annotation', kind: 'textAnnotation', hint: 'Click or drag onto canvas to add Annotation' },
 ];
 
 const MAX_VISIBLE_PROCESSES = 60;
@@ -110,6 +115,13 @@ export function WorkspaceSidebar({
   const [collapsedDrds, setCollapsedDrds] = useState<Record<string, boolean>>({});
   const [processesCollapsed, setProcessesCollapsed] = useState(false);
   const [showAllProcesses, setShowAllProcesses] = useState(false);
+  const { width, isDragging, startResize, resetWidth } = useResizablePanel({
+    storageKey: 'aligna_panel_left_sidebar',
+    defaultWidth: 256,
+    minWidth: 200,
+    maxWidth: 480,
+    side: 'left',
+  });
 
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
   const warningCount = diagnostics.filter((d) => d.severity === 'warning').length;
@@ -136,9 +148,12 @@ export function WorkspaceSidebar({
       byDrd.set(targetDrd, list);
     }
 
-    return drds
+    return [...drds]
+      .sort((a, b) => compareAlpha(a.name, b.name))
       .map((g) => {
-        const allItems = byDrd.get(g.id) || [];
+        const allItems = [...(byDrd.get(g.id) || [])].sort((a, b) =>
+          compareAlpha(a.name || a.decisionKey, b.name || b.decisionKey)
+        );
         const drdNameMatch = isSearching && g.name.toLowerCase().includes(q);
         const filteredItems = !isSearching || drdNameMatch
           ? allItems
@@ -158,8 +173,11 @@ export function WorkspaceSidebar({
   }, [drds, project.dmnModel.decisions, isSearching, q]);
 
   const filteredProcesses = useMemo(() => {
-    if (!isSearching) return project.processes;
-    return project.processes.filter((proc) => {
+    const sorted = [...project.processes].sort((a, b) =>
+      compareAlpha(a.name || a.processKey, b.name || b.processKey)
+    );
+    if (!isSearching) return sorted;
+    return sorted.filter((proc) => {
       if (
         proc.name.toLowerCase().includes(q) ||
         proc.processKey.toLowerCase().includes(q)
@@ -189,7 +207,11 @@ export function WorkspaceSidebar({
   const hiddenProcessesCount = filteredProcesses.length - visibleProcesses.length;
 
   return (
-    <aside className="w-64 bg-white border-r border-slate-200 flex flex-col justify-between shrink-0 select-none">
+    <>
+      <aside
+        style={{ width }}
+        className="bg-white flex flex-col justify-between shrink-0 select-none min-w-[200px]"
+      >
       <div className="overflow-y-auto flex-1">
         {/* Top Object Palette (Click OR Drag onto Canvas) */}
         <div className="p-3 border-b border-slate-200 bg-slate-50/60">
@@ -294,6 +316,8 @@ export function WorkspaceSidebar({
                         if (isPoolInsideSubProcess) return;
                         if (btn.kind === 'pool') {
                           startModelerDrag(e, { kind: 'newBpmnPool' });
+                        } else if (btn.kind === 'textAnnotation') {
+                          startModelerDrag(e, { kind: 'newBpmnTextAnnotation' });
                         } else if (btn.nodeType) {
                           startModelerDrag(e, {
                             kind: 'newBpmnNode',
@@ -331,6 +355,9 @@ export function WorkspaceSidebar({
                         )}
                         {btn.key === 'dataStoreReference' && (
                           <Database className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                        )}
+                        {btn.key === 'textAnnotation' && (
+                          <StickyNote className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                         )}
                         <span>{btn.label}</span>
                       </span>
@@ -631,16 +658,20 @@ export function WorkspaceSidebar({
                     !activeSubProcessId;
                   const rootNodesCount = proc.nodes.filter((n) => !n.parentSubProcessId).length;
                   const renderSubTree = (parentId: string | undefined, depth: number) => {
-                    const subs = proc.nodes.filter(
-                      (n) =>
-                        n.type === 'subProcess' &&
-                        (n.parentSubProcessId || undefined) === parentId &&
-                        (!isSearching ||
-                          proc.name.toLowerCase().includes(q) ||
-                          proc.processKey.toLowerCase().includes(q) ||
-                          n.name.toLowerCase().includes(q) ||
-                          n.elementId.toLowerCase().includes(q))
-                    );
+                    const subs = proc.nodes
+                      .filter(
+                        (n) =>
+                          n.type === 'subProcess' &&
+                          (n.parentSubProcessId || undefined) === parentId &&
+                          (!isSearching ||
+                            proc.name.toLowerCase().includes(q) ||
+                            proc.processKey.toLowerCase().includes(q) ||
+                            n.name.toLowerCase().includes(q) ||
+                            n.elementId.toLowerCase().includes(q))
+                      )
+                      .sort((a, b) =>
+                        compareAlpha(a.name || a.elementId, b.name || b.elementId)
+                      );
                     if (subs.length === 0) return null;
                     const indentCls =
                       depth === 0 ? 'pl-6' : depth === 1 ? 'pl-9' : 'pl-12';
@@ -770,5 +801,12 @@ export function WorkspaceSidebar({
         </div>
       </button>
     </aside>
+    <PanelResizeHandle
+      onMouseDown={startResize}
+      onDoubleClick={resetWidth}
+      isDragging={isDragging}
+      ariaLabel="Resize left navigation panel"
+    />
+  </>
   );
 }

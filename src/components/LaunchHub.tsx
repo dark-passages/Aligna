@@ -13,6 +13,7 @@ import {
 import { ImportedFilesSummary, importCamundaFiles } from '../engine/camundaXml';
 import alignaLogo from '../assets/images/aligna_smart_girl_logo_1796035693223.jpg';
 import { BrowserStorageEstimate, formatByteSize } from '../engine/projectStorage';
+import { sortByAlpha } from '../engine/sortUtils';
 import { readUploadedModelFiles } from '../engine/zipUpload';
 import { WorkspaceProject } from '../types/model';
 
@@ -180,7 +181,7 @@ export function LaunchHub({
                     </button>
                   </div>
                   <div className="divide-y divide-slate-100 border border-slate-200 rounded-md max-h-32 overflow-y-auto">
-                    {queuedFiles.map((f) => (
+                    {sortByAlpha(queuedFiles, (f) => f.name).map((f) => (
                       <div
                         key={f.name}
                         className="px-3 py-1.5 flex items-center justify-between text-xs bg-white"
@@ -361,7 +362,7 @@ export function LaunchHub({
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {savedProjects.map((proj) => (
+              {sortByAlpha(savedProjects, (proj) => proj.name).map((proj) => (
                 <div
                   key={proj.id}
                   className="bg-white border border-slate-200 rounded-lg p-4 flex items-start justify-between gap-3 hover:border-slate-300 transition-colors"

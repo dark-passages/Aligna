@@ -23,6 +23,9 @@ import {
   jsonSchemaToProcessSchema,
   schemaToJsonSchema,
 } from '../engine/schemaSync';
+import { sortByAlpha } from '../engine/sortUtils';
+import { useResizablePanel } from '../hooks/useResizablePanel';
+import { PanelResizeHandle } from './PanelResizeHandle';
 import {
   DatabaseColumn,
   DatabaseColumnType,
@@ -97,8 +100,22 @@ export function SchemaWorkbench({
   const [copied, setCopied] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [enumDrafts, setEnumDrafts] = useState<Record<string, string>>({});
+  const [activeEditGroup, setActiveEditGroup] = useState<string | null>(null);
+  const frozenOrdersRef = useRef<Record<string, string[]>>({});
   const autoIdSessionRef = useRef<string | null>(null);
   const focusBaselineRef = useRef<Record<string, string>>({});
+  const {
+    width: rightPanelWidth,
+    isDragging: isResizingRight,
+    startResize: startResizeRight,
+    resetWidth: resetRightWidth,
+  } = useResizablePanel({
+    storageKey: 'aligna_panel_schema_right',
+    defaultWidth: 440,
+    minWidth: 300,
+    maxWidth: 720,
+    side: 'right',
+  });
 
   // Sync visual schema changes -> JSON Schema editor
   useEffect(() => {
@@ -282,6 +299,18 @@ export function SchemaWorkbench({
       );
     }
 
+    const groupKey = `vars:${parentPath || 'root'}`;
+    const sortedFields = sortByAlpha(visibleFields, (f) => f.friendlyName || f.name);
+    const frozenIds = activeEditGroup === groupKey ? frozenOrdersRef.current[groupKey] : null;
+    const orderedFields = frozenIds
+      ? [
+          ...frozenIds
+            .map((id) => sortedFields.find((f) => f.id === id))
+            .filter((f): f is SchemaField => Boolean(f)),
+          ...sortedFields.filter((f) => !frozenIds.includes(f.id)),
+        ]
+      : sortedFields;
+
     return (
       <table className="w-full border-collapse text-xs">
         <thead>
@@ -295,8 +324,21 @@ export function SchemaWorkbench({
             <th className="px-3 py-2 text-right w-28">Actions</th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-slate-100 bg-white">
-          {visibleFields.map((field) => {
+        <tbody
+          className="divide-y divide-slate-100 bg-white"
+          onFocusCapture={() => {
+            if (activeEditGroup !== groupKey) {
+              frozenOrdersRef.current[groupKey] = orderedFields.map((f) => f.id);
+              setActiveEditGroup(groupKey);
+            }
+          }}
+          onBlurCapture={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setActiveEditGroup((prev) => (prev === groupKey ? null : prev));
+            }
+          }}
+        >
+          {orderedFields.map((field) => {
             const fullPath = parentPath ? `${parentPath}.${field.name}` : field.name;
             const isContainer = field.type === 'object' || field.type === 'array';
             const isGeneratedObj = isGeneratedOutputObject(field);
@@ -616,7 +658,7 @@ export function SchemaWorkbench({
                             className="w-full px-1.5 py-1 text-[11px] bg-white border border-slate-200 rounded text-slate-700"
                           >
                             <option value="">Select DB...</option>
-                            {databaseSources.map((db) => (
+                            {sortByAlpha(databaseSources, (db) => db.tableName || db.name).map((db) => (
                               <option key={db.id} value={db.id}>
                                 {db.tableName}
                               </option>
@@ -675,7 +717,7 @@ export function SchemaWorkbench({
                           className="w-full px-2 py-1 text-xs font-mono border border-slate-200 rounded bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
                         >
                           <option value="">Default: (none)</option>
-                          {enumList.map((opt) => (
+                          {sortByAlpha(enumList, (x) => x).map((opt) => (
                             <option key={opt} value={opt}>
                               Default: {opt}
                             </option>
@@ -684,7 +726,7 @@ export function SchemaWorkbench({
 
                         {/* Enum Options Chip List + Builder */}
                         <div className="flex flex-wrap gap-1">
-                          {enumList.map((opt) => (
+                          {sortByAlpha(enumList, (x) => x).map((opt) => (
                             <span
                               key={opt}
                               className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono bg-slate-100 border border-slate-200 rounded text-slate-800"
@@ -881,9 +923,9 @@ export function SchemaWorkbench({
   };
 
   return (
-    <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden bg-slate-50">
-      {/* Left 60%: Visual Schema & Database Sources Builder */}
-      <div className="flex-1 flex flex-col min-w-0 border-r border-slate-200 bg-white">
+    <div className="flex-1 flex min-h-0 overflow-hidden bg-slate-50">
+      {/* Left: Visual Schema & Database Sources Builder */}
+      <div className="flex-1 flex flex-col min-w-0 bg-white">
         <div className="px-5 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
             <button
@@ -965,29 +1007,56 @@ export function SchemaWorkbench({
               <div className="min-w-[780px]">{renderVariablesTable(schema.fields, '', 0)}</div>
             )
           ) : (
-            <div className="p-5 space-y-4">
-              {databaseSources.length === 0 ? (
-                <div className="p-8 text-center border border-dashed border-slate-200 rounded-lg">
-                  <Database className="w-6 h-6 text-slate-300 mx-auto mb-2" />
-                  <p className="text-sm font-medium text-slate-800">No Database Sources configured</p>
-                  <p className="text-xs text-slate-500 mt-1 mb-4">
-                    Register external SQL tables or query sources so DMN tables and Knowledge Sources can bind DB parameters.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={addDatabaseSource}
-                    className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer"
-                  >
-                    Add Database Source
-                  </button>
-                </div>
-              ) : (
-                databaseSources.map((db) => (
-                  <div
-                    key={db.id}
-                    className="border border-slate-200 rounded-lg p-4 space-y-3 bg-white"
-                  >
-                    <div className="flex items-center justify-between gap-3">
+            (() => {
+              const dbGroupKey = 'dbSources';
+              const sortedDbs = sortByAlpha(databaseSources, (d) => d.name || d.tableName);
+              const frozenDbIds =
+                activeEditGroup === dbGroupKey ? frozenOrdersRef.current[dbGroupKey] : null;
+              const orderedDbs = frozenDbIds
+                ? [
+                    ...frozenDbIds
+                      .map((id) => sortedDbs.find((d) => d.id === id))
+                      .filter((d): d is DatabaseSource => Boolean(d)),
+                    ...sortedDbs.filter((d) => !frozenDbIds.includes(d.id)),
+                  ]
+                : sortedDbs;
+              return (
+                <div
+                  className="p-5 space-y-4"
+                  onFocusCapture={() => {
+                    if (activeEditGroup !== dbGroupKey) {
+                      frozenOrdersRef.current[dbGroupKey] = orderedDbs.map((d) => d.id);
+                      setActiveEditGroup(dbGroupKey);
+                    }
+                  }}
+                  onBlurCapture={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setActiveEditGroup((prev) => (prev === dbGroupKey ? null : prev));
+                    }
+                  }}
+                >
+                  {databaseSources.length === 0 ? (
+                    <div className="p-8 text-center border border-dashed border-slate-200 rounded-lg">
+                      <Database className="w-6 h-6 text-slate-300 mx-auto mb-2" />
+                      <p className="text-sm font-medium text-slate-800">No Database Sources configured</p>
+                      <p className="text-xs text-slate-500 mt-1 mb-4">
+                        Register external SQL tables or query sources so DMN tables and Knowledge Sources can bind DB parameters.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={addDatabaseSource}
+                        className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer"
+                      >
+                        Add Database Source
+                      </button>
+                    </div>
+                  ) : (
+                    orderedDbs.map((db) => (
+                      <div
+                        key={db.id}
+                        className="border border-slate-200 rounded-lg p-4 space-y-3 bg-white"
+                      >
+                        <div className="flex items-center justify-between gap-3">
                       <input
                         type="text"
                         value={db.name}
@@ -1514,12 +1583,24 @@ export function SchemaWorkbench({
                 ))
               )}
             </div>
+              );
+            })()
           )}
         </div>
       </div>
 
+      <PanelResizeHandle
+        onMouseDown={startResizeRight}
+        onDoubleClick={resetRightWidth}
+        isDragging={isResizingRight}
+        ariaLabel="Resize JSON schema panel"
+      />
+
       {/* Right 40%: Live Bi-Directional JSON Schema Editor */}
-      <div className="w-full lg:w-[440px] xl:w-[480px] flex flex-col bg-slate-50 shrink-0">
+      <div
+        style={{ width: rightPanelWidth }}
+        className="flex flex-col bg-slate-50 shrink-0"
+      >
         <div className="px-4 py-3 border-b border-slate-200 bg-white flex items-center justify-between">
           <div>
             <h3 className="font-display text-xs font-semibold text-slate-900">

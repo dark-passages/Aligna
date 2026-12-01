@@ -22,6 +22,7 @@ import {
   validateBpmnXmlWithModdle,
   validateDmnXmlWithModdle,
 } from '../engine/operatonModdle';
+import { sortByAlpha } from '../engine/sortUtils';
 import {
   ConsistencyRuleSettings,
   ValidationDiagnostic,
@@ -74,7 +75,7 @@ export function BottomDrawer({
 
   const filteredDiagnostics = useMemo(() => {
     const q = diagSearch.trim().toLowerCase();
-    return diagnostics.filter((d) => {
+    const list = diagnostics.filter((d) => {
       if (severityFilter !== 'all' && d.severity !== severityFilter) return false;
       if (scopeFilter !== 'all' && d.scope !== scopeFilter) return false;
       if (
@@ -87,6 +88,7 @@ export function BottomDrawer({
       }
       return true;
     });
+    return sortByAlpha(list, (d) => `${d.title} ${d.message}`);
   }, [diagnostics, severityFilter, scopeFilter, diagSearch]);
 
   const visibleDiagnostics = useMemo(() => {
@@ -315,7 +317,7 @@ export function BottomDrawer({
             </>
           ) : tab === 'rules' ? (
             <div className="flex-1 overflow-y-auto p-4 grid grid-cols-1 md:grid-cols-2 gap-3 bg-slate-50/50">
-              {CONSISTENCY_RULE_CATALOG.map((meta) => {
+              {sortByAlpha(CONSISTENCY_RULE_CATALOG, (meta) => meta.title).map((meta) => {
                 const enabled = Boolean(rules[meta.key]);
                 return (
                   <div

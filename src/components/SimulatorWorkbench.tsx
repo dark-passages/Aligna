@@ -17,6 +17,8 @@ import {
   getValueAtPath,
   setValueAtPath,
 } from '../engine/schemaSync';
+import { sortByAlpha } from '../engine/sortUtils';
+import { useResizablePanel } from '../hooks/useResizablePanel';
 import {
   BpmnNode,
   DmnEvaluationResult,
@@ -24,6 +26,7 @@ import {
   SimulationTraceStep,
   WorkspaceProject,
 } from '../types/model';
+import { PanelResizeHandle } from './PanelResizeHandle';
 
 interface SimulatorWorkbenchProps {
   project: WorkspaceProject;
@@ -35,6 +38,18 @@ export function SimulatorWorkbench({
   schemaVariables,
 }: SimulatorWorkbenchProps) {
   const [simMode, setSimMode] = useState<'bpmn' | 'dmn'>('bpmn');
+  const {
+    width: leftPanelWidth,
+    isDragging: isResizingLeft,
+    startResize: startResizeLeft,
+    resetWidth: resetLeftWidth,
+  } = useResizablePanel({
+    storageKey: 'aligna_panel_sim_left',
+    defaultWidth: 360,
+    minWidth: 260,
+    maxWidth: 600,
+    side: 'left',
+  });
   const [targetDecisionId, setTargetDecisionId] = useState(
     project.activeDecisionId || project.dmnModel.decisions[0]?.id || ''
   );
@@ -72,7 +87,11 @@ export function SimulatorWorkbench({
   }, [project.id]);
 
   const inputVariables = useMemo(
-    () => schemaVariables.filter((v) => v.type !== 'object' && v.sourceKind !== 'dmnOutput'),
+    () =>
+      sortByAlpha(
+        schemaVariables.filter((v) => v.type !== 'object' && v.sourceKind !== 'dmnOutput'),
+        (v) => v.friendlyName || v.path
+      ),
     [schemaVariables]
   );
 
@@ -491,7 +510,10 @@ export function SimulatorWorkbench({
               onChange={(e) => setTargetDecisionId(e.target.value)}
               className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
             >
-              {project.dmnModel.decisions.map((d) => (
+              {sortByAlpha(
+                project.dmnModel.decisions,
+                (d) => `${d.name || d.decisionKey} ${d.decisionKey}`
+              ).map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.name} ({d.decisionKey})
                 </option>
@@ -510,9 +532,12 @@ export function SimulatorWorkbench({
       </div>
 
       {/* Body Split: Left Input Form | Right Live Execution Output */}
-      <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
+      <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Left: Test Payload & DB Mock Inputs */}
-        <aside className="w-full lg:w-[360px] bg-white border-r border-slate-200 overflow-y-auto p-4 space-y-4 shrink-0">
+        <aside
+          style={{ width: leftPanelWidth }}
+          className="bg-white overflow-y-auto p-4 space-y-4 shrink-0"
+        >
           <div>
             <h3 className="font-display text-xs font-semibold text-slate-900">
               Test Payload
@@ -551,7 +576,7 @@ export function SimulatorWorkbench({
                         onChange={(e) => handleFieldInput(v, e.target.value)}
                         className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
                       >
-                        {v.enumValues.map((opt) => (
+                        {sortByAlpha(v.enumValues, (x) => x).map((opt) => (
                           <option key={opt} value={opt}>
                             {opt}
                           </option>
@@ -582,6 +607,13 @@ export function SimulatorWorkbench({
             </div>
           )}
         </aside>
+
+        <PanelResizeHandle
+          onMouseDown={startResizeLeft}
+          onDoubleClick={resetLeftWidth}
+          isDragging={isResizingLeft}
+          ariaLabel="Resize test payload panel"
+        />
 
         {/* Right: Execution Trace & Results */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5">

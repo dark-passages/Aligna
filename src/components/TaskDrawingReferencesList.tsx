@@ -1,5 +1,6 @@
 import { ArrowUpRight, Layers } from 'lucide-react';
 import { DrawingReferenceItem } from '../engine/drawingReferences';
+import { sortByAlpha } from '../engine/sortUtils';
 
 interface TaskDrawingReferencesListProps {
   references: DrawingReferenceItem[];
@@ -38,7 +39,7 @@ export function TaskDrawingReferencesList({
         </p>
       ) : (
         <div className="space-y-1.5">
-          {references.map((item) => (
+          {sortByAlpha(references, (item) => item.name).map((item) => (
             <button
               key={item.id}
               type="button"

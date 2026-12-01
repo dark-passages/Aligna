@@ -55,8 +55,10 @@ import {
   simplifyOrthogonalPoints,
 } from '../engine/orthogonalRouting';
 import { syncDecisionOutputObject } from '../engine/schemaSync';
+import { compareAlpha, sortByAlpha } from '../engine/sortUtils';
 import { clampSvgSingleLine, wrapSvgTextLines } from '../engine/svgTextWrap';
 import { autoMapBusinessRuleTask } from '../engine/validator';
+import { useResizablePanel } from '../hooks/useResizablePanel';
 import {
   BpmnAssociation,
   BpmnEdge,
@@ -66,6 +68,7 @@ import {
   BpmnNodeType,
   BpmnPool,
   BpmnProcess,
+  BpmnTextAnnotation,
   CamundaMapDecisionResult,
   DatabaseSource,
   DiagramPoint,
@@ -83,6 +86,7 @@ import { CanvasMinimap, MinimapEdge, MinimapItem } from './CanvasMinimap';
 import { DecisionRefPicker } from './DecisionRefPicker';
 import { ObjectColorPickerButton } from './ObjectColorPicker';
 import { ObjectDiagnosticsPanel } from './ObjectDiagnosticsPanel';
+import { PanelResizeHandle } from './PanelResizeHandle';
 import {
   NodeProductionSection,
   ProcessProductionSection,
@@ -653,6 +657,18 @@ export function BpmnWorkbench({
   const [isConnectMode, setIsConnectMode] = useState(false);
   const [taskCreationKind, setTaskCreationKind] = useState<DmnDecisionKind | null>(null);
   const [dropHintLabel, setDropHintLabel] = useState<string | null>(null);
+  const {
+    width: rightPanelWidth,
+    isDragging: isRightPanelDragging,
+    startResize: startRightPanelResize,
+    resetWidth: resetRightPanelWidth,
+  } = useResizablePanel({
+    storageKey: 'aligna_panel_bpmn_right',
+    defaultWidth: 360,
+    minWidth: 260,
+    maxWidth: 640,
+    side: 'right',
+  });
 
   const focusNodeAnnotationField = () => {
     requestAnimationFrame(() => {
@@ -1171,6 +1187,41 @@ export function BpmnWorkbench({
     onSelectElement(newPool.id);
   };
 
+  const addTextAnnotation = (dropCenter?: { x: number; y: number }) => {
+    const existingAnns = process.textAnnotations || [];
+    const width = 160;
+    const height = 60;
+    const pos = dropCenter
+      ? {
+          x: Math.max(20, Math.round(dropCenter.x - width / 2)),
+          y: Math.max(20, Math.round(dropCenter.y - height / 2)),
+        }
+      : getViewportCenterPosition(width, height);
+    const siblingIds = [
+      ...process.nodes.map((n) => n.elementId),
+      ...existingAnns.map((a) => a.elementId),
+    ];
+    const newAnn: BpmnTextAnnotation = {
+      id: `ta_${Math.random().toString(36).slice(2, 8)}`,
+      elementId: generatePrefixedId(
+        'TextAnnotation',
+        `Annotation ${existingAnns.length + 1}`,
+        siblingIds
+      ),
+      text: 'Annotation note',
+      x: pos.x,
+      y: pos.y,
+      width,
+      height,
+      ...(activeSubProcessNode ? { parentSubProcessId: activeSubProcessNode.id } : {}),
+    };
+    onChangeProcess({
+      ...process,
+      textAnnotations: [...existingAnns, newAnn],
+    });
+    onSelectElement(newAnn.id);
+  };
+
   useEffect(() => {
     if (!pendingAddCommand || pendingAddCommand.id === lastHandledCommandIdRef.current) {
       return;
@@ -1178,6 +1229,8 @@ export function BpmnWorkbench({
     lastHandledCommandIdRef.current = pendingAddCommand.id;
     if (pendingAddCommand.kind === 'pool') {
       addPool();
+    } else if (pendingAddCommand.kind === 'textAnnotation') {
+      addTextAnnotation();
     } else if (pendingAddCommand.nodeType) {
       addNode(pendingAddCommand.nodeType);
     }
@@ -1190,6 +1243,7 @@ export function BpmnWorkbench({
     if (
       payload.kind !== 'newBpmnNode' &&
       payload.kind !== 'newBpmnPool' &&
+      payload.kind !== 'newBpmnTextAnnotation' &&
       payload.kind !== 'existingProcess' &&
       payload.kind !== 'existingDecision'
     ) {
@@ -1208,6 +1262,8 @@ export function BpmnWorkbench({
       );
     } else if (payload.kind === 'newBpmnPool') {
       setDropHintLabel('Drop to place Pool / Participant');
+    } else if (payload.kind === 'newBpmnTextAnnotation') {
+      setDropHintLabel('Drop to place Annotation');
     } else {
       setDropHintLabel(`Drop to place ${payload.nodeType}`);
     }
@@ -1235,6 +1291,10 @@ export function BpmnWorkbench({
     }
     if (payload.kind === 'newBpmnPool') {
       addPool(dropPos);
+      return;
+    }
+    if (payload.kind === 'newBpmnTextAnnotation') {
+      addTextAnnotation(dropPos);
       return;
     }
     if (payload.kind === 'existingProcess') {
@@ -1521,6 +1581,34 @@ export function BpmnWorkbench({
       if (!connectSourceId) {
         setConnectSourceId(node.id);
       } else if (connectSourceId !== node.id) {
+        const srcAnn = (process.textAnnotations || []).find(
+          (a) => a.id === connectSourceId
+        );
+        if (srcAnn) {
+          const assoc: BpmnAssociation = {
+            id: `assoc_${Math.random().toString(36).slice(2, 8)}`,
+            elementId: generatePrefixedId(
+              'Association',
+              'Association',
+              collectProcessElementIds()
+            ),
+            kind: 'association',
+            sourceId: srcAnn.id,
+            targetId: node.id,
+            ...(activeSubProcessNode
+              ? { parentSubProcessId: activeSubProcessNode.id }
+              : {}),
+          };
+          onChangeProcess({
+            ...process,
+            associations: [...(process.associations || []), assoc],
+          });
+          setConnectSourceId(null);
+          setIsConnectMode(false);
+          onSelectElement(assoc.id);
+          return;
+        }
+
         const srcNode = process.nodes.find((n) => n.id === connectSourceId);
         const edge: BpmnEdge = {
           id: `be_${Math.random().toString(36).slice(2, 8)}`,
@@ -1543,6 +1631,38 @@ export function BpmnWorkbench({
       return;
     }
     onSelectElement(node.id);
+  };
+
+  const handleTextAnnotationClick = (ann: BpmnTextAnnotation) => {
+    if (isConnectMode) {
+      if (!connectSourceId) {
+        setConnectSourceId(ann.id);
+      } else if (connectSourceId !== ann.id) {
+        const assoc: BpmnAssociation = {
+          id: `assoc_${Math.random().toString(36).slice(2, 8)}`,
+          elementId: generatePrefixedId(
+            'Association',
+            'Association',
+            collectProcessElementIds()
+          ),
+          kind: 'association',
+          sourceId: connectSourceId,
+          targetId: ann.id,
+          ...(activeSubProcessNode
+            ? { parentSubProcessId: activeSubProcessNode.id }
+            : {}),
+        };
+        onChangeProcess({
+          ...process,
+          associations: [...(process.associations || []), assoc],
+        });
+        setConnectSourceId(null);
+        setIsConnectMode(false);
+        onSelectElement(assoc.id);
+      }
+      return;
+    }
+    onSelectElement(ann.id);
   };
 
   const updatePool = (poolId: string, updater: (p: BpmnPool) => BpmnPool) => {
@@ -3899,7 +4019,7 @@ export function BpmnWorkbench({
 
                 {/* Standalone XML Text Annotations */}
                 {visibleTextAnnotations.map((ann) => {
-                  const isSel = selectedElementId === ann.id;
+                  const isSel = selectedElementId === ann.id || connectSourceId === ann.id;
                   const annColor = getObjectColorPreset(ann.backgroundColor, '#fffbeb');
                   const maxLines = Math.max(1, Math.floor((ann.height - 12) / 13));
                   const annLines = wrapSvgTextLines(
@@ -3925,9 +4045,9 @@ export function BpmnWorkbench({
                       }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onSelectElement(ann.id);
+                        handleTextAnnotationClick(ann);
                       }}
-                      className="cursor-move"
+                      className={isConnectMode ? 'cursor-crosshair' : 'cursor-move'}
                     >
                       <rect
                         x={1}
@@ -4267,39 +4387,65 @@ export function BpmnWorkbench({
               )}
 
               {/* Floating Mini Menu next to Selected Text Annotation */}
-              {selectedTextAnnotation && (
-                <div
-                  style={{
-                    left: selectedTextAnnotation.x + selectedTextAnnotation.width + 10,
-                    top: Math.max(8, selectedTextAnnotation.y),
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
-                >
-                  <ObjectColorPickerButton
-                    value={selectedTextAnnotation.backgroundColor}
-                    onChange={(color: ObjectBackgroundColor) =>
-                      onChangeProcess({
-                        ...process,
-                        textAnnotations: (process.textAnnotations || []).map((a) =>
-                          a.id === selectedTextAnnotation.id
-                            ? { ...a, backgroundColor: color }
-                            : a
-                        ),
-                      })
-                    }
-                  />
-                  <button
-                    type="button"
-                    title="Delete text annotation"
-                    aria-label="Delete text annotation"
-                    onClick={deleteSelected}
-                    className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
+              {selectedTextAnnotation &&
+                (() => {
+                  const isConnectingFromAnn =
+                    isConnectMode && connectSourceId === selectedTextAnnotation.id;
+                  return (
+                    <div
+                      style={{
+                        left: selectedTextAnnotation.x + selectedTextAnnotation.width + 10,
+                        top: Math.max(8, selectedTextAnnotation.y),
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                    >
+                      <button
+                        type="button"
+                        title="Connect to another element"
+                        aria-label="Connect to another element"
+                        onClick={() => {
+                          if (isConnectingFromAnn) {
+                            setIsConnectMode(false);
+                            setConnectSourceId(null);
+                          } else {
+                            setIsConnectMode(true);
+                            setConnectSourceId(selectedTextAnnotation.id);
+                          }
+                        }}
+                        className={`p-1.5 rounded transition-colors cursor-pointer ${
+                          isConnectingFromAnn
+                            ? 'bg-blue-600 text-white'
+                            : 'text-slate-700 hover:bg-slate-100 hover:text-blue-600'
+                        }`}
+                      >
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                      <ObjectColorPickerButton
+                        value={selectedTextAnnotation.backgroundColor}
+                        onChange={(color: ObjectBackgroundColor) =>
+                          onChangeProcess({
+                            ...process,
+                            textAnnotations: (process.textAnnotations || []).map((a) =>
+                              a.id === selectedTextAnnotation.id
+                                ? { ...a, backgroundColor: color }
+                                : a
+                            ),
+                          })
+                        }
+                      />
+                      <button
+                        type="button"
+                        title="Delete text annotation"
+                        aria-label="Delete text annotation"
+                        onClick={deleteSelected}
+                        className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })()}
             </div>
           </div>
 
@@ -4313,8 +4459,18 @@ export function BpmnWorkbench({
           />
         </div>
 
+        <PanelResizeHandle
+          onMouseDown={startRightPanelResize}
+          onDoubleClick={resetRightPanelWidth}
+          isDragging={isRightPanelDragging}
+          ariaLabel="Resize BPMN properties panel"
+        />
+
         {/* Right Contextual BPMN Inspector */}
-        <aside className="w-[360px] bg-white border-l border-slate-200 overflow-y-auto shrink-0 p-4 space-y-5">
+        <aside
+          style={{ width: rightPanelWidth }}
+          className="bg-white overflow-y-auto shrink-0 p-4 space-y-5 min-w-[260px]"
+        >
           {!selectedNode &&
             !selectedEdge &&
             !selectedAssociation &&
@@ -5433,7 +5589,7 @@ export function BpmnWorkbench({
                             className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
                           >
                             <option value="">(Unattached Boundary Event)</option>
-                            {attachableHosts.map((h) => (
+                            {sortByAlpha(attachableHosts, (h) => h.name || h.elementId).map((h) => (
                               <option key={h.id} value={h.id}>
                                 {h.name || h.elementId} ({h.type})
                               </option>
@@ -5512,7 +5668,10 @@ export function BpmnWorkbench({
                             <span>Suggested Inputs (from upstream / DMN)</span>
                           </div>
                           <div className="flex flex-wrap gap-1">
-                            {nodeSuggestionContext.unmappedInputs.slice(0, 6).map((s) => (
+                            {[...nodeSuggestionContext.unmappedInputs]
+                              .sort((a, b) => compareAlpha(a.path, b.path))
+                              .slice(0, 6)
+                              .map((s) => (
                               <button
                                 key={`sug_in_${s.path}`}
                                 type="button"
@@ -5643,7 +5802,9 @@ export function BpmnWorkbench({
                             <span>Suggested Outputs (used downstream / DMN)</span>
                           </div>
                           <div className="flex flex-wrap gap-1">
-                            {nodeSuggestionContext.unmappedOutputs.slice(0, 6).map((s) => (
+                            {sortByAlpha(nodeSuggestionContext.unmappedOutputs, (s) => s.path)
+                              .slice(0, 6)
+                              .map((s) => (
                               <button
                                 key={`sug_out_${s.path}`}
                                 type="button"
@@ -6205,7 +6366,7 @@ export function BpmnWorkbench({
                 </div>
                 {selectedPool.lanes.length > 0 ? (
                   <div className="space-y-1.5">
-                    {selectedPool.lanes.map((lane) => (
+                    {sortByAlpha(selectedPool.lanes, (l) => l.name || l.elementId).map((lane) => (
                       <button
                         key={lane.id}
                         type="button"
