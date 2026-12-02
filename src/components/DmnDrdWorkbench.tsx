@@ -25,7 +25,7 @@ import {
   ensureDecisionMinimumStructure,
   ensureDmnDrds,
 } from '../engine/dmnDefaults';
-import { evaluateFeelExpression } from '../engine/dmnEvaluator';
+import { evaluateFeelExpression, validateFeelExpression } from '../engine/dmnEvaluator';
 import {
   clearModelerDrag,
   getActiveModelerDragPayload,
@@ -58,6 +58,7 @@ import {
 import {
   addVariableToSchema,
   buildDefaultPayload,
+  getValueAtPath,
   removeDecisionOutputObject,
   syncDecisionOutputObject,
   toCamundaTypeRef,
@@ -451,26 +452,23 @@ export function DmnDrdWorkbench({
     drdDecisionServices,
     drdAnnotations,
   ]);
-  const knownDrdIds = useMemo(() => new Set(drds.map((g) => g.id)), [drds]);
   const drdRequirements = useMemo(
     () =>
       dmnModel.requirements.filter(
         (r) =>
-          (!r.drdId || r.drdId === activeDrdId || !knownDrdIds.has(r.drdId)) &&
           drdVisibleNodeIds.has(r.sourceId) &&
           drdVisibleNodeIds.has(r.targetDecisionId)
       ),
-    [dmnModel.requirements, activeDrdId, knownDrdIds, drdVisibleNodeIds]
+    [dmnModel.requirements, drdVisibleNodeIds]
   );
   const drdAssociations = useMemo(
     () =>
       (dmnModel.associations || []).filter(
         (a) =>
-          (!a.drdId || a.drdId === activeDrdId || !knownDrdIds.has(a.drdId)) &&
           drdVisibleNodeIds.has(a.sourceId) &&
           drdVisibleNodeIds.has(a.targetId)
       ),
-    [dmnModel.associations, activeDrdId, knownDrdIds, drdVisibleNodeIds]
+    [dmnModel.associations, drdVisibleNodeIds]
   );
 
   const feelExtraIdentifiers = useMemo(() => {
@@ -612,8 +610,44 @@ export function DmnDrdWorkbench({
     if (!activeDecision || activeDecision.decisionKind !== 'literalExpression') return null;
     const text = (activeDecision.expressionText || '').trim();
     if (!text) return { ok: true as const, empty: true as const, value: undefined };
+
+    const bkmNames = (dmnModel.businessKnowledgeModels || []).flatMap((b) =>
+      [b.name, b.key].filter(Boolean)
+    );
+    const syntaxCheck = validateFeelExpression(text, bkmNames);
+    if (!syntaxCheck.valid) {
+      return {
+        ok: false as const,
+        error: syntaxCheck.error || 'Invalid FEEL syntax',
+      };
+    }
+
     try {
-      const scope = buildDefaultPayload(schema, databaseSources);
+      const scope: Record<string, unknown> = buildDefaultPayload(schema, databaseSources);
+      for (const bkm of dmnModel.businessKnowledgeModels || []) {
+        if (!bkm.expressionText?.trim()) continue;
+        try {
+          const fnVal = evaluateFeelExpression(bkm.expressionText, {});
+          if (fnVal && typeof fnVal === 'object' && '__feelFn' in fnVal) {
+            if (bkm.name) scope[bkm.name] = fnVal;
+            if (bkm.key) scope[bkm.key] = fnVal;
+          }
+        } catch {
+          // Ignore incomplete BKM
+        }
+      }
+      for (const inpNode of dmnModel.inputData) {
+        if (inpNode.key && !(inpNode.key in scope)) {
+          const firstPath = inpNode.variablePaths[0];
+          const resolved = firstPath ? getValueAtPath(scope, firstPath) : undefined;
+          const vMeta = firstPath ? varByPath.get(firstPath) : undefined;
+          if (resolved !== undefined) {
+            scope[inpNode.key] = resolved;
+          } else if (vMeta?.defaultValue !== undefined) {
+            scope[inpNode.key] = vMeta.defaultValue;
+          }
+        }
+      }
       for (const inp of activeDecision.inputs) {
         if (inp.inputMode === 'expression') {
           const expr = (inp.inputExpression || '').trim();
@@ -623,18 +657,34 @@ export function DmnDrdWorkbench({
           }
         } else if (inp.inputVariable && !(inp.inputVariable in scope)) {
           const vMeta = varByPath.get(inp.schemaPath);
-          scope[inp.inputVariable] = vMeta?.defaultValue ?? 0;
+          const resolved = inp.schemaPath ? getValueAtPath(scope, inp.schemaPath) : undefined;
+          if (resolved !== undefined) {
+            scope[inp.inputVariable] = resolved;
+          } else if (vMeta?.defaultValue !== undefined) {
+            scope[inp.inputVariable] = vMeta.defaultValue;
+          } else {
+            scope[inp.inputVariable] =
+              inp.typeRef === 'date'
+                ? '2026-01-01'
+                : inp.typeRef === 'boolean'
+                ? false
+                : inp.typeRef === 'string'
+                ? ''
+                : 0;
+          }
         }
       }
       const val = evaluateFeelExpression(text, scope);
       return { ok: true as const, empty: false as const, value: val };
     } catch (err) {
       return {
-        ok: false as const,
-        error: err instanceof Error ? err.message : 'Invalid FEEL syntax',
+        ok: true as const,
+        empty: false as const,
+        value: undefined,
+        runtimeNote: err instanceof Error ? err.message : 'Unable to evaluate against default payload',
       };
     }
-  }, [activeDecision, schema, databaseSources, varByPath]);
+  }, [activeDecision, dmnModel.businessKnowledgeModels, dmnModel.inputData, schema, databaseSources, varByPath]);
 
   const updateDecision = (
     decisionId: string,
@@ -1876,13 +1926,6 @@ export function DmnDrdWorkbench({
   const getDrdEdgeEndpoints = (
     edge: DmnRequirementEdge
   ): { p1: DiagramPoint; p2: DiagramPoint; waypoints?: DiagramPoint[] } | null => {
-    if (edge.waypoints && edge.waypoints.length >= 2) {
-      return {
-        p1: edge.waypoints[0],
-        p2: edge.waypoints[edge.waypoints.length - 1],
-        waypoints: edge.waypoints,
-      };
-    }
     const srcKind: DrdNodeKind =
       edge.kind === 'requiredDecision'
         ? 'decision'
@@ -1891,11 +1934,105 @@ export function DmnDrdWorkbench({
         : edge.kind === 'knowledgeRequirement'
         ? 'bkm'
         : 'knowledgeSource';
-    const src = getDrdNodeBox(srcKind, edge.sourceId) || getDrdNodeBoxAny(edge.sourceId);
-    const tgt =
-      getDrdNodeBox('decision', edge.targetDecisionId) ||
-      getDrdNodeBox('bkm', edge.targetDecisionId) ||
-      getDrdNodeBoxAny(edge.targetDecisionId);
+    const resolveBoxAndShape = (preferredKind: DrdNodeKind, id: string) => {
+      const candidates: DrdNodeKind[] = [
+        preferredKind,
+        'decision',
+        'inputData',
+        'knowledgeSource',
+        'bkm',
+        'decisionService',
+      ];
+      for (const k of candidates) {
+        const box = getDrdNodeBox(k, id);
+        if (box) {
+          return { box, shapeInfo: getDrdPerimeterShape(k, id) };
+        }
+      }
+      const annBox = getDrdNodeBox('annotation', id);
+      return annBox ? { box: annBox, shapeInfo: getDrdPerimeterShape('annotation', id) } : null;
+    };
+
+    const srcResolved = resolveBoxAndShape(srcKind, edge.sourceId);
+    const tgtResolved = resolveBoxAndShape(
+      edge.kind === 'knowledgeRequirement' ? 'decision' : 'decision',
+      edge.targetDecisionId
+    );
+    const src = srcResolved?.box || null;
+    const tgt = tgtResolved?.box || null;
+
+    const isInsideBox = (
+      pt: DiagramPoint,
+      b: { x: number; y: number; w: number; h: number },
+      margin = 0
+    ) =>
+      pt.x > b.x + margin &&
+      pt.x < b.x + b.w - margin &&
+      pt.y > b.y + margin &&
+      pt.y < b.y + b.h - margin;
+
+    if (edge.waypoints && edge.waypoints.length >= 2) {
+      const finitePts = edge.waypoints
+        .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+        .map((p) => ({ x: p.x, y: p.y }));
+
+      if (finitePts.length >= 2) {
+        const allInsideSrc = src && finitePts.every((p) => isInsideBox(p, src, -1));
+        const allInsideTgt = tgt && finitePts.every((p) => isInsideBox(p, tgt, -1));
+        if (!allInsideSrc && !allInsideTgt) {
+          const pts = finitePts.map((p) => ({ ...p }));
+          if (src && tgt && srcResolved?.shapeInfo && tgtResolved?.shapeInfo) {
+            if (isInsideBox(pts[0], src, 1.5)) {
+              const targetRef = isInsideBox(pts[1], src, 1.5)
+                ? { x: tgt.cx, y: tgt.cy }
+                : pts[1];
+              pts[0] = intersectRayWithShapePerimeter(srcResolved.shapeInfo.shape, targetRef);
+            }
+            const lastIdx = pts.length - 1;
+            if (isInsideBox(pts[lastIdx], tgt, 1.5)) {
+              const prevRef = isInsideBox(pts[lastIdx - 1], tgt, 1.5)
+                ? { x: src.cx, y: src.cy }
+                : pts[lastIdx - 1];
+              const snapped = intersectRayWithShapePerimeter(
+                tgtResolved.shapeInfo.shape,
+                prevRef
+              );
+              const vx = prevRef.x - snapped.x;
+              const vy = prevRef.y - snapped.y;
+              const vLen = Math.hypot(vx, vy);
+              pts[lastIdx] =
+                vLen > 1
+                  ? { x: snapped.x + (vx / vLen) * 1.5, y: snapped.y + (vy / vLen) * 1.5 }
+                  : snapped;
+            }
+          }
+          let totalLen = 0;
+          for (let i = 1; i < pts.length; i++) {
+            totalLen += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+          }
+          const span = Math.hypot(
+            pts[pts.length - 1].x - pts[0].x,
+            pts[pts.length - 1].y - pts[0].y
+          );
+          const centerDist = src && tgt ? Math.hypot(tgt.cx - src.cx, tgt.cy - src.cy) : 0;
+          if (totalLen >= 2 && (span >= 2 || centerDist < 2)) {
+            return {
+              p1: pts[0],
+              p2: pts[pts.length - 1],
+              waypoints: pts,
+            };
+          }
+        }
+      }
+      if (!src || !tgt) {
+        return {
+          p1: edge.waypoints[0],
+          p2: edge.waypoints[edge.waypoints.length - 1],
+          waypoints: edge.waypoints,
+        };
+      }
+    }
+
     if (!src || !tgt) return null;
 
     const dx = tgt.cx - src.cx;
@@ -2968,6 +3105,13 @@ export function DmnDrdWorkbench({
                           <span className="text-slate-600">
                             Enter a FEEL expression to evaluate against your Schema default payload.
                           </span>
+                        ) : 'runtimeNote' in feelPreview && feelPreview.runtimeNote ? (
+                          <div className="space-y-0.5">
+                            <span className="font-semibold">FEEL Syntax Valid</span>
+                            <p className="text-[11px] text-emerald-800/80">
+                              Preview skipped with current sample defaults ({feelPreview.runtimeNote}).
+                            </p>
+                          </div>
                         ) : (
                           <div>
                             <span className="font-semibold">FEEL Preview Result: </span>

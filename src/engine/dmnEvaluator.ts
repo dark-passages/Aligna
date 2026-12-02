@@ -751,6 +751,102 @@ function getIsoWeekNumber(d: FeelDate): number {
   return Math.ceil(((date.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
 }
 
+const FEEL_BUILTIN_FUNCTIONS = new Set([
+  'not',
+  'is defined',
+  'get or else',
+  'string',
+  'number',
+  'date',
+  'time',
+  'date and time',
+  'duration',
+  'years and months duration',
+  'days and time duration',
+  'now',
+  'today',
+  'day of year',
+  'day of week',
+  'month of year',
+  'week of year',
+  'substring',
+  'string length',
+  'upper case',
+  'lower case',
+  'trim',
+  'substring before',
+  'substring after',
+  'replace',
+  'contains',
+  'starts with',
+  'ends with',
+  'matches',
+  'split',
+  'string join',
+  'list contains',
+  'count',
+  'min',
+  'max',
+  'sum',
+  'product',
+  'mean',
+  'median',
+  'stddev',
+  'mode',
+  'all',
+  'and',
+  'any',
+  'or',
+  'sublist',
+  'append',
+  'concatenate',
+  'insert before',
+  'remove',
+  'reverse',
+  'index of',
+  'union',
+  'distinct values',
+  'flatten',
+  'sort',
+  'list replace',
+  'partition',
+  'decimal',
+  'floor',
+  'ceiling',
+  'round',
+  'round half up',
+  'round up',
+  'round down',
+  'round half down',
+  'abs',
+  'modulo',
+  'sqrt',
+  'log',
+  'exp',
+  'odd',
+  'even',
+  'random number',
+  'get value',
+  'get entries',
+  'context',
+  'context put',
+  'context merge',
+  'before',
+  'after',
+  'meets',
+  'met by',
+  'overlaps',
+  'overlaps before',
+  'overlaps after',
+  'finishes',
+  'finished by',
+  'includes',
+  'during',
+  'starts',
+  'started by',
+  'coincides',
+]);
+
 function invokeFeelBuiltin(fnName: string, args: unknown[]): unknown {
   const key = fnName.toLowerCase();
   const nums = (list: unknown[]) =>
@@ -784,36 +880,46 @@ function invokeFeelBuiltin(fnName: string, args: unknown[]): unknown {
     }
     case 'date': {
       if (args.length === 3) {
+        if (args.some((a) => a === null || a === undefined)) return null;
         return new FeelDate(
           `${String(args[0]).padStart(4, '0')}-${String(args[1]).padStart(2, '0')}-${String(args[2]).padStart(2, '0')}`
         );
       }
+      if (args[0] === null || args[0] === undefined) return null;
       if (args[0] instanceof FeelDate) return args[0];
       if (args[0] instanceof FeelDateTime) return args[0].date;
-      return new FeelDate(String(args[0] ?? '2026-01-01'));
+      return new FeelDate(String(args[0]));
     }
     case 'time': {
       if (args.length >= 3) {
+        if (args.slice(0, 3).some((a) => a === null || a === undefined)) return null;
         const hh = String(args[0]).padStart(2, '0');
         const mm = String(args[1]).padStart(2, '0');
         const ss = String(args[2]).padStart(2, '0');
         return new FeelTime(`${hh}:${mm}:${ss}`);
       }
+      if (args[0] === null || args[0] === undefined) return null;
       if (args[0] instanceof FeelTime) return args[0];
       if (args[0] instanceof FeelDateTime) return args[0].time;
-      return new FeelTime(String(args[0] ?? '00:00:00'));
+      return new FeelTime(String(args[0]));
     }
     case 'date and time': {
       if (args.length === 2) {
+        if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
+          return null;
+        }
         const d = args[0] instanceof FeelDate ? args[0] : new FeelDate(String(args[0]));
         const t = args[1] instanceof FeelTime ? args[1] : new FeelTime(String(args[1]));
         return new FeelDateTime(`${d.iso}T${t.iso}`);
       }
+      if (args[0] === null || args[0] === undefined) return null;
       if (args[0] instanceof FeelDateTime) return args[0];
-      return new FeelDateTime(String(args[0] ?? '2026-01-01T00:00:00'));
+      return new FeelDateTime(String(args[0]));
     }
-    case 'duration': {
-      const s = String(args[0] ?? 'PT0S').trim();
+    case 'duration':
+    case 'days and time duration': {
+      if (args[0] === null || args[0] === undefined) return null;
+      const s = String(args[0]).trim();
       if (/^-?P(?:\d+Y)?(?:\d+M)?$/.test(s) && s !== 'P' && s !== '-P') {
         return new FeelYearsMonthsDuration(s);
       }
@@ -821,6 +927,9 @@ function invokeFeelBuiltin(fnName: string, args: unknown[]): unknown {
     }
     case 'years and months duration': {
       if (args.length === 2) {
+        if (args[0] === null || args[0] === undefined || args[1] === null || args[1] === undefined) {
+          return null;
+        }
         const d1 = args[0] instanceof FeelDateTime ? args[0].date : args[0] instanceof FeelDate ? args[0] : new FeelDate(String(args[0]));
         const d2 = args[1] instanceof FeelDateTime ? args[1].date : args[1] instanceof FeelDate ? args[1] : new FeelDate(String(args[1]));
         let months = (d2.year - d1.year) * 12 + (d2.month - d1.month);
@@ -828,7 +937,8 @@ function invokeFeelBuiltin(fnName: string, args: unknown[]): unknown {
         else if (months < 0 && d2.day > d1.day) months += 1;
         return new FeelYearsMonthsDuration(months);
       }
-      return new FeelYearsMonthsDuration(String(args[0] ?? 'P0M'));
+      if (args[0] === null || args[0] === undefined) return null;
+      return new FeelYearsMonthsDuration(String(args[0]));
     }
     case 'now':
       return new FeelDateTime(new Date().toISOString().replace(/\.\d+Z$/, 'Z'));
@@ -837,15 +947,18 @@ function invokeFeelBuiltin(fnName: string, args: unknown[]): unknown {
       return new FeelDate(now.toISOString().slice(0, 10));
     }
     case 'day of year': {
+      if (args[0] === null || args[0] === undefined) return null;
       const d = args[0] instanceof FeelDateTime ? args[0].date : args[0] instanceof FeelDate ? args[0] : new FeelDate(String(args[0]));
       const start = Date.UTC(d.year, 0, 0);
       return Math.floor((d.toEpochMs() - start) / 86400000);
     }
     case 'day of week': {
+      if (args[0] === null || args[0] === undefined) return null;
       const d = args[0] instanceof FeelDateTime ? args[0].date : args[0] instanceof FeelDate ? args[0] : new FeelDate(String(args[0]));
       return ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][d.weekday - 1];
     }
     case 'month of year': {
+      if (args[0] === null || args[0] === undefined) return null;
       const d = args[0] instanceof FeelDateTime ? args[0].date : args[0] instanceof FeelDate ? args[0] : new FeelDate(String(args[0]));
       return [
         'January', 'February', 'March', 'April', 'May', 'June',
@@ -853,6 +966,7 @@ function invokeFeelBuiltin(fnName: string, args: unknown[]): unknown {
       ][d.month - 1];
     }
     case 'week of year': {
+      if (args[0] === null || args[0] === undefined) return null;
       const d = args[0] instanceof FeelDateTime ? args[0].date : args[0] instanceof FeelDate ? args[0] : new FeelDate(String(args[0]));
       return getIsoWeekNumber(d);
     }
@@ -1249,14 +1363,50 @@ function invokeFeelBuiltin(fnName: string, args: unknown[]): unknown {
  * FEEL Recursive Descent Parser & Evaluator (Full DMN 1.3 Grammar)
  * ==========================================================================*/
 
+interface FeelExecutionOptions {
+  syntaxOnly?: boolean;
+  knownFunctions?: Set<string>;
+}
+
+export function validateFeelExpression(
+  expr: string,
+  knownFunctions: Iterable<string> = []
+): { valid: boolean; error?: string } {
+  const trimmed = expr.trim();
+  if (!trimmed) return { valid: true };
+  try {
+    const fnSet = new Set<string>();
+    for (const f of knownFunctions) {
+      if (f.trim()) fnSet.add(f.trim().toLowerCase());
+    }
+    runFeelParser(trimmed, {}, { syntaxOnly: true, knownFunctions: fnSet });
+    return { valid: true };
+  } catch (err) {
+    return {
+      valid: false,
+      error: err instanceof Error ? err.message : `Unable to parse FEEL expression "${trimmed}".`,
+    };
+  }
+}
+
 export function evaluateFeelExpression(
   expr: string,
   context: Record<string, unknown>
+): unknown {
+  return runFeelParser(expr, context);
+}
+
+function runFeelParser(
+  expr: string,
+  context: Record<string, unknown>,
+  options: FeelExecutionOptions = {}
 ): unknown {
   const trimmed = expr.trim();
   if (!trimmed) return undefined;
   const tokens = tokenizeFeel(trimmed);
   let pos = 0;
+  let dryDepth = options.syntaxOnly ? 1 : 0;
+  const isDry = () => dryDepth > 0;
   const peek = (offset = 0) => tokens[pos + offset] || { type: 'EOF' as const, value: '' };
   const consume = () => tokens[pos++];
 
@@ -1271,13 +1421,40 @@ export function evaluateFeelExpression(
         throw new Error('Expected "then" in FEEL if expression');
       }
       consume();
-      const thenVal = evalExpr(scope);
+      if (isDry()) {
+        evalExpr(scope);
+        if (peek().type !== 'KW' || peek().value !== 'else') {
+          throw new Error('Expected "else" in FEEL if expression');
+        }
+        consume();
+        evalExpr(scope);
+        return null;
+      }
+      if (cond === true) {
+        const thenVal = evalExpr(scope);
+        if (peek().type !== 'KW' || peek().value !== 'else') {
+          throw new Error('Expected "else" in FEEL if expression');
+        }
+        consume();
+        dryDepth++;
+        try {
+          evalExpr(scope);
+        } finally {
+          dryDepth--;
+        }
+        return thenVal;
+      }
+      dryDepth++;
+      try {
+        evalExpr(scope);
+      } finally {
+        dryDepth--;
+      }
       if (peek().type !== 'KW' || peek().value !== 'else') {
         throw new Error('Expected "else" in FEEL if expression');
       }
       consume();
-      const elseVal = evalExpr(scope);
-      return cond === true ? thenVal : elseVal;
+      return evalExpr(scope);
     }
 
     // for var in domain [, var2 in domain2] return body
@@ -1333,11 +1510,19 @@ export function evaluateFeelExpression(
       const bodyStartPos = pos;
 
       const evalDomain = (domainToks: FeelToken[], s: Record<string, unknown>): unknown[] => {
+        if (domainToks.length === 0) {
+          throw new Error('Expected iteration domain after "in" in FEEL for expression');
+        }
         // Check for a..b integer range syntax
         const dotDotIdx = domainToks.findIndex((t) => t.type === 'DOTDOT');
         if (dotDotIdx > 0) {
           const leftExpr = domainToks.slice(0, dotDotIdx).map((t) => (t.type === 'STRING' ? JSON.stringify(t.value) : t.value)).join(' ');
           const rightExpr = domainToks.slice(dotDotIdx + 1).map((t) => (t.type === 'STRING' ? JSON.stringify(t.value) : t.value)).join(' ');
+          if (isDry()) {
+            runFeelParser(leftExpr, s, { syntaxOnly: true, knownFunctions: options.knownFunctions });
+            runFeelParser(rightExpr, s, { syntaxOnly: true, knownFunctions: options.knownFunctions });
+            return [];
+          }
           const startNum = Number(evaluateFeelExpression(leftExpr, s));
           const endNum = Number(evaluateFeelExpression(rightExpr, s));
           const list: number[] = [];
@@ -1352,10 +1537,28 @@ export function evaluateFeelExpression(
         const origTokens = tokens.splice(0, tokens.length, ...domainToks, { type: 'EOF', value: '' });
         pos = 0;
         const val = evalExpr(s);
+        if (peek().type !== 'EOF') {
+          const trailing = peek().value;
+          tokens.splice(0, tokens.length, ...origTokens);
+          pos = saved;
+          throw new Error(`Unexpected token "${trailing}" in FEEL for domain`);
+        }
         tokens.splice(0, tokens.length, ...origTokens);
         pos = saved;
+        if (isDry()) return [];
         return Array.isArray(val) ? val : val === null || val === undefined ? [] : [val];
       };
+
+      if (isDry()) {
+        const bodyScope: Record<string, unknown> = { ...scope, partial: [] as unknown[] };
+        for (const g of parsedGens) {
+          evalDomain(g.domainTokens, bodyScope);
+          bodyScope[g.varName] = null;
+        }
+        pos = bodyStartPos;
+        evalExpr(bodyScope);
+        return [];
+      }
 
       const partial: unknown[] = [];
       const results: unknown[] = [];
@@ -1379,9 +1582,11 @@ export function evaluateFeelExpression(
         // Validate syntax of body even when list is empty
         const saved = pos;
         pos = bodyStartPos;
+        dryDepth++;
         try {
           evalExpr({ ...scope, partial, ...Object.fromEntries(parsedGens.map((g) => [g.varName, null])) });
         } finally {
+          dryDepth--;
           pos = saved;
         }
       }
@@ -1426,10 +1631,18 @@ export function evaluateFeelExpression(
       let endPos = bodyStartPos;
 
       const evalDomain = (domainToks: FeelToken[], s: Record<string, unknown>): unknown[] => {
+        if (domainToks.length === 0) {
+          throw new Error(`Expected domain expression in FEEL "${quant}"`);
+        }
         const dotDotIdx = domainToks.findIndex((t) => t.type === 'DOTDOT');
         if (dotDotIdx > 0) {
           const leftExpr = domainToks.slice(0, dotDotIdx).map((t) => (t.type === 'STRING' ? JSON.stringify(t.value) : t.value)).join(' ');
           const rightExpr = domainToks.slice(dotDotIdx + 1).map((t) => (t.type === 'STRING' ? JSON.stringify(t.value) : t.value)).join(' ');
+          if (isDry()) {
+            runFeelParser(leftExpr, s, { syntaxOnly: true, knownFunctions: options.knownFunctions });
+            runFeelParser(rightExpr, s, { syntaxOnly: true, knownFunctions: options.knownFunctions });
+            return [];
+          }
           const startNum = Number(evaluateFeelExpression(leftExpr, s));
           const endNum = Number(evaluateFeelExpression(rightExpr, s));
           const list: number[] = [];
@@ -1444,8 +1657,20 @@ export function evaluateFeelExpression(
         const val = evalExpr(s);
         tokens.splice(0, tokens.length, ...origTokens);
         pos = saved;
+        if (isDry()) return [];
         return Array.isArray(val) ? val : val === null || val === undefined ? [] : [val];
       };
+
+      if (isDry()) {
+        const bodyScope = { ...scope };
+        for (const g of gens) {
+          evalDomain(g.domainTokens, bodyScope);
+          bodyScope[g.varName] = null;
+        }
+        pos = bodyStartPos;
+        evalExpr(bodyScope);
+        return false;
+      }
 
       const checkAllPairs = (genIdx: number, curScope: Record<string, unknown>): boolean => {
         if (genIdx >= gens.length) {
@@ -1471,7 +1696,12 @@ export function evaluateFeelExpression(
       const outcome = checkAllPairs(0, scope);
       if (endPos === bodyStartPos) {
         pos = bodyStartPos;
-        evalExpr({ ...scope, ...Object.fromEntries(gens.map((g) => [g.varName, null])) });
+        dryDepth++;
+        try {
+          evalExpr({ ...scope, ...Object.fromEntries(gens.map((g) => [g.varName, null])) });
+        } finally {
+          dryDepth--;
+        }
       } else {
         pos = endPos;
       }
@@ -1510,24 +1740,34 @@ export function evaluateFeelExpression(
       if (bodyTokens.length === 0) {
         throw new Error(`Expected function body at position ${bodyStart}`);
       }
+      const invokeBody = (callArgs: unknown[], forceDry = false) => {
+        const fnScope: Record<string, unknown> = { ...scope };
+        params.forEach((p, idx) => {
+          fnScope[p] = callArgs[idx];
+        });
+        const saved = pos;
+        const origTokens = tokens.splice(0, tokens.length, ...bodyTokens, { type: 'EOF', value: '' });
+        pos = 0;
+        if (forceDry) dryDepth++;
+        try {
+          const out = evalExpr(fnScope);
+          if (peek().type !== 'EOF') {
+            throw new Error(`Unexpected trailing token "${peek().value}" in function body`);
+          }
+          return out;
+        } finally {
+          if (forceDry) dryDepth--;
+          tokens.splice(0, tokens.length, ...origTokens);
+          pos = saved;
+        }
+      };
+      if (isDry()) {
+        invokeBody([], true);
+      }
       const fnObj: FeelUserFunction = {
         __feelFn: true,
         params,
-        invoke: (callArgs: unknown[]) => {
-          const fnScope: Record<string, unknown> = { ...scope };
-          params.forEach((p, idx) => {
-            fnScope[p] = callArgs[idx];
-          });
-          const saved = pos;
-          const origTokens = tokens.splice(0, tokens.length, ...bodyTokens, { type: 'EOF', value: '' });
-          pos = 0;
-          try {
-            return evalExpr(fnScope);
-          } finally {
-            tokens.splice(0, tokens.length, ...origTokens);
-            pos = saved;
-          }
-        },
+        invoke: (callArgs: unknown[]) => invokeBody(callArgs, false),
       };
       return fnObj;
     }
@@ -1692,6 +1932,10 @@ export function evaluateFeelExpression(
     while (peek().type === 'OP' && (peek().value === '+' || peek().value === '-')) {
       const op = consume().value;
       const right = evalMul(scope);
+      if (isDry()) {
+        left = null;
+        continue;
+      }
       if (op === '+') {
         if (typeof left === 'string' || typeof right === 'string') {
           left = `${left ?? ''}${right ?? ''}`;
@@ -1739,6 +1983,10 @@ export function evaluateFeelExpression(
     while (peek().type === 'OP' && (peek().value === '*' || peek().value === '/')) {
       const op = consume().value;
       const right = evalPower(scope);
+      if (isDry()) {
+        left = null;
+        continue;
+      }
       if (op === '*') {
         if (left instanceof FeelDuration) left = new FeelDuration(left.milliseconds * Number(right ?? 1));
         else if (right instanceof FeelDuration) left = new FeelDuration(right.milliseconds * Number(left ?? 1));
@@ -1758,7 +2006,7 @@ export function evaluateFeelExpression(
     if (peek().type === 'OP' && peek().value === '**') {
       consume();
       const exp = evalPower(scope);
-      return Math.pow(Number(base ?? 0), Number(exp ?? 1));
+      return isDry() ? null : Math.pow(Number(base ?? 0), Number(exp ?? 1));
     }
     return base;
   };
@@ -1794,6 +2042,36 @@ export function evaluateFeelExpression(
       }
       if (peek().type === 'LBRACKET') {
         consume();
+        if (isDry()) {
+          const filterStartPos = pos;
+          const filterToks: FeelToken[] = [];
+          let depth = 0;
+          while (peek().type !== 'EOF') {
+            const tk = peek();
+            if (tk.type === 'LBRACKET' || tk.type === 'LPAREN' || tk.type === 'LBRACE') depth++;
+            else if (tk.type === 'RBRACKET' && depth === 0) break;
+            else if (tk.type === 'RBRACKET' || tk.type === 'RPAREN' || tk.type === 'RBRACE') depth--;
+            filterToks.push(consume());
+          }
+          if (peek().type !== 'RBRACKET') throw new Error(`Expected "]" for filter at position ${filterStartPos}`);
+          consume();
+          if (filterToks.length > 0) {
+            const saved = pos;
+            const orig = tokens.splice(0, tokens.length, ...filterToks, { type: 'EOF', value: '' });
+            pos = 0;
+            try {
+              evalExpr(scope);
+              if (peek().type !== 'EOF') {
+                throw new Error(`Unexpected token "${peek().value}" in filter`);
+              }
+            } finally {
+              tokens.splice(0, tokens.length, ...orig);
+              pos = saved;
+            }
+          }
+          cur = null;
+          continue;
+        }
         if (Array.isArray(cur)) {
           const filterStartPos = pos;
           // Evaluate filter token span per item OR numeric index
@@ -1866,7 +2144,7 @@ export function evaluateFeelExpression(
         }
         continue;
       }
-      if (peek().type === 'LPAREN' && isFeelFunction(cur)) {
+      if (peek().type === 'LPAREN' && (isFeelFunction(cur) || isDry())) {
         consume();
         const callArgs: unknown[] = [];
         while (peek().type !== 'RPAREN' && peek().type !== 'EOF') {
@@ -1876,7 +2154,7 @@ export function evaluateFeelExpression(
         }
         if (peek().type !== 'RPAREN') throw new Error('Expected ")" after function call');
         consume();
-        cur = cur.invoke(callArgs);
+        cur = isDry() ? null : (cur as FeelUserFunction).invoke(callArgs);
         continue;
       }
       break;
@@ -1976,6 +2254,18 @@ export function evaluateFeelExpression(
         }
         if (peek().type !== 'RPAREN') throw new Error(`Expected ")" after ${name}(`);
         consume();
+        if (isDry()) {
+          const lowerName = name.toLowerCase();
+          const scopeTarget = getValueAtPath(scope, name);
+          if (
+            !FEEL_BUILTIN_FUNCTIONS.has(lowerName) &&
+            !isFeelFunction(scopeTarget) &&
+            !options.knownFunctions?.has(lowerName)
+          ) {
+            throw new Error(`Unsupported FEEL function "${name}"`);
+          }
+          return null;
+        }
         const scopeTarget = getValueAtPath(scope, name);
         if (isFeelFunction(scopeTarget)) {
           return scopeTarget.invoke(
@@ -2147,21 +2437,34 @@ export function validateFeelUnaryTestCell(
       const dummyScope: Record<string, unknown> = { '?': 1 };
       if (/^(>=|<=|>|<)\s*([\s\S]+)$/.test(p)) {
         const m = p.match(/^(>=|<=|>|<)\s*([\s\S]+)$/)!;
-        evaluateFeelExpression(m[2], dummyScope);
+        const syntax = validateFeelExpression(m[2]);
+        if (!syntax.valid) {
+          return {
+            valid: false,
+            error: syntax.error || `Invalid FEEL unary test "${p}"`,
+          };
+        }
         continue;
       }
-      const val = evaluateFeelExpression(p, dummyScope);
-      if (
-        enumValues &&
-        enumValues.length > 0 &&
-        typeof val === 'string' &&
-        !p.includes('(') &&
-        !enumValues.includes(val)
-      ) {
+      const syntax = validateFeelExpression(p);
+      if (!syntax.valid) {
         return {
           valid: false,
-          error: `"${val}" is not in allowed enum values (${enumValues.join(', ')}).`,
+          error: syntax.error || `Invalid FEEL unary test "${p}"`,
         };
+      }
+      if (enumValues && enumValues.length > 0 && !p.includes('(')) {
+        try {
+          const val = evaluateFeelExpression(p, dummyScope);
+          if (typeof val === 'string' && !enumValues.includes(val)) {
+            return {
+              valid: false,
+              error: `"${val}" is not in allowed enum values (${enumValues.join(', ')}).`,
+            };
+          }
+        } catch {
+          // Ignore runtime evaluation errors on dummy values when syntax is already valid
+        }
       }
     } catch (err) {
       return {

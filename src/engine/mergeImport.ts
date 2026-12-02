@@ -201,7 +201,7 @@ export function mergeImportedFilesIntoProject(
           ...incProc,
           id: `proc_${Math.random().toString(36).slice(2, 8)}`,
           processKey: uniqueKey,
-          name: `${incProc.name} (Imported)`,
+          name: `${incProc.name}`,
         };
         nextProcesses.push(cloned);
         processesAdded += 1;
@@ -278,7 +278,7 @@ export function mergeImportedFilesIntoProject(
           ...incDec,
           id: newId,
           decisionKey: uniqueKey,
-          name: `${incDec.name} (Imported)`,
+          name: `${incDec.name}`,
           drdId: mappedDrdId,
         });
         decisionsAdded += 1;
@@ -396,6 +396,14 @@ export function mergeImportedFilesIntoProject(
       }
     }
 
+    const resolveMergedNodeDrdId = (id: string): string | undefined =>
+      nextDecisions.find((d) => d.id === id)?.drdId ||
+      nextInputData.find((i) => i.id === id)?.drdId ||
+      nextKnowledgeSources.find((k) => k.id === id)?.drdId ||
+      nextBkms.find((b) => b.id === id)?.drdId ||
+      nextDs.find((s) => s.id === id)?.drdId ||
+      nextAnns.find((a) => a.id === id)?.drdId;
+
     // Remap and merge DRD Requirements
     const nextRequirements: DmnRequirementEdge[] = [...current.dmnModel.requirements];
     const reqKeys = new Set(
@@ -404,7 +412,12 @@ export function mergeImportedFilesIntoProject(
     for (const r of parsed.dmnModel.requirements) {
       const src = nodeIdMap.get(r.sourceId) || r.sourceId;
       const tgt = nodeIdMap.get(r.targetDecisionId) || r.targetDecisionId;
-      const drdId = resolveDrdId(r.drdId);
+      const tgtDrdId = resolveMergedNodeDrdId(tgt);
+      const srcDrdId = resolveMergedNodeDrdId(src);
+      const drdId =
+        tgtDrdId && srcDrdId && tgtDrdId === srcDrdId
+          ? tgtDrdId
+          : resolveDrdId(r.drdId) || tgtDrdId || srcDrdId;
       const composite = `${r.kind}::${src}::${tgt}`;
       if (!reqKeys.has(composite)) {
         reqKeys.add(composite);
@@ -427,7 +440,12 @@ export function mergeImportedFilesIntoProject(
     for (const a of parsed.dmnModel.associations || []) {
       const src = nodeIdMap.get(a.sourceId) || a.sourceId;
       const tgt = nodeIdMap.get(a.targetId) || a.targetId;
-      const drdId = resolveDrdId(a.drdId);
+      const tgtDrdId = resolveMergedNodeDrdId(tgt);
+      const srcDrdId = resolveMergedNodeDrdId(src);
+      const drdId =
+        tgtDrdId && srcDrdId && tgtDrdId === srcDrdId
+          ? tgtDrdId
+          : resolveDrdId(a.drdId) || tgtDrdId || srcDrdId;
       const composite = `${src}::${tgt}`;
       if (!assocKeys.has(composite)) {
         assocKeys.add(composite);

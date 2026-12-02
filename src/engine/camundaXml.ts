@@ -1319,8 +1319,19 @@ export function exportDmnXml(
           lines.push(`        <di:waypoint x="${Math.round(wp.x)}" y="${Math.round(wp.y)}" />`);
         }
       } else {
-        lines.push(`        <di:waypoint x="${Math.round(sBox.x + sBox.w / 2)}" y="${Math.round(sBox.y)}" />`);
-        lines.push(`        <di:waypoint x="${Math.round(tBox.x + tBox.w / 2)}" y="${Math.round(tBox.y + tBox.h)}" />`);
+        const toShape = (id: string, box: { x: number; y: number; w: number; h: number }): PerimeterShape => {
+          if (inpById.has(id)) return { ...box, shape: 'rect', cornerRadius: box.h / 2 };
+          if (ksById.has(id)) return { ...box, shape: 'rect', cornerRadius: 0, bottomOffset: 7 };
+          if (bkmById.has(id)) return { ...box, shape: 'rect', chamferCut: 12 };
+          if (dsById.has(id)) return { ...box, shape: 'rect', cornerRadius: 10 };
+          return { ...box, shape: 'rect', cornerRadius: 6 };
+        };
+        const sCenter = { x: sBox.x + sBox.w / 2, y: sBox.y + sBox.h / 2 };
+        const tCenter = { x: tBox.x + tBox.w / 2, y: tBox.y + tBox.h / 2 };
+        const p1 = intersectRayWithShapePerimeter(toShape(edge.sourceId, sBox), tCenter);
+        const p2 = intersectRayWithShapePerimeter(toShape(edge.targetDecisionId, tBox), sCenter);
+        lines.push(`        <di:waypoint x="${Math.round(p1.x)}" y="${Math.round(p1.y)}" />`);
+        lines.push(`        <di:waypoint x="${Math.round(p2.x)}" y="${Math.round(p2.y)}" />`);
       }
       lines.push('      </dmndi:DMNEdge>');
     }
@@ -1776,7 +1787,16 @@ export function importCamundaFiles(
           const ref = extractDmnRef(edge.getAttribute('dmnElementRef'));
           const wps = extractWaypoints(edge);
           if (ref && wps.length >= 2) {
-            dmnEdgeWaypointsByRef.set(ref, { drdId, waypoints: wps });
+            let totalLen = 0;
+            for (let i = 1; i < wps.length; i++) {
+              totalLen += Math.hypot(wps[i].x - wps[i - 1].x, wps[i].y - wps[i - 1].y);
+            }
+            dmnEdgeWaypointsByRef.set(ref, {
+              drdId,
+              waypoints: totalLen >= 2 ? wps : [],
+            });
+          } else if (ref) {
+            dmnEdgeWaypointsByRef.set(ref, { drdId, waypoints: [] });
           }
         }
       });
@@ -1797,7 +1817,13 @@ export function importCamundaFiles(
         const ref = extractDmnRef(edge.getAttribute('dmnElementRef'));
         const wps = extractWaypoints(edge);
         if (ref && wps.length >= 2) {
-          dmnEdgeWaypointsByRef.set(ref, { waypoints: wps });
+          let totalLen = 0;
+          for (let i = 1; i < wps.length; i++) {
+            totalLen += Math.hypot(wps[i].x - wps[i - 1].x, wps[i].y - wps[i - 1].y);
+          }
+          if (totalLen >= 2) {
+            dmnEdgeWaypointsByRef.set(ref, { waypoints: wps });
+          }
         }
       }
     }
@@ -2123,7 +2149,7 @@ export function importCamundaFiles(
           id: decId,
           decisionKey: decKey,
           name: decName,
-          drdId: decMeta?.drdId || pos.drdId,
+          drdId: decMeta?.drdId || pos.drdId || fileDefaultDrdId,
           decisionKind: litEl ? 'literalExpression' : decMeta?.decisionKind || 'decisionTable',
           expressionLanguage: litEl ? 'feel' : undefined,
           expressionText: resolvedExprText,
@@ -2298,15 +2324,23 @@ export function importCamundaFiles(
     inputData.find((i) => i.id === id)?.drdId ||
     knowledgeSources.find((k) => k.id === id)?.drdId ||
     businessKnowledgeModels.find((b) => b.id === id)?.drdId ||
-    decisionServices.find((s) => s.id === id)?.drdId;
+    decisionServices.find((s) => s.id === id)?.drdId ||
+    dmnTextAnnotations.find((a) => a.id === id)?.drdId;
 
   // Resolve DRD pending links & preserve waypoints
   for (const link of pendingDecisionLinks) {
     const wpEntry = link.reqId ? dmnEdgeWaypointsByRef.get(link.reqId) : undefined;
-    const drdId = wpEntry?.drdId || resolveDmnNodeDrdId(link.targetDecisionId);
-
     const srcId = resolveDmnKeyId(link.hrefKey);
     if (!srcId) continue;
+
+    const tgtDrdId = resolveDmnNodeDrdId(link.targetDecisionId);
+    const srcDrdId = resolveDmnNodeDrdId(srcId);
+    const drdId =
+      tgtDrdId && srcDrdId && tgtDrdId === srcDrdId
+        ? tgtDrdId
+        : wpEntry?.drdId || tgtDrdId || srcDrdId;
+    const waypoints =
+      wpEntry?.waypoints && wpEntry.waypoints.length >= 2 ? wpEntry.waypoints : undefined;
 
     requirements.push({
       id: `req_${Math.random().toString(36).slice(2, 8)}`,
@@ -2314,7 +2348,7 @@ export function importCamundaFiles(
       drdId,
       sourceId: srcId,
       targetDecisionId: link.targetDecisionId,
-      waypoints: wpEntry?.waypoints,
+      waypoints,
     });
 
     if (link.kind === 'requiredDecision') {

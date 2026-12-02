@@ -318,7 +318,13 @@ export function connectDrdNodesAndSyncInputs(
   );
 
   const nextRequirements = exists
-    ? dmnModel.requirements
+    ? dmnModel.requirements.map((r) =>
+        r.kind === reqKind &&
+        r.sourceId === sourceId &&
+        r.targetDecisionId === targetNodeId
+          ? { ...r, drdId: targetDrdId, waypoints: undefined }
+          : r
+      )
     : [
         ...dmnModel.requirements,
         {

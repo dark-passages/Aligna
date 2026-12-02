@@ -1,27 +1,12 @@
 # General
-* [x] Import of friendly name seems to be broken.
-* [x] The title of an object should be printed in bold at the top of the properties panel.
-* [x] Clicking on a title in the properties panel gives the user the opportunity to edit the title, there is no need for an additional title field.
-* [x] All object properties should be visible in the properties panel 
-* [x] Linked objects have 1 name, if the object or the reference is renamed, the name changes everywhere.
-* [x] The top of the left panel (the add object and search field) should always be visible, the tables with DRD's and BPMN drawings should split the remaining space and scroll within that area.
-* [x] Add a version number to the title of the app.
-
-# BPMN
-* [x] Make it possible to select multiple objects so they can be moved within the drawing.
-* [x] Tasks can be resized
-* [x] The center of all objects should snap to the grid
-* [x] Replace the text "Open subproces" on the pop-up menu with an icon.
-* [x] The pop-up menu of a callActivity should also show the open icon.
-* [x] The properties panel of a subProcess and a callAvtivity should look the same. 
-* [x] An expanded subProcess should have the correct symbol (a "-" at the botom of the rectangle, like the "+" in a collapsed subProces)
-
-# DRD
-* [x] Import of connections seems to be broken in some cases.
-* [x] Make it possible to select multiple objects so they can be moved within the drawing. 
-* [x] The center of all objects should snap to the grid
-* [x] When the user draws a connection between two objects, never refuse the connection, instead add an error message that explains why the connection should not be made.
-
-# Feel
-* [x] The complete feel language should be supported. (reference https://priostack.com/blog/feel-expression-language-tutorial ) 
-* [x] Add a complete guide to the feel language and code-suggestion while typeing. 
+* [ ] When I select a connection (on a BPMN or DRD drawing), I would like to be able to drag the ends to a new object (source or target). 
+* [ ] The DRD and BPMN drawings should not have their own properties, they should only show and update the properties that are stored with the DMN or Expression object that are shown on the drawing.
+* [ ] The Expression object has input variables and output variables, what is the purpose of the resultVariable? Should this be the Output variable?
+* [ ] When dragging an object or line the pop-up menu should be hidden.
+* [ ] Pop-up menu's should always be on top of other elements and inside the visible area of the screen.
+* [ ] Annotations should be an object, not a property of an object
+* [ ] There should be a delete button on the list with DRD and BPMN diagrams
+* [ ] DRD groups in the left panel should be closed by default
+* [ ] The connecting lines on a BPMN drawing are not exported properly
+* [ ] During import the user should get a choice if ID's a duplicate: Overwrite existing object, rename existing object ID or rename new object ID, with a suggestion for the new ID.
+* [ ] Add the missing BPMN events and in the selection dropdown add a description what the event is used for.

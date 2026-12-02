@@ -11,14 +11,14 @@ import {
   WorkspaceProject,
 } from '../types/model';
 import { mergeConsistencyRules } from './consistencyRules';
-import { evaluateFeelExpression, sortDecisionsTopologically } from './dmnEvaluator';
+import { sortDecisionsTopologically, validateFeelExpression } from './dmnEvaluator';
 import {
   normalizeBooleanKeywords,
   normalizeDmnBooleanCell,
   validateJuelExpression,
   validateUnaryTest,
 } from './juel';
-import { flattenSchemaVariables, setValueAtPath, toCamundaTypeRef } from './schemaSync';
+import { flattenSchemaVariables, toCamundaTypeRef } from './schemaSync';
 
 /**
  * Collects all schema paths required by a DMN decision and its upstream DRD dependencies.
@@ -483,6 +483,25 @@ export function validateProject(project: WorkspaceProject): ValidationDiagnostic
     }
   }
 
+  const knownBkmFunctions = (project.dmnModel.businessKnowledgeModels || []).flatMap((b) =>
+    [b.name, b.key].filter(Boolean)
+  );
+  for (const bkm of project.dmnModel.businessKnowledgeModels || []) {
+    if (bkm.expressionText?.trim()) {
+      const bkmCheck = validateFeelExpression(bkm.expressionText, knownBkmFunctions);
+      if (!bkmCheck.valid) {
+        diagnostics.push({
+          id: `diag_bkm_expr_syntax_${bkm.id}`,
+          severity: 'error',
+          scope: 'drd',
+          targetId: bkm.id,
+          title: `Invalid FEEL syntax in BKM "${bkm.name}"`,
+          message: bkmCheck.error || 'Unable to parse FEEL expression.',
+        });
+      }
+    }
+  }
+
   // 3. DMN Decision Table diagnostics
   for (const decision of project.dmnModel.decisions) {
     validateDecisionTable(
@@ -627,24 +646,11 @@ function validateDecisionTable(
           message: `Input "${inp.label || inp.id}" in "${decision.name}" is set to Expression mode and needs a valid FEEL expression.`,
         });
       } else {
-        try {
-          const sampleCtx: Record<string, unknown> = {};
-          for (const sv of varByPath.values()) {
-            const sampleVal =
-              sv.type === 'integer' || sv.type === 'double'
-                ? 1
-                : sv.type === 'boolean'
-                ? false
-                : sv.type === 'date'
-                ? '2025-01-01'
-                : 'sample';
-            setValueAtPath(sampleCtx, sv.path, sampleVal);
-          }
-          if (inp.inputVariable && !(inp.inputVariable in sampleCtx)) {
-            sampleCtx[inp.inputVariable] = 0;
-          }
-          evaluateFeelExpression(expr, sampleCtx);
-        } catch (err) {
+        const knownFns = (dmnModel.businessKnowledgeModels || []).flatMap((b) =>
+          [b.name, b.key].filter(Boolean)
+        );
+        const syntax = validateFeelExpression(expr, knownFns);
+        if (!syntax.valid) {
           diagnostics.push({
             id: `diag_dmn_in_expr_syntax_${decision.id}_${inp.id}`,
             severity: 'error',
@@ -652,10 +658,7 @@ function validateDecisionTable(
             targetId: decision.id,
             subTargetId: inp.id,
             title: `Invalid DMN input expression "${inp.label || inp.inputVariable || inp.id}"`,
-            message:
-              err instanceof Error
-                ? err.message
-                : `Unable to parse FEEL expression "${expr}".`,
+            message: syntax.error || `Unable to parse FEEL expression "${expr}".`,
           });
         }
       }
@@ -771,20 +774,18 @@ function validateDecisionTable(
         message: 'Enter a FEEL expression formula for this Expression task.',
       });
     } else {
-      try {
-        const sampleCtx: Record<string, unknown> = {};
-        for (const inp of decision.inputs) {
-          if (inp.inputVariable) sampleCtx[inp.inputVariable] = 0;
-        }
-        evaluateFeelExpression(decision.expressionText, sampleCtx);
-      } catch (err) {
+      const knownFns = (dmnModel.businessKnowledgeModels || []).flatMap((b) =>
+        [b.name, b.key].filter(Boolean)
+      );
+      const syntax = validateFeelExpression(decision.expressionText, knownFns);
+      if (!syntax.valid) {
         diagnostics.push({
           id: `diag_expr_syntax_${decision.id}`,
           severity: 'error',
           scope: 'dmn',
           targetId: decision.id,
           title: `Invalid FEEL syntax in "${decision.name}"`,
-          message: err instanceof Error ? err.message : 'Unable to parse FEEL expression.',
+          message: syntax.error || 'Unable to parse FEEL expression.',
         });
       }
     }
