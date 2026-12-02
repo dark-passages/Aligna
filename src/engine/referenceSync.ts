@@ -396,3 +396,114 @@ export function replaceReferences(
 
   return project;
 }
+
+export function syncLinkedDecisionName(
+  project: WorkspaceProject,
+  decisionIdOrKey: string,
+  newName: string
+): WorkspaceProject {
+  const target = project.dmnModel.decisions.find(
+    (d) => d.id === decisionIdOrKey || d.decisionKey === decisionIdOrKey
+  );
+  if (!target) return project;
+  const oldName = target.name;
+  const expectedOldOutFriendly = oldName ? `${oldName} Output` : '';
+  const expectedNewOutFriendly = newName ? `${newName} Output` : '';
+
+  return {
+    ...project,
+    dmnModel: {
+      ...project.dmnModel,
+      decisions: project.dmnModel.decisions.map((d) =>
+        d.id === target.id ? { ...d, name: newName } : d
+      ),
+    },
+    processes: project.processes.map((proc) => ({
+      ...proc,
+      nodes: proc.nodes.map((node) =>
+        (node.type === 'businessRuleTask' || node.type === 'expressionTask') &&
+        (node.decisionRef === target.decisionKey || node.decisionRef === target.id)
+          ? { ...node, name: newName }
+          : node
+      ),
+    })),
+    schema: {
+      ...project.schema,
+      fields: project.schema.fields.map((f) =>
+        f.sourceKind === 'dmnOutput' &&
+        f.sourceRef === target.id &&
+        f.type === 'object' &&
+        (!f.friendlyName || f.friendlyName === expectedOldOutFriendly)
+          ? { ...f, friendlyName: expectedNewOutFriendly }
+          : f
+      ),
+    },
+  };
+}
+
+export function syncLinkedProcessName(
+  project: WorkspaceProject,
+  processIdOrKey: string,
+  newName: string
+): WorkspaceProject {
+  const target = project.processes.find(
+    (p) => p.id === processIdOrKey || p.processKey === processIdOrKey
+  );
+  if (!target) return project;
+
+  return {
+    ...project,
+    processes: project.processes.map((proc) => ({
+      ...proc,
+      ...(proc.id === target.id ? { name: newName } : {}),
+      nodes: proc.nodes.map((node) =>
+        node.type === 'callActivity' && node.calledElement === target.processKey
+          ? { ...node, name: newName }
+          : node
+      ),
+    })),
+  };
+}
+
+export function syncLinkedVariableFriendlyName(
+  project: WorkspaceProject,
+  schemaPath: string,
+  newFriendlyName: string
+): WorkspaceProject {
+  const updateField = (fields: SchemaField[], parts: string[]): SchemaField[] => {
+    if (parts.length === 0) return fields;
+    return fields.map((f) => {
+      if (f.name !== parts[0]) return f;
+      if (parts.length === 1) {
+        return { ...f, friendlyName: newFriendlyName };
+      }
+      return { ...f, children: updateField(f.children || [], parts.slice(1)) };
+    });
+  };
+  const cleanPath = schemaPath.trim();
+  const nextLabel = newFriendlyName.trim();
+  return {
+    ...project,
+    schema: {
+      ...project.schema,
+      fields: updateField(project.schema.fields, cleanPath.split('.').filter(Boolean)),
+    },
+    dmnModel: {
+      ...project.dmnModel,
+      decisions: project.dmnModel.decisions.map((dec) => ({
+        ...dec,
+        inputs: dec.inputs.map((inp) =>
+          inp.inputMode !== 'expression' && inp.schemaPath === cleanPath && nextLabel
+            ? { ...inp, label: nextLabel }
+            : inp
+        ),
+        outputs: dec.outputs.map((out) =>
+          out.schemaPath === cleanPath && nextLabel
+            ? { ...out, label: nextLabel }
+            : out
+        ),
+      })),
+    },
+  };
+}
+

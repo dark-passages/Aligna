@@ -112,6 +112,8 @@ function mergeSchemaFields(
       result[matchIdx] = {
         ...inc,
         id: cur.id,
+        friendlyName: inc.friendlyName || cur.friendlyName,
+        description: inc.description || cur.description,
       };
     }
   }

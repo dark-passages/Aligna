@@ -23,6 +23,7 @@ import {
   DmnRuleRow,
   EngineTargetProfile,
   ProcessSchema,
+  SchemaField,
   SchemaFieldType,
   ServiceImplementationType,
   VariableMapping,
@@ -1030,6 +1031,58 @@ export function exportDmnXml(
     `<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" xmlns:dmndi="https://www.omg.org/spec/DMN/20191111/DMNDI/" xmlns:dc="http://www.omg.org/spec/DMN/20180521/DC/" xmlns:di="http://www.omg.org/spec/DMN/20180521/DI/" xmlns:${extPrefix}="${extNs}" id="Definitions_${escapeXml(dmnModel.id)}" name="${escapeXml(dmnModel.name)}" namespace="${escapeXml(extNs)}" exporter="${exporterName}" exporterVersion="1.0.0">`
   );
 
+  const decById = new Map(dmnModel.decisions.map((d) => [d.id, d]));
+  const inpById = new Map(dmnModel.inputData.map((i) => [i.id, i]));
+  const ksById = new Map(dmnModel.knowledgeSources.map((k) => [k.id, k]));
+  const bkmById = new Map((dmnModel.businessKnowledgeModels || []).map((b) => [b.id, b]));
+  const dsById = new Map((dmnModel.decisionServices || []).map((s) => [s.id, s]));
+  const annById = new Map((dmnModel.textAnnotations || []).map((a) => [a.id, a]));
+
+  const reqXmlId = (edge: DmnRequirementEdge) => {
+    if (edge.kind === 'authorityRequirement') return `ar_${edge.id}`;
+    if (edge.kind === 'knowledgeRequirement') return `kr_${edge.id}`;
+    return `ir_${edge.id}`;
+  };
+
+  const resolveKeyById = (id: string): string | undefined =>
+    decById.get(id)?.decisionKey ||
+    inpById.get(id)?.key ||
+    ksById.get(id)?.key ||
+    bkmById.get(id)?.key ||
+    dsById.get(id)?.key ||
+    annById.get(id)?.key;
+
+  const emitRequirementsForTarget = (targetId: string) => {
+    const edges = dmnModel.requirements.filter((r) => r.targetDecisionId === targetId);
+    for (const edge of edges) {
+      const eid = reqXmlId(edge);
+      const srcKey = resolveKeyById(edge.sourceId);
+      if (!srcKey) continue;
+      if (edge.kind === 'requiredDecision') {
+        lines.push(`    <informationRequirement id="${escapeXml(eid)}">`);
+        lines.push(`      <requiredDecision href="#${escapeXml(srcKey)}" />`);
+        lines.push('    </informationRequirement>');
+      } else if (edge.kind === 'requiredInput') {
+        lines.push(`    <informationRequirement id="${escapeXml(eid)}">`);
+        lines.push(`      <requiredInput href="#${escapeXml(srcKey)}" />`);
+        lines.push('    </informationRequirement>');
+      } else if (edge.kind === 'authorityRequirement') {
+        const innerTag = decById.has(edge.sourceId)
+          ? 'requiredDecision'
+          : inpById.has(edge.sourceId)
+          ? 'requiredInput'
+          : 'requiredAuthority';
+        lines.push(`    <authorityRequirement id="${escapeXml(eid)}">`);
+        lines.push(`      <${innerTag} href="#${escapeXml(srcKey)}" />`);
+        lines.push('    </authorityRequirement>');
+      } else if (edge.kind === 'knowledgeRequirement') {
+        lines.push(`    <knowledgeRequirement id="${escapeXml(eid)}">`);
+        lines.push(`      <requiredKnowledge href="#${escapeXml(srcKey)}" />`);
+        lines.push('    </knowledgeRequirement>');
+      }
+    }
+  };
+
   for (const inp of dmnModel.inputData) {
     lines.push(`  <inputData id="${escapeXml(inp.key)}" name="${escapeXml(inp.name)}">`);
     if (inp.variablePaths.length > 0) {
@@ -1049,6 +1102,7 @@ export function exportDmnXml(
     if (ks.description) {
       lines.push(`    <description>${escapeXml(ks.description)}</description>`);
     }
+    emitRequirementsForTarget(ks.id);
     lines.push('    <extensionElements>');
     lines.push(`      <${extPrefix}:properties>`);
     lines.push(`        <${extPrefix}:property name="sourceType" value="${escapeXml(ks.sourceType)}" />`);
@@ -1076,6 +1130,7 @@ export function exportDmnXml(
       lines.push('      </literalExpression>');
       lines.push('    </encapsulatedLogic>');
     }
+    emitRequirementsForTarget(bkm.id);
     lines.push('  </businessKnowledgeModel>');
   }
 
@@ -1089,19 +1144,6 @@ export function exportDmnXml(
     }
     lines.push('  </decisionService>');
   }
-
-  const decById = new Map(dmnModel.decisions.map((d) => [d.id, d]));
-  const inpById = new Map(dmnModel.inputData.map((i) => [i.id, i]));
-  const ksById = new Map(dmnModel.knowledgeSources.map((k) => [k.id, k]));
-  const bkmById = new Map((dmnModel.businessKnowledgeModels || []).map((b) => [b.id, b]));
-  const dsById = new Map((dmnModel.decisionServices || []).map((s) => [s.id, s]));
-  const annById = new Map((dmnModel.textAnnotations || []).map((a) => [a.id, a]));
-
-  const reqXmlId = (edge: DmnRequirementEdge) => {
-    if (edge.kind === 'authorityRequirement') return `ar_${edge.id}`;
-    if (edge.kind === 'knowledgeRequirement') return `kr_${edge.id}`;
-    return `ir_${edge.id}`;
-  };
 
   for (const dec of dmnModel.decisions) {
     const decAttrs = [`id="${escapeXml(dec.decisionKey)}"`, `name="${escapeXml(dec.name)}"`];
@@ -1117,39 +1159,7 @@ export function exportDmnXml(
       lines.push(`    <description>${escapeXml(dec.description)}</description>`);
     }
 
-    const edges = dmnModel.requirements.filter((r) => r.targetDecisionId === dec.id);
-    for (const edge of edges) {
-      const eid = reqXmlId(edge);
-      if (edge.kind === 'requiredDecision') {
-        const up = decById.get(edge.sourceId);
-        if (up) {
-          lines.push(`    <informationRequirement id="${escapeXml(eid)}">`);
-          lines.push(`      <requiredDecision href="#${escapeXml(up.decisionKey)}" />`);
-          lines.push('    </informationRequirement>');
-        }
-      } else if (edge.kind === 'requiredInput') {
-        const inpNode = inpById.get(edge.sourceId);
-        if (inpNode) {
-          lines.push(`    <informationRequirement id="${escapeXml(eid)}">`);
-          lines.push(`      <requiredInput href="#${escapeXml(inpNode.key)}" />`);
-          lines.push('    </informationRequirement>');
-        }
-      } else if (edge.kind === 'authorityRequirement') {
-        const ksNode = ksById.get(edge.sourceId);
-        if (ksNode) {
-          lines.push(`    <authorityRequirement id="${escapeXml(eid)}">`);
-          lines.push(`      <requiredAuthority href="#${escapeXml(ksNode.key)}" />`);
-          lines.push('    </authorityRequirement>');
-        }
-      } else if (edge.kind === 'knowledgeRequirement') {
-        const bkmNode = bkmById.get(edge.sourceId);
-        if (bkmNode) {
-          lines.push(`    <knowledgeRequirement id="${escapeXml(eid)}">`);
-          lines.push(`      <requiredKnowledge href="#${escapeXml(bkmNode.key)}" />`);
-          lines.push('    </knowledgeRequirement>');
-        }
-      }
-    }
+    emitRequirementsForTarget(dec.id);
 
     if (dec.decisionKind === 'literalExpression') {
       const varAttrs =
@@ -1647,16 +1657,51 @@ export function importCamundaFiles(
     flattenSchemaVariables(schema, databaseSources).map((v) => v.path)
   );
 
+  const setFriendlyNameIfBlank = (
+    fields: SchemaField[],
+    parts: string[],
+    friendlyName: string
+  ): boolean => {
+    if (parts.length === 0) return false;
+    for (const f of fields) {
+      if (f.name !== parts[0]) continue;
+      if (parts.length === 1) {
+        if (!f.friendlyName?.trim()) {
+          f.friendlyName = friendlyName;
+          return true;
+        }
+        return false;
+      }
+      if (f.children) {
+        return setFriendlyNameIfBlank(f.children, parts.slice(1), friendlyName);
+      }
+    }
+    return false;
+  };
+
   const ensureVar = (
     path: string,
     type: SchemaFieldType,
     sourceKind: 'process' | 'database' | 'dmnOutput',
-    sourceRef?: string
+    sourceRef?: string,
+    friendlyName?: string
   ) => {
     const clean = path.replace(/^\$\{/, '').replace(/\}$/, '').trim();
     if (!clean || /\s/.test(clean) || /[()+\-*/><=!]/.test(clean)) return;
-    if (dbExposedPaths.has(clean) || existingSchemaPaths.has(clean)) return;
+    const trimmedFriendly = friendlyName?.trim();
+    if (dbExposedPaths.has(clean)) return;
+    if (existingSchemaPaths.has(clean)) {
+      if (trimmedFriendly) {
+        setFriendlyNameIfBlank(
+          schema.fields,
+          clean.split('.').map((p) => p.trim()).filter(Boolean),
+          trimmedFriendly
+        );
+      }
+      return;
+    }
     schema = addVariableToSchema(schema, clean, {
+      friendlyName: trimmedFriendly,
       type,
       sourceKind,
       sourceRef,
@@ -1665,6 +1710,13 @@ export function importCamundaFiles(
     });
     existingSchemaPaths.add(clean);
     inferredVariablesCount++;
+  };
+
+  const extractDmnRef = (raw: string | null | undefined): string => {
+    if (!raw) return '';
+    const trimmed = raw.trim();
+    const hashIdx = trimmed.lastIndexOf('#');
+    return hashIdx >= 0 ? trimmed.slice(hashIdx + 1).trim() : trimmed;
   };
 
   interface PendingDecisionLink {
@@ -1692,9 +1744,11 @@ export function importCamundaFiles(
     >();
 
     const diagrams = getElementsByLocalName(doc, 'DMNDiagram');
+    let fileDefaultDrdId: string | undefined;
     if (diagrams.length > 0) {
       diagrams.forEach((diag, diagIdx) => {
         const drdId = diag.getAttribute('id') || `drd_${importedDrds.length + 1}`;
+        if (!fileDefaultDrdId) fileDefaultDrdId = drdId;
         const drdName =
           diag.getAttribute('name') ||
           (diagrams.length > 1
@@ -1705,7 +1759,7 @@ export function importCamundaFiles(
         }
 
         for (const shape of getElementsByLocalName(diag, 'DMNShape')) {
-          const ref = shape.getAttribute('dmnElementRef');
+          const ref = extractDmnRef(shape.getAttribute('dmnElementRef'));
           const b = getShapeOwnBounds(shape);
           if (ref && b) {
             boundsMap.set(ref, {
@@ -1719,7 +1773,7 @@ export function importCamundaFiles(
         }
 
         for (const edge of getElementsByLocalName(diag, 'DMNEdge')) {
-          const ref = edge.getAttribute('dmnElementRef');
+          const ref = extractDmnRef(edge.getAttribute('dmnElementRef'));
           const wps = extractWaypoints(edge);
           if (ref && wps.length >= 2) {
             dmnEdgeWaypointsByRef.set(ref, { drdId, waypoints: wps });
@@ -1728,7 +1782,7 @@ export function importCamundaFiles(
       });
     } else {
       for (const shape of getElementsByLocalName(doc, 'DMNShape')) {
-        const ref = shape.getAttribute('dmnElementRef');
+        const ref = extractDmnRef(shape.getAttribute('dmnElementRef'));
         const b = getShapeOwnBounds(shape);
         if (ref && b) {
           boundsMap.set(ref, {
@@ -1740,13 +1794,69 @@ export function importCamundaFiles(
         }
       }
       for (const edge of getElementsByLocalName(doc, 'DMNEdge')) {
-        const ref = edge.getAttribute('dmnElementRef');
+        const ref = extractDmnRef(edge.getAttribute('dmnElementRef'));
         const wps = extractWaypoints(edge);
         if (ref && wps.length >= 2) {
           dmnEdgeWaypointsByRef.set(ref, { waypoints: wps });
         }
       }
     }
+
+    const collectElementRequirements = (parentEl: Element, targetId: string) => {
+      for (const ir of getDirectChildElements(parentEl, 'informationRequirement')) {
+        const reqId = ir.getAttribute('id') || undefined;
+        const reqDec = getDirectChildElements(ir, 'requiredDecision')[0];
+        const reqDecHref = extractDmnRef(reqDec?.getAttribute('href'));
+        if (reqDecHref) {
+          pendingDecisionLinks.push({
+            targetDecisionId: targetId,
+            kind: 'requiredDecision',
+            hrefKey: reqDecHref,
+            reqId,
+          });
+        }
+        const reqInp = getDirectChildElements(ir, 'requiredInput')[0];
+        const reqInpHref = extractDmnRef(reqInp?.getAttribute('href'));
+        if (reqInpHref) {
+          pendingDecisionLinks.push({
+            targetDecisionId: targetId,
+            kind: 'requiredInput',
+            hrefKey: reqInpHref,
+            reqId,
+          });
+        }
+      }
+
+      for (const ar of getDirectChildElements(parentEl, 'authorityRequirement')) {
+        const reqId = ar.getAttribute('id') || undefined;
+        for (const tagName of ['requiredAuthority', 'requiredDecision', 'requiredInput'] as const) {
+          const refEl = getDirectChildElements(ar, tagName)[0];
+          const refHref = extractDmnRef(refEl?.getAttribute('href'));
+          if (refHref) {
+            pendingDecisionLinks.push({
+              targetDecisionId: targetId,
+              kind: 'authorityRequirement',
+              hrefKey: refHref,
+              reqId,
+            });
+          }
+        }
+      }
+
+      for (const kr of getDirectChildElements(parentEl, 'knowledgeRequirement')) {
+        const reqId = kr.getAttribute('id') || undefined;
+        const reqKn = getDirectChildElements(kr, 'requiredKnowledge')[0];
+        const reqKnHref = extractDmnRef(reqKn?.getAttribute('href'));
+        if (reqKnHref) {
+          pendingDecisionLinks.push({
+            targetDecisionId: targetId,
+            kind: 'knowledgeRequirement',
+            hrefKey: reqKnHref,
+            reqId,
+          });
+        }
+      }
+    };
 
     // Input Data nodes
     for (const inpEl of getElementsByLocalName(doc, 'inputData')) {
@@ -1771,7 +1881,13 @@ export function importCamundaFiles(
           .replace(/^[A-Z]/, (c) => c.toLowerCase());
         if (camel) {
           varPaths.push(camel);
-          ensureVar(camel, 'string', 'process');
+          ensureVar(
+            camel,
+            'string',
+            'process',
+            undefined,
+            name && name !== key && name !== camel ? name : undefined
+          );
         }
       }
       const inpMeta = companionData?.dmnMetadata?.inputData?.find((i) => i.key === key);
@@ -1779,7 +1895,7 @@ export function importCamundaFiles(
         id: `ind_${Math.random().toString(36).slice(2, 8)}`,
         key,
         name,
-        drdId: inpMeta?.drdId || pos.drdId,
+        drdId: inpMeta?.drdId || pos.drdId || fileDefaultDrdId,
         variablePaths: varPaths,
         x: pos.x,
         y: pos.y,
@@ -1793,6 +1909,7 @@ export function importCamundaFiles(
     for (const ksEl of getElementsByLocalName(doc, 'knowledgeSource')) {
       const key = ksEl.getAttribute('id') || `KS_${knowledgeSources.length + 1}`;
       const name = ksEl.getAttribute('name') || key;
+      const ksId = `ks_${Math.random().toString(36).slice(2, 8)}`;
       const pos = boundsMap.get(key) || {
         x: 480,
         y: 340,
@@ -1820,10 +1937,10 @@ export function importCamundaFiles(
       const xmlDescription = getDirectChildElements(ksEl, 'description')[0]?.textContent?.trim();
 
       knowledgeSources.push({
-        id: `ks_${Math.random().toString(36).slice(2, 8)}`,
+        id: ksId,
         key,
         name,
-        drdId: ksMeta?.drdId || pos.drdId,
+        drdId: ksMeta?.drdId || pos.drdId || fileDefaultDrdId,
         sourceType,
         databaseSourceId,
         referencedPaths: refPaths,
@@ -1834,12 +1951,14 @@ export function importCamundaFiles(
         width: pos.width,
         height: pos.height,
       });
+      collectElementRequirements(ksEl, ksId);
     }
 
     // Business Knowledge Models
     for (const bkmEl of getElementsByLocalName(doc, 'businessKnowledgeModel')) {
       const key = bkmEl.getAttribute('id') || `BKM_${businessKnowledgeModels.length + 1}`;
       const name = bkmEl.getAttribute('name') || key;
+      const bkmId = `bkm_${Math.random().toString(36).slice(2, 8)}`;
       const pos = boundsMap.get(key) || {
         x: 220 + businessKnowledgeModels.length * 180,
         y: 300,
@@ -1850,10 +1969,10 @@ export function importCamundaFiles(
       const exprText = litEl ? getDirectChildElements(litEl, 'text')[0]?.textContent?.trim() : undefined;
       const xmlDescription = getDirectChildElements(bkmEl, 'description')[0]?.textContent?.trim();
       businessKnowledgeModels.push({
-        id: `bkm_${Math.random().toString(36).slice(2, 8)}`,
+        id: bkmId,
         key,
         name,
-        drdId: pos.drdId,
+        drdId: pos.drdId || fileDefaultDrdId,
         expressionText: exprText,
         description: xmlDescription,
         x: pos.x,
@@ -1861,6 +1980,7 @@ export function importCamundaFiles(
         width: pos.width,
         height: pos.height,
       });
+      collectElementRequirements(bkmEl, bkmId);
     }
 
     // Decision Services
@@ -1869,16 +1989,16 @@ export function importCamundaFiles(
       const name = dsEl.getAttribute('name') || key;
       const pos = boundsMap.get(key) || { x: 100, y: 80, width: 260, height: 180 };
       const outputDecisionKeys = getDirectChildElements(dsEl, 'outputDecision')
-        .map((e) => e.getAttribute('href')?.replace(/^#/, '') || '')
+        .map((e) => extractDmnRef(e.getAttribute('href')))
         .filter(Boolean);
       const encapsulatedDecisionKeys = getDirectChildElements(dsEl, 'encapsulatedDecision')
-        .map((e) => e.getAttribute('href')?.replace(/^#/, '') || '')
+        .map((e) => extractDmnRef(e.getAttribute('href')))
         .filter(Boolean);
       decisionServices.push({
         id: `ds_${Math.random().toString(36).slice(2, 8)}`,
         key,
         name,
-        drdId: pos.drdId,
+        drdId: pos.drdId || fileDefaultDrdId,
         outputDecisionKeys,
         encapsulatedDecisionKeys,
         x: pos.x,
@@ -1897,7 +2017,7 @@ export function importCamundaFiles(
         id: `dta_${Math.random().toString(36).slice(2, 8)}`,
         key,
         text,
-        drdId: pos.drdId,
+        drdId: pos.drdId || fileDefaultDrdId,
         x: pos.x,
         y: pos.y,
         width: pos.width,
@@ -1907,15 +2027,15 @@ export function importCamundaFiles(
 
     for (const assocEl of getElementsByLocalName(doc, 'association')) {
       const key = assocEl.getAttribute('id') || `Assoc_${pendingDmnAssocs.length + 1}`;
-      const sRef = getDirectChildElements(assocEl, 'sourceRef')[0]?.getAttribute('href')?.replace(/^#/, '') || '';
-      const tRef = getDirectChildElements(assocEl, 'targetRef')[0]?.getAttribute('href')?.replace(/^#/, '') || '';
+      const sRef = extractDmnRef(getDirectChildElements(assocEl, 'sourceRef')[0]?.getAttribute('href'));
+      const tRef = extractDmnRef(getDirectChildElements(assocEl, 'targetRef')[0]?.getAttribute('href'));
       if (!sRef || !tRef) continue;
       const wpInfo = dmnEdgeWaypointsByRef.get(key);
       pendingDmnAssocs.push({
         key,
         sourceKey: sRef,
         targetKey: tRef,
-        drdId: wpInfo?.drdId,
+        drdId: wpInfo?.drdId || fileDefaultDrdId,
         waypoints: wpInfo?.waypoints,
       });
     }
@@ -1936,53 +2056,7 @@ export function importCamundaFiles(
       const decTtl = getCamundaAttr(decEl, 'historyTimeToLive') || decMeta?.historyTimeToLive;
       const decVersionTag = getCamundaAttr(decEl, 'versionTag') || decMeta?.versionTag;
 
-      for (const ir of getDirectChildElements(decEl, 'informationRequirement')) {
-        const reqId = ir.getAttribute('id') || undefined;
-        const reqDec = getDirectChildElements(ir, 'requiredDecision')[0];
-        if (reqDec?.getAttribute('href')) {
-          pendingDecisionLinks.push({
-            targetDecisionId: decId,
-            kind: 'requiredDecision',
-            hrefKey: reqDec.getAttribute('href')!.replace(/^#/, ''),
-            reqId,
-          });
-        }
-        const reqInp = getDirectChildElements(ir, 'requiredInput')[0];
-        if (reqInp?.getAttribute('href')) {
-          pendingDecisionLinks.push({
-            targetDecisionId: decId,
-            kind: 'requiredInput',
-            hrefKey: reqInp.getAttribute('href')!.replace(/^#/, ''),
-            reqId,
-          });
-        }
-      }
-
-      for (const ar of getDirectChildElements(decEl, 'authorityRequirement')) {
-        const reqId = ar.getAttribute('id') || undefined;
-        const reqAuth = getDirectChildElements(ar, 'requiredAuthority')[0];
-        if (reqAuth?.getAttribute('href')) {
-          pendingDecisionLinks.push({
-            targetDecisionId: decId,
-            kind: 'authorityRequirement',
-            hrefKey: reqAuth.getAttribute('href')!.replace(/^#/, ''),
-            reqId,
-          });
-        }
-      }
-
-      for (const kr of getDirectChildElements(decEl, 'knowledgeRequirement')) {
-        const reqId = kr.getAttribute('id') || undefined;
-        const reqKn = getDirectChildElements(kr, 'requiredKnowledge')[0];
-        if (reqKn?.getAttribute('href')) {
-          pendingDecisionLinks.push({
-            targetDecisionId: decId,
-            kind: 'knowledgeRequirement',
-            hrefKey: reqKn.getAttribute('href')!.replace(/^#/, ''),
-            reqId,
-          });
-        }
-      }
+      collectElementRequirements(decEl, decId);
 
       const dtEl = getDirectChildElements(decEl, 'decisionTable')[0];
       const litEl = getDirectChildElements(decEl, 'literalExpression')[0];
@@ -2110,7 +2184,12 @@ export function importCamundaFiles(
             inpMeta?.sourceKind ||
             (dbExposedPaths.has(schemaPath) ? 'database' : 'process');
 
-          ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), inferredKind);
+          const leafSeg = schemaPath.split('.').pop() || schemaPath;
+          const inferredFriendly =
+            label && label !== colId && label !== schemaPath && label !== leafSeg
+              ? label
+              : undefined;
+          ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), inferredKind, undefined, inferredFriendly);
 
           inputs.push({
             id: colId,
@@ -2119,7 +2198,7 @@ export function importCamundaFiles(
             schemaPath,
             typeRef,
             sourceKind: inferredKind,
-            inputVariable: inputVariable || schemaPath.split('.').pop() || colId,
+            inputVariable: inputVariable || leafSeg || colId,
           });
         }
       }
@@ -2134,8 +2213,10 @@ export function importCamundaFiles(
           (om) => om.id === colId || om.name === name
         );
         const schemaPath = outMeta?.schemaPath || `${decKey}.${name}`;
+        const outFriendly =
+          label && label !== colId && label !== name ? label : undefined;
 
-        ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), 'dmnOutput', decId);
+        ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), 'dmnOutput', decId, outFriendly);
 
         outputs.push({
           id: colId,
@@ -2182,7 +2263,7 @@ export function importCamundaFiles(
         id: decId,
         decisionKey: decKey,
         name: decName,
-        drdId: decMeta?.drdId || pos.drdId,
+        drdId: decMeta?.drdId || pos.drdId || fileDefaultDrdId,
         decisionKind: decMeta?.decisionKind || 'decisionTable',
         resultVariable: decMeta?.resultVariable,
         mapDecisionResult: decMeta?.mapDecisionResult,
@@ -2203,23 +2284,43 @@ export function importCamundaFiles(
     }
   }
 
+  // Unified lookup across all DRD node kinds
+  const resolveDmnKeyId = (k: string): string | undefined =>
+    decisions.find((d) => d.decisionKey === k)?.id ||
+    inputData.find((i) => i.key === k)?.id ||
+    knowledgeSources.find((x) => x.key === k)?.id ||
+    businessKnowledgeModels.find((b) => b.key === k)?.id ||
+    decisionServices.find((s) => s.key === k)?.id ||
+    dmnTextAnnotations.find((a) => a.key === k)?.id;
+
+  const resolveDmnNodeDrdId = (id: string): string | undefined =>
+    decisions.find((d) => d.id === id)?.drdId ||
+    inputData.find((i) => i.id === id)?.drdId ||
+    knowledgeSources.find((k) => k.id === id)?.drdId ||
+    businessKnowledgeModels.find((b) => b.id === id)?.drdId ||
+    decisionServices.find((s) => s.id === id)?.drdId;
+
   // Resolve DRD pending links & preserve waypoints
   for (const link of pendingDecisionLinks) {
     const wpEntry = link.reqId ? dmnEdgeWaypointsByRef.get(link.reqId) : undefined;
-    const downDec = decisions.find((d) => d.id === link.targetDecisionId);
-    const drdId = wpEntry?.drdId || downDec?.drdId;
+    const drdId = wpEntry?.drdId || resolveDmnNodeDrdId(link.targetDecisionId);
+
+    const srcId = resolveDmnKeyId(link.hrefKey);
+    if (!srcId) continue;
+
+    requirements.push({
+      id: `req_${Math.random().toString(36).slice(2, 8)}`,
+      kind: link.kind,
+      drdId,
+      sourceId: srcId,
+      targetDecisionId: link.targetDecisionId,
+      waypoints: wpEntry?.waypoints,
+    });
 
     if (link.kind === 'requiredDecision') {
-      const upDec = decisions.find((d) => d.decisionKey === link.hrefKey);
+      const upDec = decisions.find((d) => d.id === srcId);
+      const downDec = decisions.find((d) => d.id === link.targetDecisionId);
       if (upDec && downDec) {
-        requirements.push({
-          id: `req_${Math.random().toString(36).slice(2, 8)}`,
-          kind: 'requiredDecision',
-          drdId,
-          sourceId: upDec.id,
-          targetDecisionId: downDec.id,
-          waypoints: wpEntry?.waypoints,
-        });
         for (const inp of downDec.inputs) {
           const matchedOut = upDec.outputs.find(
             (o) =>
@@ -2234,53 +2335,8 @@ export function importCamundaFiles(
           }
         }
       }
-    } else if (link.kind === 'requiredInput') {
-      const inpNode = inputData.find((i) => i.key === link.hrefKey);
-      if (inpNode) {
-        requirements.push({
-          id: `req_${Math.random().toString(36).slice(2, 8)}`,
-          kind: 'requiredInput',
-          drdId,
-          sourceId: inpNode.id,
-          targetDecisionId: link.targetDecisionId,
-          waypoints: wpEntry?.waypoints,
-        });
-      }
-    } else if (link.kind === 'authorityRequirement') {
-      const ksNode = knowledgeSources.find((k) => k.key === link.hrefKey);
-      if (ksNode) {
-        requirements.push({
-          id: `req_${Math.random().toString(36).slice(2, 8)}`,
-          kind: 'authorityRequirement',
-          drdId,
-          sourceId: ksNode.id,
-          targetDecisionId: link.targetDecisionId,
-          waypoints: wpEntry?.waypoints,
-        });
-      }
-    } else if (link.kind === 'knowledgeRequirement') {
-      const bkmNode = businessKnowledgeModels.find((b) => b.key === link.hrefKey);
-      if (bkmNode) {
-        requirements.push({
-          id: `req_${Math.random().toString(36).slice(2, 8)}`,
-          kind: 'knowledgeRequirement',
-          drdId,
-          sourceId: bkmNode.id,
-          targetDecisionId: link.targetDecisionId,
-          waypoints: wpEntry?.waypoints,
-        });
-      }
     }
   }
-
-  // Resolve DMN associations
-  const resolveDmnKeyId = (k: string): string | undefined =>
-    decisions.find((d) => d.decisionKey === k)?.id ||
-    inputData.find((i) => i.key === k)?.id ||
-    knowledgeSources.find((x) => x.key === k)?.id ||
-    businessKnowledgeModels.find((b) => b.key === k)?.id ||
-    decisionServices.find((s) => s.key === k)?.id ||
-    dmnTextAnnotations.find((a) => a.key === k)?.id;
 
   for (const pa of pendingDmnAssocs) {
     const sid = resolveDmnKeyId(pa.sourceKey);
@@ -2289,7 +2345,7 @@ export function importCamundaFiles(
       dmnAssociations.push({
         id: `da_${Math.random().toString(36).slice(2, 8)}`,
         key: pa.key,
-        drdId: pa.drdId,
+        drdId: pa.drdId || resolveDmnNodeDrdId(sid) || resolveDmnNodeDrdId(tid),
         sourceId: sid,
         targetId: tid,
         waypoints: pa.waypoints,
@@ -2692,7 +2748,13 @@ export function importCamundaFiles(
               const ffId = ff.getAttribute('id') || 'field';
               const ffLabel = ff.getAttribute('label') || ffId;
               const ffType = sanitizeCamundaTypeRef(ff.getAttribute('type'));
-              ensureVar(ffId, mapCamundaTypeRefToSchema(ffType), 'process');
+              ensureVar(
+                ffId,
+                mapCamundaTypeRefToSchema(ffType),
+                'process',
+                undefined,
+                ffLabel && ffLabel !== ffId ? ffLabel : undefined
+              );
               formFields.push({
                 id: `ff_${Math.random().toString(36).slice(2, 8)}`,
                 schemaPath: ffId,

@@ -564,11 +564,19 @@ function jsonSchemaPropToField(
     type = 'string';
   }
 
+  const importedFriendlyName =
+    (typeof node.title === 'string' && node.title.trim()) ||
+    (typeof node['x-friendlyName'] === 'string' && node['x-friendlyName'].trim()) ||
+    (typeof node['x-friendly-name'] === 'string' && node['x-friendly-name'].trim()) ||
+    (typeof node['x-label'] === 'string' && node['x-label'].trim()) ||
+    (typeof node.friendlyName === 'string' && node.friendlyName.trim()) ||
+    existing?.friendlyName ||
+    '';
+
   return {
     id,
     name,
-    friendlyName:
-      typeof node.title === 'string' ? node.title : existing?.friendlyName || '',
+    friendlyName: importedFriendlyName,
     type,
     sourceKind,
     sourceRef: typeof node['x-source-ref'] === 'string' ? node['x-source-ref'] : existing?.sourceRef,
@@ -649,19 +657,24 @@ export function addVariableToSchema(
     const existingIdx = fields.findIndex((f) => f.name === key);
 
     if (isLeaf) {
+      const existing = existingIdx >= 0 ? fields[existingIdx] : undefined;
       const leaf: SchemaField = {
-        id: existingIdx >= 0 ? fields[existingIdx].id : makeFieldId(),
+        id: existing ? existing.id : makeFieldId(),
         name: key,
-        friendlyName: config.friendlyName?.trim() || '',
+        friendlyName: config.friendlyName?.trim() || existing?.friendlyName || '',
         type: config.type,
         sourceKind: config.sourceKind,
-        sourceRef: config.sourceRef,
-        dbColumn: config.dbColumn,
-        enumValues: config.type === 'enum' ? config.enumValues || ['VALUE_1', 'VALUE_2'] : undefined,
-        required: config.required ?? true,
-        description: config.description,
-        defaultValue: config.defaultValue,
-        inferred: config.inferred,
+        sourceRef: config.sourceRef ?? existing?.sourceRef,
+        dbColumn: config.dbColumn ?? existing?.dbColumn,
+        enumValues:
+          config.type === 'enum'
+            ? config.enumValues || existing?.enumValues || ['VALUE_1', 'VALUE_2']
+            : existing?.enumValues,
+        required: config.required ?? existing?.required ?? true,
+        description: config.description ?? existing?.description,
+        defaultValue:
+          config.defaultValue !== undefined ? config.defaultValue : existing?.defaultValue,
+        inferred: config.inferred !== undefined ? config.inferred : existing?.inferred,
       };
       if (existingIdx >= 0) {
         const next = [...fields];
@@ -770,10 +783,15 @@ export function syncDecisionOutputObject(
         ? 'enum'
         : matchChild?.type || camundaTypeToSchemaType(out.typeRef, out.allowedValues);
 
+    const fallbackOutLabel =
+      out.label && out.label.trim() && out.label.trim() !== childKey
+        ? out.label.trim()
+        : '';
+
     const childField: SchemaField = {
       id: matchChild?.id || `fld_out_${out.id}`,
       name: childKey,
-      friendlyName: matchChild?.friendlyName || '',
+      friendlyName: matchChild?.friendlyName || fallbackOutLabel,
       type: resolvedType,
       sourceKind: 'dmnOutput',
       sourceRef: decision.id,
@@ -805,7 +823,9 @@ export function syncDecisionOutputObject(
   const nextObj: SchemaField = {
     id: existingObj?.id || `fld_out_${decision.id}`,
     name: objectName,
-    friendlyName: existingObj?.friendlyName || '',
+    friendlyName:
+      existingObj?.friendlyName ||
+      (decision.name ? `${decision.name} Output` : ''),
     type: 'object',
     sourceKind: 'dmnOutput',
     sourceRef: decision.id,

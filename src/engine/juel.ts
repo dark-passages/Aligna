@@ -593,7 +593,9 @@ export function evaluateJuelExpression(rawExpr: string, context: Record<string, 
   return evalNode(ast);
 }
 
-/** Validates DMN Unary Test cells (e.g. "-", ">= 700", "[100..500]", "\"HIGH\", \"MEDIUM\"", "not(\"REJECT\")") */
+import { evaluateFeelUnaryTest, validateFeelUnaryTestCell } from './dmnEvaluator';
+
+/** Validates DMN Unary Test cells (e.g. "-", ">= 700", "[100..500]", "\"HIGH\", \"MEDIUM\"", "not(\"REJECT\")", "contains(?, \"foo\")") */
 export function validateUnaryTest(
   cellValue: string,
   typeRef: CamundaTypeRef,
@@ -602,141 +604,31 @@ export function validateUnaryTest(
   const trimmed = cellValue.trim();
   if (!trimmed || trimmed === '-') return { valid: true };
 
-  // Strip optional not(...) wrapper
-  let inner = trimmed;
-  if (inner.startsWith('not(') && inner.endsWith(')')) {
-    inner = inner.slice(4, -1).trim();
-  }
-
-  // Split comma-separated disjunctions outside quotes
-  const parts: string[] = [];
-  let current = '';
-  let inQuote: string | null = null;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if ((ch === '"' || ch === "'") && inner[i - 1] !== '\\') {
-      inQuote = inQuote === ch ? null : ch;
-      current += ch;
-    } else if (ch === ',' && !inQuote) {
-      parts.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  if (current.trim()) parts.push(current.trim());
-
-  for (const part of parts) {
-    if (typeRef === 'boolean') {
+  if (typeRef === 'boolean' && !/\?/.test(trimmed)) {
+    let inner = trimmed;
+    const notMatch = inner.match(/^not\s*\(([\s\S]*)\)$/i);
+    if (notMatch) inner = notMatch[1].trim();
+    const parts = inner.split(',').map((p) => p.trim()).filter(Boolean);
+    for (const part of parts) {
       if (part !== 'true' && part !== 'false') {
         return { valid: false, error: `Boolean cell must be true, false, or "-" (found "${part}").` };
       }
-      continue;
-    }
-
-    if (typeRef === 'integer' || typeRef === 'long' || typeRef === 'double') {
-      const rangeMatch = part.match(/^([[(])\s*(-?\d+(?:\.\d+)?)\s*\.\.\s*(-?\d+(?:\.\d+)?)\s*([\])])$/);
-      if (rangeMatch) {
-        const min = Number(rangeMatch[2]);
-        const max = Number(rangeMatch[3]);
-        if (min > max) {
-          return { valid: false, error: `Invalid range ${part}: lower bound exceeds upper bound.` };
-        }
-        continue;
-      }
-      const compMatch = part.match(/^(>=|<=|>|<)?\s*(-?\d+(?:\.\d+)?)$/);
-      if (!compMatch) {
-        return { valid: false, error: `Numeric cell expects number, comparison (>= 10), or range ([10..50]) (found "${part}").` };
-      }
-      if (typeRef === 'integer' && compMatch[2].includes('.')) {
-        return { valid: false, error: `Column is integer, but cell contains decimal "${part}".` };
-      }
-      continue;
-    }
-
-    // String / enum / date
-    const unquoted = part.replace(/^["']|["']$/g, '');
-    if ((part.startsWith('"') && !part.endsWith('"')) || (part.startsWith("'") && !part.endsWith("'"))) {
-      return { valid: false, error: `Unclosed string quote in "${part}".` };
-    }
-    if (enumValues && enumValues.length > 0 && !enumValues.includes(unquoted)) {
-      return {
-        valid: false,
-        error: `"${unquoted}" is not in allowed enum values (${enumValues.join(', ')}).`,
-      };
     }
   }
 
-  return { valid: true };
+  if ((typeRef === 'integer' || typeRef === 'long') && /^-?\d+\.\d+$/.test(trimmed)) {
+    return { valid: false, error: `Column is ${typeRef}, but cell contains decimal "${trimmed}".` };
+  }
+
+  return validateFeelUnaryTestCell(trimmed, enumValues);
 }
 
 export function evaluateUnaryTest(cellValue: string, inputVal: unknown, typeRef: CamundaTypeRef): boolean {
-  const trimmed = cellValue.trim();
-  if (!trimmed || trimmed === '-') return true;
-
-  let negate = false;
-  let inner = trimmed;
-  if (inner.startsWith('not(') && inner.endsWith(')')) {
-    negate = true;
-    inner = inner.slice(4, -1).trim();
-  }
-
-  // Split comma-separated disjunctions
-  const parts: string[] = [];
-  let current = '';
-  let inQuote: string | null = null;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if ((ch === '"' || ch === "'") && inner[i - 1] !== '\\') {
-      inQuote = inQuote === ch ? null : ch;
-      current += ch;
-    } else if (ch === ',' && !inQuote) {
-      parts.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  if (current.trim()) parts.push(current.trim());
-
-  const matchesAny = parts.some((part) => {
-    if (typeRef === 'boolean') {
-      return Boolean(inputVal) === (part === 'true');
-    }
-
-    if (typeRef === 'integer' || typeRef === 'long' || typeRef === 'double') {
-      const num = Number(inputVal);
-      if (Number.isNaN(num)) return false;
-
-      const rangeMatch = part.match(/^([[(])\s*(-?\d+(?:\.\d+)?)\s*\.\.\s*(-?\d+(?:\.\d+)?)\s*([\])])$/);
-      if (rangeMatch) {
-        const minInclusive = rangeMatch[1] === '[';
-        const min = Number(rangeMatch[2]);
-        const max = Number(rangeMatch[3]);
-        const maxInclusive = rangeMatch[4] === ']';
-        const minOk = minInclusive ? num >= min : num > min;
-        const maxOk = maxInclusive ? num <= max : num < max;
-        return minOk && maxOk;
-      }
-
-      const compMatch = part.match(/^(>=|<=|>|<)?\s*(-?\d+(?:\.\d+)?)$/);
-      if (compMatch) {
-        const op = compMatch[1] || '==';
-        const target = Number(compMatch[2]);
-        if (op === '>=') return num >= target;
-        if (op === '<=') return num <= target;
-        if (op === '>') return num > target;
-        if (op === '<') return num < target;
-        return num === target;
-      }
-      return false;
-    }
-
-    const expected = part.replace(/^["']|["']$/g, '');
-    return String(inputVal ?? '') === expected;
-  });
-
-  return negate ? !matchesAny : matchesAny;
+  const normalizedVal =
+    typeRef === 'boolean' && typeof inputVal === 'string'
+      ? inputVal.toLowerCase() === 'true'
+      : inputVal;
+  return evaluateFeelUnaryTest(cellValue, normalizedVal);
 }
 
 export function parseDmnOutputLiteral(raw: string, typeRef: CamundaTypeRef): unknown {

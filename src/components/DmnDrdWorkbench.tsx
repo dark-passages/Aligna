@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  BookOpen,
   CheckCircle2,
   Copy,
   Database,
@@ -87,6 +88,9 @@ import {
   ValidationDiagnostic,
 } from '../types/model';
 import { CanvasMinimap, MinimapEdge, MinimapItem } from './CanvasMinimap';
+import { EditablePanelTitle } from './EditablePanelTitle';
+import { FeelAutocompleteInput } from './FeelAutocompleteInput';
+import { FeelGuideModal } from './FeelGuideModal';
 import { ObjectColorPickerButton } from './ObjectColorPicker';
 import { ObjectDiagnosticsPanel } from './ObjectDiagnosticsPanel';
 import { PanelResizeHandle } from './PanelResizeHandle';
@@ -130,6 +134,12 @@ interface DmnDrdWorkbenchProps {
   ) => void;
   onCreateVariable: (input: NewVariableInput) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
+  onRenameLinkedDecision?: (
+    decisionIdOrKey: string,
+    nextName: string,
+    extraDecisionPatch?: Partial<DmnDecisionTable>
+  ) => void;
+  onSyncVariableFriendlyName?: (schemaPath: string, nextFriendlyName: string) => void;
   onFixDiagnostic?: (diag: ValidationDiagnostic) => void;
 }
 
@@ -155,6 +165,26 @@ type DrdSelectedItem =
   | { kind: 'annotation'; id: string }
   | { kind: 'association'; id: string }
   | null;
+
+const DRD_GRID = 20;
+
+function snapDrdCenterToGrid(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  grid = DRD_GRID,
+  minCoord = 20
+): { x: number; y: number } {
+  const cx = Math.round((x + w / 2) / grid) * grid;
+  const cy = Math.round((y + h / 2) / grid) * grid;
+  return {
+    x: Math.max(minCoord, Math.round(cx - w / 2)),
+    y: Math.max(minCoord, Math.round(cy - h / 2)),
+  };
+}
+
+type DrdMultiSelectionEntry = { kind: DrdNodeKind | 'annotation'; id: string };
 
 type EditingParamTarget =
   | {
@@ -215,6 +245,8 @@ export function DmnDrdWorkbench({
   onOpenBpmnDrawing,
   onCreateVariable,
   onRequestReferenceCheck,
+  onRenameLinkedDecision,
+  onSyncVariableFriendlyName,
   onFixDiagnostic,
 }: DmnDrdWorkbenchProps) {
   const [viewMode, setViewMode] = useState<'table' | 'drd'>('table');
@@ -222,6 +254,16 @@ export function DmnDrdWorkbench({
     kind: 'decision',
     id: activeDecisionId,
   });
+  const [drdSelectedItems, setDrdSelectedItems] = useState<DrdMultiSelectionEntry[]>(
+    activeDecisionId ? [{ kind: 'decision', id: activeDecisionId }] : []
+  );
+  const [marquee, setMarquee] = useState<{
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+  } | null>(null);
+  const [feelGuideOpen, setFeelGuideOpen] = useState(false);
   const [drdDropHint, setDrdDropHint] = useState<string | null>(null);
   const {
     width: rightPanelWidth,
@@ -248,7 +290,7 @@ export function DmnDrdWorkbench({
     return map;
   }, [diagnostics]);
   const [connectingFrom, setConnectingFrom] = useState<{
-    kind: 'decision' | 'inputData' | 'knowledgeSource';
+    kind: DrdNodeKind;
     id: string;
   } | null>(null);
   const [draggingNode, setDraggingNode] = useState<
@@ -257,6 +299,11 @@ export function DmnDrdWorkbench({
         id: string;
         offsetX: number;
         offsetY: number;
+        baseX: number;
+        baseY: number;
+        w: number;
+        h: number;
+        groupStart: Record<string, { x: number; y: number }>;
       }
     | {
         kind: 'attachedAnnotation';
@@ -278,7 +325,6 @@ export function DmnDrdWorkbench({
   const exprTextareaRef = useRef<HTMLTextAreaElement>(null);
   const drdAnnotationInputRef = useRef<HTMLTextAreaElement>(null);
   const didDragRef = useRef(false);
-  const autoIdSessionRef = useRef<string | null>(null);
   const focusBaselineRef = useRef<Record<string, string>>({});
   const lastHandledCommandIdRef = useRef<number>(0);
   const lastHandledViewReqIdRef = useRef<number>(0);
@@ -405,26 +451,58 @@ export function DmnDrdWorkbench({
     drdDecisionServices,
     drdAnnotations,
   ]);
+  const knownDrdIds = useMemo(() => new Set(drds.map((g) => g.id)), [drds]);
   const drdRequirements = useMemo(
     () =>
       dmnModel.requirements.filter(
         (r) =>
-          (r.drdId ? r.drdId === activeDrdId : true) &&
+          (!r.drdId || r.drdId === activeDrdId || !knownDrdIds.has(r.drdId)) &&
           drdVisibleNodeIds.has(r.sourceId) &&
           drdVisibleNodeIds.has(r.targetDecisionId)
       ),
-    [dmnModel.requirements, activeDrdId, drdVisibleNodeIds]
+    [dmnModel.requirements, activeDrdId, knownDrdIds, drdVisibleNodeIds]
   );
   const drdAssociations = useMemo(
     () =>
       (dmnModel.associations || []).filter(
         (a) =>
-          (a.drdId ? a.drdId === activeDrdId : true) &&
+          (!a.drdId || a.drdId === activeDrdId || !knownDrdIds.has(a.drdId)) &&
           drdVisibleNodeIds.has(a.sourceId) &&
           drdVisibleNodeIds.has(a.targetId)
       ),
-    [dmnModel.associations, activeDrdId, drdVisibleNodeIds]
+    [dmnModel.associations, activeDrdId, knownDrdIds, drdVisibleNodeIds]
   );
+
+  const feelExtraIdentifiers = useMemo(() => {
+    const list: { name: string; detail?: string }[] = [];
+    if (activeDecision) {
+      for (const inp of activeDecision.inputs) {
+        const name = inp.inputVariable || inp.label;
+        if (name) {
+          list.push({
+            name,
+            detail: inp.inputMode === 'expression' ? 'Input expression var' : `Input · ${inp.typeRef}`,
+          });
+        }
+      }
+      for (const out of activeDecision.outputs) {
+        if (out.name) {
+          list.push({ name: out.name, detail: `Output · ${out.typeRef}` });
+        }
+      }
+    }
+    for (const dec of dmnModel.decisions) {
+      if (dec.resultVariable) {
+        list.push({ name: dec.resultVariable, detail: `Decision result (${dec.name})` });
+      }
+    }
+    for (const bkm of dmnModel.businessKnowledgeModels || []) {
+      if (bkm.name) {
+        list.push({ name: bkm.name, detail: 'BKM function' });
+      }
+    }
+    return list;
+  }, [activeDecision, dmnModel.decisions, dmnModel.businessKnowledgeModels]);
 
   const varByPath = useMemo(
     () => new Map(schemaVariables.map((v) => [v.path, v])),
@@ -957,6 +1035,10 @@ export function DmnDrdWorkbench({
     onChangeDmnAndSchema(nextDmn, nextSchema);
     setEditingParam(null);
 
+    if (nextPath && draft.friendlyName.trim() && onSyncVariableFriendlyName) {
+      onSyncVariableFriendlyName(nextPath, draft.friendlyName.trim());
+    }
+
     if (oldPath && oldPath !== nextPath && onRequestReferenceCheck) {
       onRequestReferenceCheck({
         kind: 'variablePath',
@@ -969,7 +1051,20 @@ export function DmnDrdWorkbench({
   };
 
   const insertTokenIntoExpression = (token: string) => {
-    if (!activeDecision || !token) return;
+    if (!token) return;
+    if (viewMode === 'drd' && selectedBkm) {
+      const current = selectedBkm.expressionText || '';
+      onChangeDmnModel({
+        ...dmnModel,
+        businessKnowledgeModels: (dmnModel.businessKnowledgeModels || []).map((b) =>
+          b.id === selectedBkm.id
+            ? { ...b, expressionText: current ? `${current} ${token}` : token }
+            : b
+        ),
+      });
+      return;
+    }
+    if (!activeDecision) return;
     const el = exprTextareaRef.current;
     const current = activeDecision.expressionText || '';
     if (!el) {
@@ -1024,11 +1119,11 @@ export function DmnDrdWorkbench({
       guard < 12 &&
       occupied.some((item) => Math.abs(item.x - x) < 16 && Math.abs(item.y - y) < 16)
     ) {
-      x += 24;
-      y += 24;
+      x += DRD_GRID;
+      y += DRD_GRID;
       guard++;
     }
-    return { x, y };
+    return snapDrdCenterToGrid(x, y, boxW, boxH);
   };
 
   const addDecisionOrExpressionOnDrd = (
@@ -1036,10 +1131,7 @@ export function DmnDrdWorkbench({
     dropCenter?: { x: number; y: number }
   ) => {
     const pos = dropCenter
-      ? {
-          x: Math.max(20, Math.round(dropCenter.x - 102)),
-          y: Math.max(20, Math.round(dropCenter.y - 43)),
-        }
+      ? snapDrdCenterToGrid(dropCenter.x - 102, dropCenter.y - 43, 204, 86)
       : getDrdViewportCenterPosition(204, 86);
     const newDec = createDecisionItem({
       existingDecisions: dmnModel.decisions,
@@ -1082,10 +1174,7 @@ export function DmnDrdWorkbench({
   const addDrdInputData = (dropCenter?: { x: number; y: number }) => {
     const id = `ind_${Math.random().toString(36).slice(2, 7)}`;
     const pos = dropCenter
-      ? {
-          x: Math.max(20, Math.round(dropCenter.x - 78)),
-          y: Math.max(20, Math.round(dropCenter.y - 26)),
-        }
+      ? snapDrdCenterToGrid(dropCenter.x - 78, dropCenter.y - 26, 156, 52)
       : getDrdViewportCenterPosition(156, 52);
     const next: DmnInputData = {
       id,
@@ -1103,15 +1192,13 @@ export function DmnDrdWorkbench({
       inputData: [...dmnModel.inputData, next],
     });
     setDrdSelected({ kind: 'inputData', id });
+    setDrdSelectedItems([{ kind: 'inputData', id }]);
   };
 
   const addDrdKnowledgeSource = (dropCenter?: { x: number; y: number }) => {
     const id = `ks_${Math.random().toString(36).slice(2, 7)}`;
     const pos = dropCenter
-      ? {
-          x: Math.max(20, Math.round(dropCenter.x - 86)),
-          y: Math.max(20, Math.round(dropCenter.y - 32)),
-        }
+      ? snapDrdCenterToGrid(dropCenter.x - 86, dropCenter.y - 32, 172, 64)
       : getDrdViewportCenterPosition(172, 64);
     const next: DmnKnowledgeSource = {
       id,
@@ -1208,10 +1295,7 @@ export function DmnDrdWorkbench({
       if (!targetDec) return;
       const dim = getDrdDimensions('decision', targetDec);
       const placedPos = dropPos
-        ? {
-            x: Math.max(20, Math.round(dropPos.x - dim.w / 2)),
-            y: Math.max(20, Math.round(dropPos.y - dim.h / 2)),
-          }
+        ? snapDrdCenterToGrid(dropPos.x - dim.w / 2, dropPos.y - dim.h / 2, dim.w, dim.h)
         : getDrdViewportCenterPosition(dim.w, dim.h);
       onChangeDmnModel({
         ...dmnModel,
@@ -1235,6 +1319,7 @@ export function DmnDrdWorkbench({
       });
       onSelectDecision(targetDec.id);
       setDrdSelected({ kind: 'decision', id: targetDec.id });
+      setDrdSelectedItems([{ kind: 'decision', id: targetDec.id }]);
       return;
     }
 
@@ -1251,9 +1336,93 @@ export function DmnDrdWorkbench({
     }
   };
 
-  const handleDrdNodeClick = (kind: DrdNodeKind, id: string) => {
+  const commitDrdDecisionRename = (dec: DmnDecisionTable, nextName: string) => {
+    const trimmed = nextName.trim() || dec.name;
+    if (onRenameLinkedDecision) {
+      onRenameLinkedDecision(dec.id, trimmed);
+    } else {
+      updateDecision(dec.id, (d) => ({ ...d, name: trimmed }));
+    }
+  };
+
+  const handleDeleteDrdSelectedItems = () => {
+    if (drdSelectedItems.length === 0) return;
+    const decRemoveIds = new Set(
+      drdSelectedItems.filter((s) => s.kind === 'decision').map((s) => s.id)
+    );
+    const remainingDecisions = dmnModel.decisions.filter((d) => !decRemoveIds.has(d.id));
+    // Always retain at least one decision
+    if (remainingDecisions.length === 0 && dmnModel.decisions.length > 0) {
+      decRemoveIds.delete(dmnModel.decisions[0].id);
+    }
+    const finalDecisions = dmnModel.decisions.filter((d) => !decRemoveIds.has(d.id));
+    const removedIds = new Set(
+      drdSelectedItems
+        .filter((s) => s.kind !== 'decision' || decRemoveIds.has(s.id))
+        .map((s) => s.id)
+    );
+    if (removedIds.size === 0) return;
+
+    let nextSchema = schema;
+    decRemoveIds.forEach((decId) => {
+      nextSchema = removeDecisionOutputObject(nextSchema, decId);
+    });
+
+    const nextDmn: DmnModel = {
+      ...dmnModel,
+      decisions: finalDecisions,
+      inputData: dmnModel.inputData.filter((i) => !removedIds.has(i.id)),
+      knowledgeSources: dmnModel.knowledgeSources.filter((k) => !removedIds.has(k.id)),
+      businessKnowledgeModels: (dmnModel.businessKnowledgeModels || []).filter(
+        (b) => !removedIds.has(b.id)
+      ),
+      decisionServices: (dmnModel.decisionServices || []).filter((s) => !removedIds.has(s.id)),
+      textAnnotations: (dmnModel.textAnnotations || []).filter((a) => !removedIds.has(a.id)),
+      requirements: dmnModel.requirements.filter(
+        (r) => !removedIds.has(r.sourceId) && !removedIds.has(r.targetDecisionId)
+      ),
+      associations: (dmnModel.associations || []).filter(
+        (a) => !removedIds.has(a.sourceId) && !removedIds.has(a.targetId)
+      ),
+    };
+    onChangeDmnAndSchema(nextDmn, nextSchema);
+    setDrdSelectedItems([]);
+    setDrdSelected(finalDecisions[0] ? { kind: 'decision', id: finalDecisions[0].id } : null);
+    if (decRemoveIds.has(activeDecisionId) && finalDecisions[0]) {
+      onSelectDecision(finalDecisions[0].id);
+    }
+  };
+
+  useEffect(() => {
+    if (viewMode !== 'drd') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (drdSelectedItems.length > 0) {
+        e.preventDefault();
+        handleDeleteDrdSelectedItems();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  const handleDrdNodeClick = (
+    kind: DrdNodeKind,
+    id: string,
+    e?: React.MouseEvent
+  ) => {
     if (connectingFrom) {
-      if (kind === 'decision' && connectingFrom.id !== id) {
+      if (connectingFrom.id !== id) {
         const nextDmn = connectDrdNodesAndSyncInputs(
           dmnModel,
           connectingFrom.kind,
@@ -1262,92 +1431,107 @@ export function DmnDrdWorkbench({
           schemaVariables,
           databaseSources
         );
+        const createdEdge =
+          nextDmn.requirements.find(
+            (r) => r.sourceId === connectingFrom.id && r.targetDecisionId === id
+          ) || nextDmn.requirements[nextDmn.requirements.length - 1];
         onChangeDmnModel(nextDmn);
-        onSelectDecision(id);
-        setDrdSelected({ kind: 'decision', id });
+        if (kind === 'decision') {
+          onSelectDecision(id);
+        }
+        if (createdEdge) {
+          setDrdSelected({ kind: 'requirement', id: createdEdge.id });
+          setDrdSelectedItems([]);
+        } else {
+          setDrdSelected({ kind, id });
+          setDrdSelectedItems([{ kind, id }]);
+        }
       }
       setConnectingFrom(null);
       return;
     }
 
+    if (e && (e.shiftKey || e.ctrlKey || e.metaKey)) {
+      setDrdSelectedItems((prev) => {
+        const exists = prev.some((item) => item.kind === kind && item.id === id);
+        if (exists) {
+          const next = prev.filter((item) => !(item.kind === kind && item.id === id));
+          setDrdSelected(next[next.length - 1] ?? null);
+          return next;
+        }
+        setDrdSelected({ kind, id });
+        return [...prev, { kind, id }];
+      });
+      if (kind === 'decision') onSelectDecision(id);
+      return;
+    }
+
     setDrdSelected({ kind, id });
+    setDrdSelectedItems([{ kind, id }]);
     if (kind === 'decision') {
       onSelectDecision(id);
     }
   };
 
+  const buildDrdGroupStartMap = (
+    primaryKind: DrdNodeKind | 'annotation',
+    primaryId: string,
+    primaryX: number,
+    primaryY: number
+  ): Record<string, { x: number; y: number }> => {
+    const map: Record<string, { x: number; y: number }> = {
+      [`${primaryKind}:${primaryId}`]: { x: primaryX, y: primaryY },
+    };
+    const isPrimarySelected = drdSelectedItems.some(
+      (s) => s.kind === primaryKind && s.id === primaryId
+    );
+    if (!isPrimarySelected || drdSelectedItems.length <= 1) {
+      return map;
+    }
+    for (const s of drdSelectedItems) {
+      const key = `${s.kind}:${s.id}`;
+      if (s.kind === 'decision') {
+        const item = dmnModel.decisions.find((d) => d.id === s.id);
+        if (item) map[key] = { x: item.x, y: item.y };
+      } else if (s.kind === 'inputData') {
+        const item = dmnModel.inputData.find((i) => i.id === s.id);
+        if (item) map[key] = { x: item.x, y: item.y };
+      } else if (s.kind === 'knowledgeSource') {
+        const item = dmnModel.knowledgeSources.find((k) => k.id === s.id);
+        if (item) map[key] = { x: item.x, y: item.y };
+      } else if (s.kind === 'bkm') {
+        const item = (dmnModel.businessKnowledgeModels || []).find((b) => b.id === s.id);
+        if (item) map[key] = { x: item.x, y: item.y };
+      } else if (s.kind === 'decisionService') {
+        const item = (dmnModel.decisionServices || []).find((ds) => ds.id === s.id);
+        if (item) map[key] = { x: item.x, y: item.y };
+      } else if (s.kind === 'annotation') {
+        const item = (dmnModel.textAnnotations || []).find((a) => a.id === s.id);
+        if (item) map[key] = { x: item.x, y: item.y };
+      }
+    }
+    return map;
+  };
+
   const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (!draggingNode || !svgRef.current) return;
-    didDragRef.current = true;
+    if (!svgRef.current) return;
     const rect = svgRef.current.getBoundingClientRect();
-    const x = Math.max(20, e.clientX - rect.left - draggingNode.offsetX);
-    const y = Math.max(20, e.clientY - rect.top - draggingNode.offsetY);
+    if (marquee) {
+      const curX = e.clientX - rect.left;
+      const curY = e.clientY - rect.top;
+      if (
+        Math.abs(curX - marquee.startX) > 4 ||
+        Math.abs(curY - marquee.startY) > 4
+      ) {
+        didDragRef.current = true;
+      }
+      setMarquee({ ...marquee, curX, curY });
+      return;
+    }
+    if (!draggingNode) return;
+    didDragRef.current = true;
 
-    const clearTouchedReqs = dmnModel.requirements.map((r) =>
-      r.sourceId === draggingNode.id || r.targetDecisionId === draggingNode.id
-        ? { ...r, waypoints: undefined }
-        : r
-    );
-    const clearTouchedAssocs = dmnModel.associations?.map((a) =>
-      a.sourceId === draggingNode.id || a.targetId === draggingNode.id
-        ? { ...a, waypoints: undefined }
-        : a
-    );
-
-    if (draggingNode.kind === 'decision') {
-      onChangeDmnModel({
-        ...dmnModel,
-        decisions: dmnModel.decisions.map((d) =>
-          d.id === draggingNode.id ? { ...d, x, y } : d
-        ),
-        requirements: clearTouchedReqs,
-        associations: clearTouchedAssocs,
-      });
-    } else if (draggingNode.kind === 'inputData') {
-      onChangeDmnModel({
-        ...dmnModel,
-        inputData: dmnModel.inputData.map((i) =>
-          i.id === draggingNode.id ? { ...i, x, y } : i
-        ),
-        requirements: clearTouchedReqs,
-        associations: clearTouchedAssocs,
-      });
-    } else if (draggingNode.kind === 'knowledgeSource') {
-      onChangeDmnModel({
-        ...dmnModel,
-        knowledgeSources: dmnModel.knowledgeSources.map((k) =>
-          k.id === draggingNode.id ? { ...k, x, y } : k
-        ),
-        requirements: clearTouchedReqs,
-        associations: clearTouchedAssocs,
-      });
-    } else if (draggingNode.kind === 'bkm') {
-      onChangeDmnModel({
-        ...dmnModel,
-        businessKnowledgeModels: (dmnModel.businessKnowledgeModels || []).map((b) =>
-          b.id === draggingNode.id ? { ...b, x, y } : b
-        ),
-        requirements: clearTouchedReqs,
-        associations: clearTouchedAssocs,
-      });
-    } else if (draggingNode.kind === 'decisionService') {
-      onChangeDmnModel({
-        ...dmnModel,
-        decisionServices: (dmnModel.decisionServices || []).map((s) =>
-          s.id === draggingNode.id ? { ...s, x, y } : s
-        ),
-        requirements: clearTouchedReqs,
-        associations: clearTouchedAssocs,
-      });
-    } else if (draggingNode.kind === 'annotation') {
-      onChangeDmnModel({
-        ...dmnModel,
-        textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
-          a.id === draggingNode.id ? { ...a, x: Math.max(12, x), y: Math.max(12, y) } : a
-        ),
-        associations: clearTouchedAssocs,
-      });
-    } else if (draggingNode.kind === 'attachedAnnotation') {
+    if (draggingNode.kind === 'attachedAnnotation') {
       const ax = Math.max(12, Math.round(e.clientX - rect.left - draggingNode.offsetX));
       const ay = Math.max(12, Math.round(e.clientY - rect.top - draggingNode.offsetY));
       if (draggingNode.targetKind === 'decision') {
@@ -1378,7 +1562,73 @@ export function DmnDrdWorkbench({
           ),
         });
       }
+      return;
     }
+
+    const rawX = Math.max(20, e.clientX - rect.left - draggingNode.offsetX);
+    const rawY = Math.max(20, e.clientY - rect.top - draggingNode.offsetY);
+    const snapped = snapDrdCenterToGrid(rawX, rawY, draggingNode.w, draggingNode.h);
+    const dx = snapped.x - draggingNode.baseX;
+    const dy = snapped.y - draggingNode.baseY;
+
+    const movedIds = new Set<string>(
+      Object.keys(draggingNode.groupStart).map((k) => k.split(':')[1] || '')
+    );
+    movedIds.add(draggingNode.id);
+
+    const clearTouchedReqs = dmnModel.requirements.map((r) =>
+      movedIds.has(r.sourceId) || movedIds.has(r.targetDecisionId)
+        ? { ...r, waypoints: undefined }
+        : r
+    );
+    const clearTouchedAssocs = dmnModel.associations?.map((a) =>
+      movedIds.has(a.sourceId) || movedIds.has(a.targetId)
+        ? { ...a, waypoints: undefined }
+        : a
+    );
+
+    const applyMove = (
+      kind: DrdNodeKind | 'annotation',
+      id: string,
+      minCoord = 20
+    ): { x: number; y: number } | null => {
+      const start = draggingNode.groupStart[`${kind}:${id}`];
+      if (!start) return null;
+      return {
+        x: Math.max(minCoord, start.x + dx),
+        y: Math.max(minCoord, start.y + dy),
+      };
+    };
+
+    onChangeDmnModel({
+      ...dmnModel,
+      decisions: dmnModel.decisions.map((d) => {
+        const pos = applyMove('decision', d.id);
+        return pos ? { ...d, ...pos } : d;
+      }),
+      inputData: dmnModel.inputData.map((i) => {
+        const pos = applyMove('inputData', i.id);
+        return pos ? { ...i, ...pos } : i;
+      }),
+      knowledgeSources: dmnModel.knowledgeSources.map((k) => {
+        const pos = applyMove('knowledgeSource', k.id);
+        return pos ? { ...k, ...pos } : k;
+      }),
+      businessKnowledgeModels: (dmnModel.businessKnowledgeModels || []).map((b) => {
+        const pos = applyMove('bkm', b.id);
+        return pos ? { ...b, ...pos } : b;
+      }),
+      decisionServices: (dmnModel.decisionServices || []).map((s) => {
+        const pos = applyMove('decisionService', s.id);
+        return pos ? { ...s, ...pos } : s;
+      }),
+      textAnnotations: (dmnModel.textAnnotations || []).map((a) => {
+        const pos = applyMove('annotation', a.id, 12);
+        return pos ? { ...a, ...pos } : a;
+      }),
+      requirements: clearTouchedReqs,
+      associations: clearTouchedAssocs,
+    });
   };
 
   const getDrdDimensions = (kind: DrdNodeKind, item: { width?: number; height?: number }) => {
@@ -1615,6 +1865,14 @@ export function DmnDrdWorkbench({
     };
   };
 
+  const getDrdNodeBoxAny = (id: string) =>
+    getDrdNodeBox('decision', id) ||
+    getDrdNodeBox('inputData', id) ||
+    getDrdNodeBox('knowledgeSource', id) ||
+    getDrdNodeBox('bkm', id) ||
+    getDrdNodeBox('decisionService', id) ||
+    getDrdNodeBox('annotation', id);
+
   const getDrdEdgeEndpoints = (
     edge: DmnRequirementEdge
   ): { p1: DiagramPoint; p2: DiagramPoint; waypoints?: DiagramPoint[] } | null => {
@@ -1633,10 +1891,11 @@ export function DmnDrdWorkbench({
         : edge.kind === 'knowledgeRequirement'
         ? 'bkm'
         : 'knowledgeSource';
-    const src = getDrdNodeBox(srcKind, edge.sourceId);
+    const src = getDrdNodeBox(srcKind, edge.sourceId) || getDrdNodeBoxAny(edge.sourceId);
     const tgt =
       getDrdNodeBox('decision', edge.targetDecisionId) ||
-      getDrdNodeBox('bkm', edge.targetDecisionId);
+      getDrdNodeBox('bkm', edge.targetDecisionId) ||
+      getDrdNodeBoxAny(edge.targetDecisionId);
     if (!src || !tgt) return null;
 
     const dx = tgt.cx - src.cx;
@@ -2036,6 +2295,14 @@ export function DmnDrdWorkbench({
                 <Plus className="w-3.5 h-3.5" />
                 <span>Output Parameter</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setFeelGuideOpen(true)}
+                className="px-3 py-1.5 text-xs font-medium text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>FEEL Guide</span>
+              </button>
             </div>
           ) : (
             <div className="flex items-center gap-2">
@@ -2057,6 +2324,14 @@ export function DmnDrdWorkbench({
               </button>
               <button
                 type="button"
+                onClick={() => setFeelGuideOpen(true)}
+                className="px-3 py-1.5 text-xs font-medium text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>FEEL Guide</span>
+              </button>
+              <button
+                type="button"
                 onClick={addRuleRow}
                 className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
@@ -2067,6 +2342,16 @@ export function DmnDrdWorkbench({
           )
         ) : (
           <div className="flex flex-wrap items-center gap-1.5">
+            {drdSelectedItems.length > 1 && (
+              <button
+                type="button"
+                onClick={handleDeleteDrdSelectedItems}
+                className="px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete ({drdSelectedItems.length})</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -2076,7 +2361,9 @@ export function DmnDrdWorkbench({
                   drdSelected &&
                   (drdSelected.kind === 'decision' ||
                     drdSelected.kind === 'inputData' ||
-                    drdSelected.kind === 'knowledgeSource')
+                    drdSelected.kind === 'knowledgeSource' ||
+                    drdSelected.kind === 'bkm' ||
+                    drdSelected.kind === 'decisionService')
                 ) {
                   setConnectingFrom({ kind: drdSelected.kind, id: drdSelected.id });
                 }
@@ -2089,7 +2376,7 @@ export function DmnDrdWorkbench({
             >
               <Link2 className="w-3.5 h-3.5" />
               <span>
-                {connectingFrom ? 'Click Target Decision...' : 'Connect Dependency'}
+                {connectingFrom ? 'Click Target Node...' : 'Connect Dependency'}
               </span>
             </button>
             <div className="flex items-center border border-slate-200 rounded-md overflow-hidden bg-slate-50">
@@ -2123,46 +2410,13 @@ export function DmnDrdWorkbench({
           <div className="flex-1 overflow-auto p-5 space-y-4">
             {/* Expression Metadata Strip */}
             <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-end gap-4">
-              <div className="flex-1 min-w-[200px]">
-                <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                  Expression Name
-                </label>
-                <input
-                  type="text"
+              <div className="flex-1 min-w-[220px]">
+                <EditablePanelTitle
                   value={activeDecision.name}
-                  onFocus={() => {
-                    if (!activeDecision.decisionKey.trim()) {
-                      autoIdSessionRef.current = `decision:${activeDecision.id}`;
-                    }
-                  }}
-                  onChange={(e) => {
-                    const nextName = e.target.value;
-                    const sessionKey = `decision:${activeDecision.id}`;
-                    const shouldGen =
-                      autoIdSessionRef.current === sessionKey ||
-                      !activeDecision.decisionKey.trim();
-                    if (shouldGen) autoIdSessionRef.current = sessionKey;
-                    const siblingIds = dmnModel.decisions
-                      .filter((d) => d.id !== activeDecision.id)
-                      .map((d) => d.decisionKey);
-                    updateDecision(activeDecision.id, (d) => ({
-                      ...d,
-                      name: nextName,
-                      ...(shouldGen
-                        ? {
-                            decisionKey: generatePrefixedId(
-                              'Expression',
-                              nextName,
-                              siblingIds
-                            ),
-                          }
-                        : {}),
-                    }));
-                  }}
-                  onBlur={() => {
-                    autoIdSessionRef.current = null;
-                  }}
-                  className="w-full px-2.5 py-1.5 text-sm font-semibold text-slate-900 border border-slate-200 rounded-md"
+                  subtitle="Expression (FEEL)"
+                  placeholder="Unnamed Expression"
+                  ariaLabel="Expression Name"
+                  onChange={(nextName) => commitDrdDecisionRename(activeDecision, nextName)}
                 />
               </div>
               <div className="w-64">
@@ -2178,7 +2432,6 @@ export function DmnDrdWorkbench({
                         activeDecision.decisionKey;
                     }}
                     onChange={(e) => {
-                      autoIdSessionRef.current = null;
                       updateDecision(activeDecision.id, (d) => ({
                         ...d,
                         decisionKey: e.target.value,
@@ -2464,22 +2717,23 @@ export function DmnDrdWorkbench({
                                     <option value="date">date</option>
                                   </select>
                                 </div>
-                                <input
-                                  type="text"
+                                <FeelAutocompleteInput
                                   value={col.inputExpression || ''}
-                                  onChange={(e) =>
+                                  schemaVariables={schemaVariables}
+                                  extraIdentifiers={feelExtraIdentifiers}
+                                  onChange={(nextVal) =>
                                     updateDecision(activeDecision.id, (d) => ({
                                       ...d,
                                       inputs: d.inputs.map((c) =>
                                         c.id === col.id
-                                          ? { ...c, inputExpression: e.target.value }
+                                          ? { ...c, inputExpression: nextVal }
                                           : c
                                       ),
                                     }))
                                   }
                                   spellCheck={false}
                                   placeholder="FEEL expression (e.g. applicant.income / 12)"
-                                  aria-label="Input FEEL expression"
+                                  ariaLabel="Input FEEL expression"
                                   className="w-full px-2 py-1 text-xs font-mono bg-white border border-violet-200 rounded focus:outline-none focus:ring-2 focus:ring-violet-600"
                                 />
                               </div>
@@ -2625,9 +2879,17 @@ export function DmnDrdWorkbench({
                       <span>FEEL Literal Expression</span>
                     </h4>
                     <p className="text-[11px] text-slate-500">
-                      Click any Input or Output parameter on the left to insert it at your cursor position.
+                      Click any Input or Output parameter on the left to insert it, or press Ctrl+Space for FEEL suggestions.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setFeelGuideOpen(true)}
+                    className="px-2.5 py-1 text-[11px] font-medium text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>FEEL Guide</span>
+                  </button>
                 </div>
 
                 {/* Quick FEEL snippets */}
@@ -2654,14 +2916,17 @@ export function DmnDrdWorkbench({
                   ))}
                 </div>
 
-                <textarea
-                  ref={exprTextareaRef}
+                <FeelAutocompleteInput
+                  multiline
+                  textareaRef={exprTextareaRef}
                   rows={8}
                   value={activeDecision.expressionText || ''}
-                  onChange={(e) =>
+                  schemaVariables={schemaVariables}
+                  extraIdentifiers={feelExtraIdentifiers}
+                  onChange={(nextVal) =>
                     updateDecision(activeDecision.id, (d) => ({
                       ...d,
-                      expressionText: e.target.value,
+                      expressionText: nextVal,
                     }))
                   }
                   onBlur={(e) => {
@@ -2680,6 +2945,7 @@ export function DmnDrdWorkbench({
                   }}
                   spellCheck={false}
                   placeholder="e.g. round(loan.requestedAmount * 0.015, 2)"
+                  ariaLabel="FEEL Literal Expression"
                   className="w-full p-3.5 font-mono text-xs leading-relaxed text-slate-900 bg-slate-50/60 border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-violet-600 focus:bg-white"
                 />
 
@@ -2727,59 +2993,13 @@ export function DmnDrdWorkbench({
           <div className="flex-1 overflow-auto p-5">
             {/* Decision Metadata Strip */}
             <div className="bg-white border border-slate-200 rounded-lg p-4 mb-4 flex flex-wrap items-end gap-4">
-              <div className="flex-1 min-w-[200px]">
-                <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                  Decision Name
-                </label>
-                <input
-                  type="text"
+              <div className="flex-1 min-w-[220px]">
+                <EditablePanelTitle
                   value={activeDecision.name}
-                  onFocus={() => {
-                    if (!activeDecision.decisionKey.trim()) {
-                      autoIdSessionRef.current = `decision:${activeDecision.id}`;
-                    }
-                  }}
-                  onChange={(e) => {
-                    const nextName = e.target.value;
-                    const sessionKey = `decision:${activeDecision.id}`;
-                    const shouldGen =
-                      autoIdSessionRef.current === sessionKey ||
-                      !activeDecision.decisionKey.trim();
-                    if (shouldGen) autoIdSessionRef.current = sessionKey;
-                    const siblingIds = dmnModel.decisions
-                      .filter((d) => d.id !== activeDecision.id)
-                      .map((d) => d.decisionKey);
-                    updateDecision(activeDecision.id, (d) => ({
-                      ...d,
-                      name: nextName,
-                      ...(shouldGen
-                        ? {
-                            decisionKey: generatePrefixedId(
-                              'Decision',
-                              nextName,
-                              siblingIds
-                            ),
-                          }
-                        : {}),
-                    }));
-                  }}
-                  onBlur={() => {
-                    autoIdSessionRef.current = null;
-                    if (!activeDecision.decisionKey.trim() && activeDecision.name.trim()) {
-                      const siblingIds = dmnModel.decisions
-                        .filter((d) => d.id !== activeDecision.id)
-                        .map((d) => d.decisionKey);
-                      updateDecision(activeDecision.id, (d) => ({
-                        ...d,
-                        decisionKey: generatePrefixedId(
-                          'Decision',
-                          activeDecision.name,
-                          siblingIds
-                        ),
-                      }));
-                    }
-                  }}
-                  className="w-full px-2.5 py-1.5 text-sm font-semibold text-slate-900 border border-slate-200 rounded-md"
+                  subtitle="DMN Decision Table"
+                  placeholder="Unnamed Decision"
+                  ariaLabel="Decision Name"
+                  onChange={(nextName) => commitDrdDecisionRename(activeDecision, nextName)}
                 />
               </div>
               <div className="w-64">
@@ -2795,7 +3015,6 @@ export function DmnDrdWorkbench({
                         activeDecision.decisionKey;
                     }}
                     onChange={(e) => {
-                      autoIdSessionRef.current = null;
                       updateDecision(activeDecision.id, (d) => ({
                         ...d,
                         decisionKey: e.target.value,
@@ -3056,22 +3275,23 @@ export function DmnDrdWorkbench({
                                     aria-label="Expression input label"
                                     className="w-full px-2 py-1 text-[11px] font-medium text-slate-800 bg-white border border-violet-200 rounded focus:outline-none focus:ring-2 focus:ring-violet-600"
                                   />
-                                  <input
-                                    type="text"
+                                  <FeelAutocompleteInput
                                     value={col.inputExpression || ''}
-                                    onChange={(e) =>
+                                    schemaVariables={schemaVariables}
+                                    extraIdentifiers={feelExtraIdentifiers}
+                                    onChange={(nextVal) =>
                                       updateDecision(activeDecision.id, (d) => ({
                                         ...d,
                                         inputs: d.inputs.map((c) =>
                                           c.id === col.id
-                                            ? { ...c, inputExpression: e.target.value }
+                                            ? { ...c, inputExpression: nextVal }
                                             : c
                                         ),
                                       }))
                                     }
                                     spellCheck={false}
                                     placeholder="e.g. applicant.income / 12"
-                                    aria-label="Input FEEL expression"
+                                    ariaLabel="Input FEEL expression"
                                     className="w-full px-2 py-1 text-xs font-mono text-violet-950 bg-white border border-violet-300 rounded focus:outline-none focus:ring-2 focus:ring-violet-600"
                                   />
                                 </div>
@@ -3336,11 +3556,12 @@ export function DmnDrdWorkbench({
                                   : 'border-r border-blue-200'
                               } ${!check.valid ? 'bg-red-100/80' : 'bg-blue-50/55 hover:bg-blue-50'}`}
                             >
-                              <input
-                                type="text"
+                              <FeelAutocompleteInput
                                 value={cellVal}
+                                schemaVariables={schemaVariables}
+                                extraIdentifiers={feelExtraIdentifiers}
                                 placeholder="-"
-                                onChange={(e) =>
+                                onChange={(nextVal) =>
                                   updateDecision(activeDecision.id, (d) => ({
                                     ...d,
                                     rules: d.rules.map((r) =>
@@ -3349,7 +3570,7 @@ export function DmnDrdWorkbench({
                                             ...r,
                                             inputEntries: {
                                               ...r.inputEntries,
-                                              [col.id]: e.target.value,
+                                              [col.id]: nextVal,
                                             },
                                           }
                                         : r
@@ -3472,11 +3693,12 @@ export function DmnDrdWorkbench({
                                   ))}
                                 </select>
                               ) : (
-                                <input
-                                  type="text"
+                                <FeelAutocompleteInput
                                   value={cellVal}
+                                  schemaVariables={schemaVariables}
+                                  extraIdentifiers={feelExtraIdentifiers}
                                   placeholder="Value..."
-                                  onChange={(e) =>
+                                  onChange={(nextVal) =>
                                     updateDecision(activeDecision.id, (d) => ({
                                       ...d,
                                       rules: d.rules.map((r) =>
@@ -3485,7 +3707,7 @@ export function DmnDrdWorkbench({
                                               ...r,
                                               outputEntries: {
                                                 ...r.outputEntries,
-                                                [col.id]: e.target.value,
+                                                [col.id]: nextVal,
                                               },
                                             }
                                           : r
@@ -3621,6 +3843,7 @@ export function DmnDrdWorkbench({
                   return;
                 }
                 setDrdSelected(null);
+                setDrdSelectedItems([]);
                 setConnectingFrom(null);
               }}
             >
@@ -3638,12 +3861,65 @@ export function DmnDrdWorkbench({
                   width={drdCanvasWidth}
                   height={drdCanvasHeight}
                   className="block"
-                  onMouseDown={() => {
+                  onMouseDown={(e) => {
                     didDragRef.current = false;
+                    if (e.target === e.currentTarget && svgRef.current && e.button === 0) {
+                      const rect = svgRef.current.getBoundingClientRect();
+                      const x = e.clientX - rect.left;
+                      const y = e.clientY - rect.top;
+                      setMarquee({ startX: x, startY: y, curX: x, curY: y });
+                    }
                   }}
                   onMouseMove={handleSvgMouseMove}
-                  onMouseUp={() => setDraggingNode(null)}
-                  onMouseLeave={() => setDraggingNode(null)}
+                  onMouseUp={() => {
+                    if (marquee) {
+                      const x1 = Math.min(marquee.startX, marquee.curX);
+                      const y1 = Math.min(marquee.startY, marquee.curY);
+                      const x2 = Math.max(marquee.startX, marquee.curX);
+                      const y2 = Math.max(marquee.startY, marquee.curY);
+                      if (x2 - x1 > 5 || y2 - y1 > 5) {
+                        const hits: DrdMultiSelectionEntry[] = [];
+                        const overlaps = (ix: number, iy: number, iw: number, ih: number) =>
+                          ix + iw >= x1 && ix <= x2 && iy + ih >= y1 && iy <= y2;
+                        drdDecisions.forEach((d) => {
+                          const dim = getDrdDimensions('decision', d);
+                          if (overlaps(d.x, d.y, dim.w, dim.h)) hits.push({ kind: 'decision', id: d.id });
+                        });
+                        drdInputData.forEach((i) => {
+                          const dim = getDrdDimensions('inputData', i);
+                          if (overlaps(i.x, i.y, dim.w, dim.h)) hits.push({ kind: 'inputData', id: i.id });
+                        });
+                        drdKnowledgeSources.forEach((k) => {
+                          const dim = getDrdDimensions('knowledgeSource', k);
+                          if (overlaps(k.x, k.y, dim.w, dim.h)) hits.push({ kind: 'knowledgeSource', id: k.id });
+                        });
+                        drdBkms.forEach((b) => {
+                          const dim = getDrdDimensions('bkm', b);
+                          if (overlaps(b.x, b.y, dim.w, dim.h)) hits.push({ kind: 'bkm', id: b.id });
+                        });
+                        drdDecisionServices.forEach((ds) => {
+                          const dim = getDrdDimensions('decisionService', ds);
+                          if (overlaps(ds.x, ds.y, dim.w, dim.h)) hits.push({ kind: 'decisionService', id: ds.id });
+                        });
+                        drdAnnotations.forEach((a) => {
+                          if (overlaps(a.x, a.y, a.width || 160, a.height || 50)) {
+                            hits.push({ kind: 'annotation', id: a.id });
+                          }
+                        });
+                        setDrdSelectedItems(hits);
+                        setDrdSelected(hits[0] ?? null);
+                        if (hits[0]?.kind === 'decision') {
+                          onSelectDecision(hits[0].id);
+                        }
+                      }
+                      setMarquee(null);
+                    }
+                    setDraggingNode(null);
+                  }}
+                  onMouseLeave={() => {
+                    setMarquee(null);
+                    setDraggingNode(null);
+                  }}
                 >
                   <defs>
                     <marker
@@ -3739,7 +4015,8 @@ export function DmnDrdWorkbench({
                   {drdDecisionServices.map((ds) => {
                     const { w, h } = getDrdDimensions('decisionService', ds);
                     const isSel =
-                      drdSelected?.kind === 'decisionService' && drdSelected.id === ds.id;
+                      (drdSelected?.kind === 'decisionService' && drdSelected.id === ds.id) ||
+                      drdSelectedItems.some((s) => s.kind === 'decisionService' && s.id === ds.id);
                     const dsDiags = diagnosticsByTarget.get(ds.id) || [];
                     const hasErr = dsDiags.some((d) => d.severity === 'error');
                     const hasWarn = !hasErr && dsDiags.some((d) => d.severity === 'warning');
@@ -3756,9 +4033,10 @@ export function DmnDrdWorkbench({
                         transform={`translate(${ds.x}, ${ds.y})`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleDrdNodeClick('decisionService', ds.id);
+                          handleDrdNodeClick('decisionService', ds.id, e);
                         }}
                         onMouseDown={(e) => {
+                          if (e.button !== 0 || connectingFrom) return;
                           const rect = svgRef.current?.getBoundingClientRect();
                           if (!rect) return;
                           setDraggingNode({
@@ -3766,6 +4044,11 @@ export function DmnDrdWorkbench({
                             id: ds.id,
                             offsetX: e.clientX - rect.left - ds.x,
                             offsetY: e.clientY - rect.top - ds.y,
+                            baseX: ds.x,
+                            baseY: ds.y,
+                            w,
+                            h,
+                            groupStart: buildDrdGroupStartMap('decisionService', ds.id, ds.x, ds.y),
                           });
                         }}
                         className="cursor-pointer"
@@ -3960,7 +4243,8 @@ export function DmnDrdWorkbench({
                   {drdDecisions.map((dec) => {
                     const { w, h } = getDrdDimensions('decision', dec);
                     const isSel =
-                      drdSelected?.kind === 'decision' && drdSelected.id === dec.id;
+                      (drdSelected?.kind === 'decision' && drdSelected.id === dec.id) ||
+                      drdSelectedItems.some((s) => s.kind === 'decision' && s.id === dec.id);
                     const isExpr = dec.decisionKind === 'literalExpression';
                     const decDiags = diagnosticsByTarget.get(dec.id) || [];
                     const hasErr = decDiags.some((d) => d.severity === 'error');
@@ -4009,13 +4293,14 @@ export function DmnDrdWorkbench({
                         transform={`translate(${dec.x}, ${dec.y})`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleDrdNodeClick('decision', dec.id);
+                          handleDrdNodeClick('decision', dec.id, e);
                         }}
                         onDoubleClick={() => {
                           onSelectDecision(dec.id);
                           setViewMode('table');
                         }}
                         onMouseDown={(e) => {
+                          if (e.button !== 0 || connectingFrom) return;
                           const rect = svgRef.current?.getBoundingClientRect();
                           if (!rect) return;
                           setDraggingNode({
@@ -4023,6 +4308,11 @@ export function DmnDrdWorkbench({
                             id: dec.id,
                             offsetX: e.clientX - rect.left - dec.x,
                             offsetY: e.clientY - rect.top - dec.y,
+                            baseX: dec.x,
+                            baseY: dec.y,
+                            w,
+                            h,
+                            groupStart: buildDrdGroupStartMap('decision', dec.id, dec.x, dec.y),
                           });
                         }}
                         className="cursor-pointer"
@@ -4076,7 +4366,8 @@ export function DmnDrdWorkbench({
                   {drdInputData.map((inp) => {
                     const { w, h } = getDrdDimensions('inputData', inp);
                     const isSel =
-                      drdSelected?.kind === 'inputData' && drdSelected.id === inp.id;
+                      (drdSelected?.kind === 'inputData' && drdSelected.id === inp.id) ||
+                      drdSelectedItems.some((s) => s.kind === 'inputData' && s.id === inp.id);
                     const inpDiags = diagnosticsByTarget.get(inp.id) || [];
                     const hasErr = inpDiags.some((d) => d.severity === 'error');
                     const hasWarn = !hasErr && inpDiags.some((d) => d.severity === 'warning');
@@ -4110,9 +4401,10 @@ export function DmnDrdWorkbench({
                         transform={`translate(${inp.x}, ${inp.y})`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleDrdNodeClick('inputData', inp.id);
+                          handleDrdNodeClick('inputData', inp.id, e);
                         }}
                         onMouseDown={(e) => {
+                          if (e.button !== 0 || connectingFrom) return;
                           const rect = svgRef.current?.getBoundingClientRect();
                           if (!rect) return;
                           setDraggingNode({
@@ -4120,6 +4412,11 @@ export function DmnDrdWorkbench({
                             id: inp.id,
                             offsetX: e.clientX - rect.left - inp.x,
                             offsetY: e.clientY - rect.top - inp.y,
+                            baseX: inp.x,
+                            baseY: inp.y,
+                            w,
+                            h,
+                            groupStart: buildDrdGroupStartMap('inputData', inp.id, inp.x, inp.y),
                           });
                         }}
                         className="cursor-pointer"
@@ -4173,7 +4470,8 @@ export function DmnDrdWorkbench({
                   {drdKnowledgeSources.map((ks) => {
                     const { w, h } = getDrdDimensions('knowledgeSource', ks);
                     const isSel =
-                      drdSelected?.kind === 'knowledgeSource' && drdSelected.id === ks.id;
+                      (drdSelected?.kind === 'knowledgeSource' && drdSelected.id === ks.id) ||
+                      drdSelectedItems.some((s) => s.kind === 'knowledgeSource' && s.id === ks.id);
                     const ksDiags = diagnosticsByTarget.get(ks.id) || [];
                     const hasErr = ksDiags.some((d) => d.severity === 'error');
                     const hasWarn = !hasErr && ksDiags.some((d) => d.severity === 'warning');
@@ -4197,9 +4495,10 @@ export function DmnDrdWorkbench({
                         transform={`translate(${ks.x}, ${ks.y})`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleDrdNodeClick('knowledgeSource', ks.id);
+                          handleDrdNodeClick('knowledgeSource', ks.id, e);
                         }}
                         onMouseDown={(e) => {
+                          if (e.button !== 0 || connectingFrom) return;
                           const rect = svgRef.current?.getBoundingClientRect();
                           if (!rect) return;
                           setDraggingNode({
@@ -4207,6 +4506,11 @@ export function DmnDrdWorkbench({
                             id: ks.id,
                             offsetX: e.clientX - rect.left - ks.x,
                             offsetY: e.clientY - rect.top - ks.y,
+                            baseX: ks.x,
+                            baseY: ks.y,
+                            w,
+                            h,
+                            groupStart: buildDrdGroupStartMap('knowledgeSource', ks.id, ks.x, ks.y),
                           });
                         }}
                         className="cursor-pointer"
@@ -4251,7 +4555,9 @@ export function DmnDrdWorkbench({
                   {/* Business Knowledge Model (BKM) Nodes */}
                   {drdBkms.map((bkm) => {
                     const { w, h } = getDrdDimensions('bkm', bkm);
-                    const isSel = drdSelected?.kind === 'bkm' && drdSelected.id === bkm.id;
+                    const isSel =
+                      (drdSelected?.kind === 'bkm' && drdSelected.id === bkm.id) ||
+                      drdSelectedItems.some((s) => s.kind === 'bkm' && s.id === bkm.id);
                     const bkmDiags = diagnosticsByTarget.get(bkm.id) || [];
                     const hasErr = bkmDiags.some((d) => d.severity === 'error');
                     const hasWarn = !hasErr && bkmDiags.some((d) => d.severity === 'warning');
@@ -4276,9 +4582,10 @@ export function DmnDrdWorkbench({
                         transform={`translate(${bkm.x}, ${bkm.y})`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleDrdNodeClick('bkm', bkm.id);
+                          handleDrdNodeClick('bkm', bkm.id, e);
                         }}
                         onMouseDown={(e) => {
+                          if (e.button !== 0 || connectingFrom) return;
                           const rect = svgRef.current?.getBoundingClientRect();
                           if (!rect) return;
                           setDraggingNode({
@@ -4286,6 +4593,11 @@ export function DmnDrdWorkbench({
                             id: bkm.id,
                             offsetX: e.clientX - rect.left - bkm.x,
                             offsetY: e.clientY - rect.top - bkm.y,
+                            baseX: bkm.x,
+                            baseY: bkm.y,
+                            w,
+                            h,
+                            groupStart: buildDrdGroupStartMap('bkm', bkm.id, bkm.x, bkm.y),
                           });
                         }}
                         className="cursor-pointer"
@@ -4328,7 +4640,8 @@ export function DmnDrdWorkbench({
                     const w = ann.width || 160;
                     const h = ann.height || 50;
                     const isSel =
-                      drdSelected?.kind === 'annotation' && drdSelected.id === ann.id;
+                      (drdSelected?.kind === 'annotation' && drdSelected.id === ann.id) ||
+                      drdSelectedItems.some((s) => s.kind === 'annotation' && s.id === ann.id);
                     const annDiags = diagnosticsByTarget.get(ann.id) || [];
                     const hasErr = annDiags.some((d) => d.severity === 'error');
                     const hasWarn = !hasErr && annDiags.some((d) => d.severity === 'warning');
@@ -4353,9 +4666,22 @@ export function DmnDrdWorkbench({
                         onClick={(e) => {
                           e.stopPropagation();
                           setConnectingFrom(null);
+                          if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                            setDrdSelectedItems((prev) => {
+                              const exists = prev.some((s) => s.kind === 'annotation' && s.id === ann.id);
+                              const next = exists
+                                ? prev.filter((s) => !(s.kind === 'annotation' && s.id === ann.id))
+                                : [...prev, { kind: 'annotation' as const, id: ann.id }];
+                              setDrdSelected(next[next.length - 1] ?? null);
+                              return next;
+                            });
+                            return;
+                          }
                           setDrdSelected({ kind: 'annotation', id: ann.id });
+                          setDrdSelectedItems([{ kind: 'annotation', id: ann.id }]);
                         }}
                         onMouseDown={(e) => {
+                          if (e.button !== 0 || connectingFrom) return;
                           const rect = svgRef.current?.getBoundingClientRect();
                           if (!rect) return;
                           setDraggingNode({
@@ -4363,6 +4689,11 @@ export function DmnDrdWorkbench({
                             id: ann.id,
                             offsetX: e.clientX - rect.left - ann.x,
                             offsetY: e.clientY - rect.top - ann.y,
+                            baseX: ann.x,
+                            baseY: ann.y,
+                            w,
+                            h,
+                            groupStart: buildDrdGroupStartMap('annotation', ann.id, ann.x, ann.y),
                           });
                         }}
                         className="cursor-move"
@@ -4540,6 +4871,21 @@ export function DmnDrdWorkbench({
                         </g>
                       );
                     })}
+
+                  {marquee && (
+                    <rect
+                      x={Math.min(marquee.startX, marquee.curX)}
+                      y={Math.min(marquee.startY, marquee.curY)}
+                      width={Math.abs(marquee.curX - marquee.startX)}
+                      height={Math.abs(marquee.curY - marquee.startY)}
+                      fill="#3b82f6"
+                      fillOpacity={0.08}
+                      stroke="#2563eb"
+                      strokeWidth={1.25}
+                      strokeDasharray="4 3"
+                      className="pointer-events-none"
+                    />
+                  )}
                 </svg>
 
                 {/* Floating Context Menu next to Selected DRD Symbol */}
@@ -4710,6 +5056,25 @@ export function DmnDrdWorkbench({
                     onClick={(e) => e.stopPropagation()}
                     className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
                   >
+                    <button
+                      type="button"
+                      title="Connect BKM to a decision"
+                      aria-label="Connect BKM to a decision"
+                      onClick={() =>
+                        setConnectingFrom((prev) =>
+                          prev?.id === selectedBkm.id
+                            ? null
+                            : { kind: 'bkm', id: selectedBkm.id }
+                        )
+                      }
+                      className={`p-1.5 rounded transition-colors cursor-pointer ${
+                        connectingFrom?.id === selectedBkm.id
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-700 hover:bg-slate-100 hover:text-blue-600'
+                      }`}
+                    >
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
                     <ObjectColorPickerButton
                       value={selectedBkm.backgroundColor}
                       onChange={(color: ObjectBackgroundColor) =>
@@ -4761,6 +5126,25 @@ export function DmnDrdWorkbench({
                     onClick={(e) => e.stopPropagation()}
                     className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
                   >
+                    <button
+                      type="button"
+                      title="Connect Decision Service"
+                      aria-label="Connect Decision Service"
+                      onClick={() =>
+                        setConnectingFrom((prev) =>
+                          prev?.id === selectedDecisionService.id
+                            ? null
+                            : { kind: 'decisionService', id: selectedDecisionService.id }
+                        )
+                      }
+                      className={`p-1.5 rounded transition-colors cursor-pointer ${
+                        connectingFrom?.id === selectedDecisionService.id
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-700 hover:bg-slate-100 hover:text-blue-600'
+                      }`}
+                    >
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
                     <ObjectColorPickerButton
                       value={selectedDecisionService.backgroundColor}
                       onChange={(color: ObjectBackgroundColor) =>
@@ -4902,107 +5286,101 @@ export function DmnDrdWorkbench({
             style={{ width: rightPanelWidth }}
             className="bg-white p-4 overflow-y-auto shrink-0 space-y-4"
           >
-            {selectedRequirement && (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-[11px] font-semibold text-blue-600">
-                      DRD Dependency Connection
-                    </p>
-                    <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                      {selectedRequirement.kind === 'requiredDecision'
-                        ? 'Information Requirement (Decision)'
-                        : selectedRequirement.kind === 'requiredInput'
-                        ? 'Information Requirement (Input Data)'
-                        : selectedRequirement.kind === 'knowledgeRequirement'
-                        ? 'Knowledge Requirement (BKM)'
-                        : 'Authority Requirement'}
-                    </h3>
-                  </div>
-                  <button
-                    type="button"
-                    title="Delete connection"
-                    aria-label="Delete connection"
-                    onClick={() => {
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        requirements: dmnModel.requirements.filter(
-                          (r) => r.id !== selectedRequirement.id
-                        ),
-                      });
-                      setDrdSelected(null);
-                    }}
-                    className="text-slate-400 hover:text-red-600 cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-                <ObjectDiagnosticsPanel
-                  diagnostics={diagnosticsByTarget.get(selectedRequirement.id) || []}
-                  onFix={onFixDiagnostic}
-                />
-                <div className="space-y-2 text-xs bg-slate-50 border border-slate-200 rounded-md p-3">
-                  <div>
-                    <p className="text-[10px] font-medium text-slate-500">From Source</p>
-                    <p className="font-medium text-slate-900">
-                      {selectedRequirement.kind === 'requiredDecision'
-                        ? dmnModel.decisions.find((d) => d.id === selectedRequirement.sourceId)?.name
-                        : selectedRequirement.kind === 'requiredInput'
-                        ? dmnModel.inputData.find((i) => i.id === selectedRequirement.sourceId)?.name
-                        : selectedRequirement.kind === 'knowledgeRequirement'
-                        ? (dmnModel.businessKnowledgeModels || []).find(
-                            (b) => b.id === selectedRequirement.sourceId
-                          )?.name
-                        : dmnModel.knowledgeSources.find(
-                            (k) => k.id === selectedRequirement.sourceId
-                          )?.name}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] font-medium text-slate-500">To Target</p>
-                    <p className="font-medium text-slate-900">
-                      {dmnModel.decisions.find(
-                        (d) => d.id === selectedRequirement.targetDecisionId
-                      )?.name ||
-                        (dmnModel.businessKnowledgeModels || []).find(
-                          (b) => b.id === selectedRequirement.targetDecisionId
-                        )?.name ||
-                        selectedRequirement.targetDecisionId}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] font-medium text-slate-500">Requirement ID</p>
-                    <p className="font-mono text-[11px] text-slate-600">
-                      {selectedRequirement.id}
-                    </p>
+            {selectedRequirement && (() => {
+              const reqTitle =
+                selectedRequirement.kind === 'requiredDecision'
+                  ? 'Information Requirement (Decision)'
+                  : selectedRequirement.kind === 'requiredInput'
+                  ? 'Information Requirement (Input Data)'
+                  : selectedRequirement.kind === 'knowledgeRequirement'
+                  ? 'Knowledge Requirement (BKM)'
+                  : 'Authority Requirement';
+              const resolveReqNodeName = (id: string) =>
+                dmnModel.decisions.find((d) => d.id === id)?.name ||
+                dmnModel.inputData.find((i) => i.id === id)?.name ||
+                dmnModel.knowledgeSources.find((k) => k.id === id)?.name ||
+                (dmnModel.businessKnowledgeModels || []).find((b) => b.id === id)?.name ||
+                (dmnModel.decisionServices || []).find((s) => s.id === id)?.name ||
+                (dmnModel.textAnnotations || []).find((a) => a.id === id)?.text ||
+                id;
+              return (
+                <div className="space-y-4">
+                  <EditablePanelTitle
+                    value={reqTitle}
+                    subtitle="DRD Dependency Connection"
+                    readOnly
+                    onChange={() => {}}
+                    rightSlot={
+                      <button
+                        type="button"
+                        title="Delete connection"
+                        aria-label="Delete connection"
+                        onClick={() => {
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            requirements: dmnModel.requirements.filter(
+                              (r) => r.id !== selectedRequirement.id
+                            ),
+                          });
+                          setDrdSelected(null);
+                        }}
+                        className="text-slate-400 hover:text-red-600 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    }
+                  />
+                  <ObjectDiagnosticsPanel
+                    diagnostics={diagnosticsByTarget.get(selectedRequirement.id) || []}
+                    onFix={onFixDiagnostic}
+                  />
+                  <div className="space-y-2 text-xs bg-slate-50 border border-slate-200 rounded-md p-3">
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">From Source</p>
+                      <p className="font-medium text-slate-900">
+                        {resolveReqNodeName(selectedRequirement.sourceId)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">To Target</p>
+                      <p className="font-medium text-slate-900">
+                        {resolveReqNodeName(selectedRequirement.targetDecisionId)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-medium text-slate-500">Requirement ID</p>
+                      <p className="font-mono text-[11px] text-slate-600">
+                        {selectedRequirement.id}
+                      </p>
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {drdSelected?.kind === 'decision' && activeDecision && (
               <>
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-1.5">
-                      {isActiveExpression ? (
-                        <ExpressionBracesIcon size={13} />
-                      ) : (
-                        <DmnTableIcon size={13} />
-                      )}
-                      <p
-                        className={`text-[11px] font-semibold ${
-                          isActiveExpression ? 'text-violet-700' : 'text-blue-600'
-                        }`}
-                      >
-                        {isActiveExpression ? 'Expression (FEEL)' : 'DMN Decision Table'}
-                      </p>
-                    </div>
-                    <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                      {activeDecision.name}
-                    </h3>
-                  </div>
-                </div>
+                <EditablePanelTitle
+                  value={activeDecision.name}
+                  subtitle={isActiveExpression ? 'Expression (FEEL)' : 'DMN Decision Table'}
+                  ariaLabel={isActiveExpression ? 'Expression Name' : 'Decision Name'}
+                  onChange={(nextName) => {
+                    commitDrdDecisionRename(activeDecision, nextName);
+                    if (!activeDecision.decisionKey.trim()) {
+                      const siblingIds = dmnModel.decisions
+                        .filter((d) => d.id !== activeDecision.id)
+                        .map((d) => d.decisionKey);
+                      updateDecision(activeDecision.id, (d) => ({
+                        ...d,
+                        decisionKey: generatePrefixedId(
+                          isActiveExpression ? 'Expression' : 'Decision',
+                          nextName,
+                          siblingIds
+                        ),
+                      }));
+                    }
+                  }}
+                />
 
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(activeDecision.id) || []}
@@ -5032,48 +5410,6 @@ export function DmnDrdWorkbench({
                   </div>
                   <div>
                     <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Element Name
-                    </label>
-                    <input
-                      type="text"
-                      value={activeDecision.name}
-                      onFocus={() => {
-                        if (!activeDecision.decisionKey.trim()) {
-                          autoIdSessionRef.current = `decision:${activeDecision.id}`;
-                        }
-                      }}
-                      onChange={(e) => {
-                        const nextName = e.target.value;
-                        const sessionKey = `decision:${activeDecision.id}`;
-                        const shouldGen =
-                          autoIdSessionRef.current === sessionKey ||
-                          !activeDecision.decisionKey.trim();
-                        if (shouldGen) autoIdSessionRef.current = sessionKey;
-                        const siblingIds = dmnModel.decisions
-                          .filter((d) => d.id !== activeDecision.id)
-                          .map((d) => d.decisionKey);
-                        updateDecision(activeDecision.id, (d) => ({
-                          ...d,
-                          name: nextName,
-                          ...(shouldGen
-                            ? {
-                                decisionKey: generatePrefixedId(
-                                  isActiveExpression ? 'Expression' : 'Decision',
-                                  nextName,
-                                  siblingIds
-                                ),
-                              }
-                            : {}),
-                        }));
-                      }}
-                      onBlur={() => {
-                        autoIdSessionRef.current = null;
-                      }}
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
                       {isActiveExpression
                         ? 'Expression ID (decisionRef)'
                         : 'Decision ID (decisionRef)'}
@@ -5087,7 +5423,6 @@ export function DmnDrdWorkbench({
                             activeDecision.decisionKey;
                         }}
                         onChange={(e) => {
-                          autoIdSessionRef.current = null;
                           updateDecision(activeDecision.id, (d) => ({
                             ...d,
                             decisionKey: e.target.value,
@@ -5151,6 +5486,23 @@ export function DmnDrdWorkbench({
                     </div>
                   </div>
                   <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Description
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={activeDecision.description || ''}
+                      onChange={(e) =>
+                        updateDecision(activeDecision.id, (d) => ({
+                          ...d,
+                          description: e.target.value,
+                        }))
+                      }
+                      placeholder="Describe decision logic or scope..."
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                  <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="block text-[11px] font-medium text-slate-700">
                         Annotation
@@ -5202,26 +5554,51 @@ export function DmnDrdWorkbench({
                       </p>
                     </div>
                   ) : (
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                        Hit Policy
-                      </label>
-                      <select
-                        value={activeDecision.hitPolicy}
-                        onChange={(e) =>
-                          updateDecision(activeDecision.id, (d) => ({
-                            ...d,
-                            hitPolicy: e.target.value as DmnHitPolicy,
-                          }))
-                        }
-                        className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
-                      >
-                        {HIT_POLICIES.map((hp) => (
-                          <option key={hp} value={hp}>
-                            {hp}
-                          </option>
-                        ))}
-                      </select>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          Hit Policy
+                        </label>
+                        <select
+                          value={activeDecision.hitPolicy}
+                          onChange={(e) =>
+                            updateDecision(activeDecision.id, (d) => ({
+                              ...d,
+                              hitPolicy: e.target.value as DmnHitPolicy,
+                            }))
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                        >
+                          {HIT_POLICIES.map((hp) => (
+                            <option key={hp} value={hp}>
+                              {hp}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {activeDecision.hitPolicy === 'COLLECT' && (
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Aggregator
+                          </label>
+                          <select
+                            value={activeDecision.aggregation || 'NONE'}
+                            onChange={(e) =>
+                              updateDecision(activeDecision.id, (d) => ({
+                                ...d,
+                                aggregation: e.target.value as DmnCollectAggregator,
+                              }))
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                          >
+                            <option value="NONE">NONE (List)</option>
+                            <option value="SUM">SUM (+)</option>
+                            <option value="COUNT">COUNT (#)</option>
+                            <option value="MIN">MIN (&lt;)</option>
+                            <option value="MAX">MAX (&gt;)</option>
+                          </select>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -5428,27 +5805,25 @@ export function DmnDrdWorkbench({
                   <p className="text-xs font-semibold text-slate-700">
                     DRD Dependencies
                   </p>
-                  {sortByAlpha(
-                    dmnModel.requirements.filter((r) => r.targetDecisionId === activeDecision.id),
-                    (req) =>
-                      (req.kind === 'requiredDecision'
-                        ? dmnModel.decisions.find((d) => d.id === req.sourceId)?.name
-                        : req.kind === 'requiredInput'
-                        ? dmnModel.inputData.find((i) => i.id === req.sourceId)?.name
-                        : dmnModel.knowledgeSources.find((k) => k.id === req.sourceId)?.name) ||
-                      req.sourceId
-                  ).map((req) => (
+                  {(() => {
+                    const resolveDepName = (sourceId: string) =>
+                      dmnModel.decisions.find((d) => d.id === sourceId)?.name ||
+                      dmnModel.inputData.find((i) => i.id === sourceId)?.name ||
+                      dmnModel.knowledgeSources.find((k) => k.id === sourceId)?.name ||
+                      (dmnModel.businessKnowledgeModels || []).find((b) => b.id === sourceId)?.name ||
+                      (dmnModel.decisionServices || []).find((s) => s.id === sourceId)?.name ||
+                      (dmnModel.textAnnotations || []).find((a) => a.id === sourceId)?.text ||
+                      sourceId;
+                    return sortByAlpha(
+                      dmnModel.requirements.filter((r) => r.targetDecisionId === activeDecision.id),
+                      (req) => resolveDepName(req.sourceId)
+                    ).map((req) => (
                       <div
                         key={req.id}
                         className="flex items-center justify-between text-xs p-2 bg-slate-50 border border-slate-200 rounded"
                       >
                         <span className="truncate text-slate-700">
-                          {req.kind === 'requiredDecision'
-                            ? dmnModel.decisions.find((d) => d.id === req.sourceId)?.name
-                            : req.kind === 'requiredInput'
-                            ? dmnModel.inputData.find((i) => i.id === req.sourceId)?.name
-                            : dmnModel.knowledgeSources.find((k) => k.id === req.sourceId)
-                                ?.name}
+                          {resolveDepName(req.sourceId)}
                         </span>
                         <button
                           type="button"
@@ -5465,87 +5840,145 @@ export function DmnDrdWorkbench({
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
-                    ))}
+                    ));
+                  })()}
+                </div>
+
+                {/* Position, Size & Color */}
+                <div className="pt-3 border-t border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
+                    <ObjectColorPickerButton
+                      value={activeDecision.backgroundColor}
+                      onChange={(color: ObjectBackgroundColor) =>
+                        updateDecision(activeDecision.id, (d) => ({ ...d, backgroundColor: color }))
+                      }
+                    />
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
+                      <input
+                        type="number"
+                        value={Math.round(activeDecision.x)}
+                        onChange={(e) =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            x: Number(e.target.value) || 0,
+                          }))
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
+                      <input
+                        type="number"
+                        value={Math.round(activeDecision.y)}
+                        onChange={(e) =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            y: Number(e.target.value) || 0,
+                          }))
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
+                      <input
+                        type="number"
+                        min={120}
+                        value={Math.round(activeDecision.width || 204)}
+                        onChange={(e) =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            width: Math.max(120, Number(e.target.value) || 204),
+                          }))
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
+                      <input
+                        type="number"
+                        min={56}
+                        value={Math.round(activeDecision.height || 86)}
+                        onChange={(e) =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            height: Math.max(56, Number(e.target.value) || 86),
+                          }))
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                  </div>
                 </div>
               </>
             )}
 
             {selectedInputData && (
               <>
-                <div className="flex items-center justify-between">
-                  <p className="text-[11px] font-semibold text-slate-600">DRD Input Data</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        inputData: dmnModel.inputData.filter(
-                          (i) => i.id !== selectedInputData.id
-                        ),
-                        requirements: dmnModel.requirements.filter(
-                          (r) => r.sourceId !== selectedInputData.id
-                        ),
-                      });
-                      setDrdSelected(null);
-                    }}
-                    className="text-slate-400 hover:text-red-600 cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+                <EditablePanelTitle
+                  value={selectedInputData.name}
+                  subtitle="DRD Input Data"
+                  ariaLabel="Input Data Name"
+                  onChange={(nextName) => {
+                    const trimmed = nextName.trim() || selectedInputData.name;
+                    const siblingIds = dmnModel.inputData
+                      .filter((i) => i.id !== selectedInputData.id)
+                      .map((i) => i.key);
+                    const shouldGen = !selectedInputData.key.trim();
+                    onChangeDmnModel({
+                      ...dmnModel,
+                      inputData: dmnModel.inputData.map((i) =>
+                        i.id === selectedInputData.id
+                          ? {
+                              ...i,
+                              name: trimmed,
+                              ...(shouldGen
+                                ? {
+                                    key: generatePrefixedId(
+                                      'InputData',
+                                      trimmed,
+                                      siblingIds
+                                    ),
+                                  }
+                                : {}),
+                            }
+                          : i
+                      ),
+                    });
+                  }}
+                  rightSlot={
+                    <button
+                      type="button"
+                      title="Delete Input Data"
+                      aria-label="Delete Input Data"
+                      onClick={() => {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          inputData: dmnModel.inputData.filter(
+                            (i) => i.id !== selectedInputData.id
+                          ),
+                          requirements: dmnModel.requirements.filter(
+                            (r) => r.sourceId !== selectedInputData.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }}
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  }
+                />
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedInputData.id) || []}
                   onFix={onFixDiagnostic}
                 />
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Name
-                  </label>
-                  <input
-                    type="text"
-                    value={selectedInputData.name}
-                    onFocus={() => {
-                      if (!selectedInputData.key.trim()) {
-                        autoIdSessionRef.current = `inputData:${selectedInputData.id}`;
-                      }
-                    }}
-                    onChange={(e) => {
-                      const nextName = e.target.value;
-                      const sessionKey = `inputData:${selectedInputData.id}`;
-                      const shouldGen =
-                        autoIdSessionRef.current === sessionKey ||
-                        !selectedInputData.key.trim();
-                      if (shouldGen) autoIdSessionRef.current = sessionKey;
-                      const siblingIds = dmnModel.inputData
-                        .filter((i) => i.id !== selectedInputData.id)
-                        .map((i) => i.key);
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        inputData: dmnModel.inputData.map((i) =>
-                          i.id === selectedInputData.id
-                            ? {
-                                ...i,
-                                name: nextName,
-                                ...(shouldGen
-                                  ? {
-                                      key: generatePrefixedId(
-                                        'InputData',
-                                        nextName,
-                                        siblingIds
-                                      ),
-                                    }
-                                  : {}),
-                              }
-                            : i
-                        ),
-                      });
-                    }}
-                    onBlur={() => {
-                      autoIdSessionRef.current = null;
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                  />
-                </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
                     Input Data ID
@@ -5555,7 +5988,6 @@ export function DmnDrdWorkbench({
                       type="text"
                       value={selectedInputData.key}
                       onChange={(e) => {
-                        autoIdSessionRef.current = null;
                         onChangeDmnModel({
                           ...dmnModel,
                           inputData: dmnModel.inputData.map((i) =>
@@ -5635,6 +6067,98 @@ export function DmnDrdWorkbench({
                     placeholder="Add annotation note..."
                     className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
+                </div>
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
+                    <ObjectColorPickerButton
+                      value={selectedInputData.backgroundColor}
+                      onChange={(color: ObjectBackgroundColor) =>
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          inputData: dmnModel.inputData.map((i) =>
+                            i.id === selectedInputData.id ? { ...i, backgroundColor: color } : i
+                          ),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedInputData.x)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            inputData: dmnModel.inputData.map((i) =>
+                              i.id === selectedInputData.id
+                                ? { ...i, x: Number(e.target.value) || 0 }
+                                : i
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedInputData.y)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            inputData: dmnModel.inputData.map((i) =>
+                              i.id === selectedInputData.id
+                                ? { ...i, y: Number(e.target.value) || 0 }
+                                : i
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
+                      <input
+                        type="number"
+                        min={100}
+                        value={Math.round(selectedInputData.width || 156)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            inputData: dmnModel.inputData.map((i) =>
+                              i.id === selectedInputData.id
+                                ? { ...i, width: Math.max(100, Number(e.target.value) || 156) }
+                                : i
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
+                      <input
+                        type="number"
+                        min={40}
+                        value={Math.round(selectedInputData.height || 52)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            inputData: dmnModel.inputData.map((i) =>
+                              i.id === selectedInputData.id
+                                ? { ...i, height: Math.max(40, Number(e.target.value) || 52) }
+                                : i
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                  </div>
                 </div>
                 <div className="space-y-2 pt-2 border-t border-slate-200">
                   <p className="text-xs font-semibold text-slate-800">
@@ -5732,29 +6256,60 @@ export function DmnDrdWorkbench({
 
             {selectedKnowledgeSource && (
               <>
-                <div className="flex items-center justify-between">
-                  <p className="text-[11px] font-semibold text-slate-600">
-                    DRD Knowledge Source
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        knowledgeSources: dmnModel.knowledgeSources.filter(
-                          (k) => k.id !== selectedKnowledgeSource.id
-                        ),
-                        requirements: dmnModel.requirements.filter(
-                          (r) => r.sourceId !== selectedKnowledgeSource.id
-                        ),
-                      });
-                      setDrdSelected(null);
-                    }}
-                    className="text-slate-400 hover:text-red-600 cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+                <EditablePanelTitle
+                  value={selectedKnowledgeSource.name}
+                  subtitle="DRD Knowledge Source"
+                  ariaLabel="Knowledge Source Name"
+                  onChange={(nextName) => {
+                    const trimmed = nextName.trim() || selectedKnowledgeSource.name;
+                    const siblingIds = dmnModel.knowledgeSources
+                      .filter((k) => k.id !== selectedKnowledgeSource.id)
+                      .map((k) => k.key);
+                    const shouldGen = !selectedKnowledgeSource.key.trim();
+                    onChangeDmnModel({
+                      ...dmnModel,
+                      knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                        k.id === selectedKnowledgeSource.id
+                          ? {
+                              ...k,
+                              name: trimmed,
+                              ...(shouldGen
+                                ? {
+                                    key: generatePrefixedId(
+                                      'KnowledgeSource',
+                                      trimmed,
+                                      siblingIds
+                                    ),
+                                  }
+                                : {}),
+                            }
+                          : k
+                      ),
+                    });
+                  }}
+                  rightSlot={
+                    <button
+                      type="button"
+                      title="Delete Knowledge Source"
+                      aria-label="Delete Knowledge Source"
+                      onClick={() => {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          knowledgeSources: dmnModel.knowledgeSources.filter(
+                            (k) => k.id !== selectedKnowledgeSource.id
+                          ),
+                          requirements: dmnModel.requirements.filter(
+                            (r) => r.sourceId !== selectedKnowledgeSource.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }}
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  }
+                />
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedKnowledgeSource.id) || []}
                   onFix={onFixDiagnostic}
@@ -5788,55 +6343,6 @@ export function DmnDrdWorkbench({
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Name
-                  </label>
-                  <input
-                    type="text"
-                    value={selectedKnowledgeSource.name}
-                    onFocus={() => {
-                      if (!selectedKnowledgeSource.key.trim()) {
-                        autoIdSessionRef.current = `knowledgeSource:${selectedKnowledgeSource.id}`;
-                      }
-                    }}
-                    onChange={(e) => {
-                      const nextName = e.target.value;
-                      const sessionKey = `knowledgeSource:${selectedKnowledgeSource.id}`;
-                      const shouldGen =
-                        autoIdSessionRef.current === sessionKey ||
-                        !selectedKnowledgeSource.key.trim();
-                      if (shouldGen) autoIdSessionRef.current = sessionKey;
-                      const siblingIds = dmnModel.knowledgeSources
-                        .filter((k) => k.id !== selectedKnowledgeSource.id)
-                        .map((k) => k.key);
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        knowledgeSources: dmnModel.knowledgeSources.map((k) =>
-                          k.id === selectedKnowledgeSource.id
-                            ? {
-                                ...k,
-                                name: nextName,
-                                ...(shouldGen
-                                  ? {
-                                      key: generatePrefixedId(
-                                        'KnowledgeSource',
-                                        nextName,
-                                        siblingIds
-                                      ),
-                                    }
-                                  : {}),
-                              }
-                            : k
-                        ),
-                      });
-                    }}
-                    onBlur={() => {
-                      autoIdSessionRef.current = null;
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
                     Knowledge Source ID
                   </label>
                   <div className="flex items-center gap-1.5">
@@ -5844,7 +6350,6 @@ export function DmnDrdWorkbench({
                       type="text"
                       value={selectedKnowledgeSource.key}
                       onChange={(e) => {
-                        autoIdSessionRef.current = null;
                         onChangeDmnModel({
                           ...dmnModel,
                           knowledgeSources: dmnModel.knowledgeSources.map((k) =>
@@ -5884,6 +6389,27 @@ export function DmnDrdWorkbench({
                       <Wand2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Description
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={selectedKnowledgeSource.description || ''}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                          k.id === selectedKnowledgeSource.id
+                            ? { ...k, description: e.target.value }
+                            : k
+                        ),
+                      })
+                    }
+                    placeholder="Describe authority or source document..."
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
                 </div>
                 <div>
                   <div className="flex items-center justify-between mb-1">
@@ -5926,6 +6452,98 @@ export function DmnDrdWorkbench({
                     placeholder="Add annotation note..."
                     className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
+                </div>
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
+                    <ObjectColorPickerButton
+                      value={selectedKnowledgeSource.backgroundColor}
+                      onChange={(color: ObjectBackgroundColor) =>
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                            k.id === selectedKnowledgeSource.id ? { ...k, backgroundColor: color } : k
+                          ),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedKnowledgeSource.x)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                              k.id === selectedKnowledgeSource.id
+                                ? { ...k, x: Number(e.target.value) || 0 }
+                                : k
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedKnowledgeSource.y)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                              k.id === selectedKnowledgeSource.id
+                                ? { ...k, y: Number(e.target.value) || 0 }
+                                : k
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
+                      <input
+                        type="number"
+                        min={110}
+                        value={Math.round(selectedKnowledgeSource.width || 172)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                              k.id === selectedKnowledgeSource.id
+                                ? { ...k, width: Math.max(110, Number(e.target.value) || 172) }
+                                : k
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
+                      <input
+                        type="number"
+                        min={48}
+                        value={Math.round(selectedKnowledgeSource.height || 64)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
+                              k.id === selectedKnowledgeSource.id
+                                ? { ...k, height: Math.max(48, Number(e.target.value) || 64) }
+                                : k
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 {selectedKnowledgeSource.sourceType === 'database' && (
@@ -6064,55 +6682,50 @@ export function DmnDrdWorkbench({
 
             {selectedBkm && (
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <p className="text-[11px] font-semibold text-teal-700">
-                    Business Knowledge Model (BKM)
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        businessKnowledgeModels: (
-                          dmnModel.businessKnowledgeModels || []
-                        ).filter((b) => b.id !== selectedBkm.id),
-                        requirements: dmnModel.requirements.filter(
-                          (r) =>
-                            r.sourceId !== selectedBkm.id &&
-                            r.targetDecisionId !== selectedBkm.id
-                        ),
-                      });
-                      setDrdSelected(null);
-                    }}
-                    className="text-slate-400 hover:text-red-600 cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+                <EditablePanelTitle
+                  value={selectedBkm.name}
+                  subtitle="Business Knowledge Model (BKM)"
+                  ariaLabel="BKM Name"
+                  onChange={(nextName) => {
+                    const trimmed = nextName.trim() || selectedBkm.name;
+                    onChangeDmnModel({
+                      ...dmnModel,
+                      businessKnowledgeModels: (
+                        dmnModel.businessKnowledgeModels || []
+                      ).map((b) =>
+                        b.id === selectedBkm.id ? { ...b, name: trimmed } : b
+                      ),
+                    });
+                  }}
+                  rightSlot={
+                    <button
+                      type="button"
+                      title="Delete BKM"
+                      aria-label="Delete BKM"
+                      onClick={() => {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          businessKnowledgeModels: (
+                            dmnModel.businessKnowledgeModels || []
+                          ).filter((b) => b.id !== selectedBkm.id),
+                          requirements: dmnModel.requirements.filter(
+                            (r) =>
+                              r.sourceId !== selectedBkm.id &&
+                              r.targetDecisionId !== selectedBkm.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }}
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  }
+                />
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedBkm.id) || []}
                   onFix={onFixDiagnostic}
                 />
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Name
-                  </label>
-                  <input
-                    type="text"
-                    value={selectedBkm.name}
-                    onChange={(e) =>
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        businessKnowledgeModels: (
-                          dmnModel.businessKnowledgeModels || []
-                        ).map((b) =>
-                          b.id === selectedBkm.id ? { ...b, name: e.target.value } : b
-                        ),
-                      })
-                    }
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                  />
-                </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
                     BKM ID
@@ -6135,19 +6748,53 @@ export function DmnDrdWorkbench({
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    FEEL Function / Expression
+                    Description
                   </label>
                   <textarea
-                    rows={4}
-                    value={selectedBkm.expressionText || ''}
+                    rows={2}
+                    value={selectedBkm.description || ''}
                     onChange={(e) =>
                       onChangeDmnModel({
                         ...dmnModel,
                         businessKnowledgeModels: (
                           dmnModel.businessKnowledgeModels || []
                         ).map((b) =>
+                          b.id === selectedBkm.id ? { ...b, description: e.target.value } : b
+                        ),
+                      })
+                    }
+                    placeholder="Describe BKM parameters or formula..."
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] font-medium text-slate-700">
+                      FEEL Function / Expression
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setFeelGuideOpen(true)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 hover:underline cursor-pointer"
+                    >
+                      <BookOpen className="w-3 h-3" /> FEEL Guide
+                    </button>
+                  </div>
+                  <FeelAutocompleteInput
+                    multiline
+                    rows={4}
+                    value={selectedBkm.expressionText || ''}
+                    schemaVariables={schemaVariables}
+                    extraIdentifiers={feelExtraIdentifiers}
+                    placeholder="e.g. function(amount, rate) amount * rate"
+                    onChange={(nextVal) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        businessKnowledgeModels: (
+                          dmnModel.businessKnowledgeModels || []
+                        ).map((b) =>
                           b.id === selectedBkm.id
-                            ? { ...b, expressionText: e.target.value }
+                            ? { ...b, expressionText: nextVal }
                             : b
                         ),
                       })
@@ -6155,55 +6802,148 @@ export function DmnDrdWorkbench({
                     className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                   />
                 </div>
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
+                    <ObjectColorPickerButton
+                      value={selectedBkm.backgroundColor}
+                      onChange={(color: ObjectBackgroundColor) =>
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          businessKnowledgeModels: (
+                            dmnModel.businessKnowledgeModels || []
+                          ).map((b) =>
+                            b.id === selectedBkm.id ? { ...b, backgroundColor: color } : b
+                          ),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedBkm.x)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            businessKnowledgeModels: (
+                              dmnModel.businessKnowledgeModels || []
+                            ).map((b) =>
+                              b.id === selectedBkm.id ? { ...b, x: Number(e.target.value) || 0 } : b
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedBkm.y)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            businessKnowledgeModels: (
+                              dmnModel.businessKnowledgeModels || []
+                            ).map((b) =>
+                              b.id === selectedBkm.id ? { ...b, y: Number(e.target.value) || 0 } : b
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
+                      <input
+                        type="number"
+                        min={110}
+                        value={Math.round(selectedBkm.width || 170)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            businessKnowledgeModels: (
+                              dmnModel.businessKnowledgeModels || []
+                            ).map((b) =>
+                              b.id === selectedBkm.id
+                                ? { ...b, width: Math.max(110, Number(e.target.value) || 170) }
+                                : b
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
+                      <input
+                        type="number"
+                        min={48}
+                        value={Math.round(selectedBkm.height || 68)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            businessKnowledgeModels: (
+                              dmnModel.businessKnowledgeModels || []
+                            ).map((b) =>
+                              b.id === selectedBkm.id
+                                ? { ...b, height: Math.max(48, Number(e.target.value) || 68) }
+                                : b
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
             {selectedDecisionService && (
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <p className="text-[11px] font-semibold text-slate-600">
-                    DMN Decision Service
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        decisionServices: (dmnModel.decisionServices || []).filter(
-                          (s) => s.id !== selectedDecisionService.id
-                        ),
-                      });
-                      setDrdSelected(null);
-                    }}
-                    className="text-slate-400 hover:text-red-600 cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+                <EditablePanelTitle
+                  value={selectedDecisionService.name}
+                  subtitle="DMN Decision Service"
+                  ariaLabel="Decision Service Name"
+                  onChange={(nextName) => {
+                    const trimmed = nextName.trim() || selectedDecisionService.name;
+                    onChangeDmnModel({
+                      ...dmnModel,
+                      decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                        s.id === selectedDecisionService.id
+                          ? { ...s, name: trimmed }
+                          : s
+                      ),
+                    });
+                  }}
+                  rightSlot={
+                    <button
+                      type="button"
+                      title="Delete Decision Service"
+                      aria-label="Delete Decision Service"
+                      onClick={() => {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          decisionServices: (dmnModel.decisionServices || []).filter(
+                            (s) => s.id !== selectedDecisionService.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }}
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  }
+                />
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedDecisionService.id) || []}
                   onFix={onFixDiagnostic}
                 />
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Name
-                  </label>
-                  <input
-                    type="text"
-                    value={selectedDecisionService.name}
-                    onChange={(e) =>
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        decisionServices: (dmnModel.decisionServices || []).map((s) =>
-                          s.id === selectedDecisionService.id
-                            ? { ...s, name: e.target.value }
-                            : s
-                        ),
-                      })
-                    }
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                  />
-                </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
                     Service ID
@@ -6224,60 +6964,242 @@ export function DmnDrdWorkbench({
                     className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                   />
                 </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Description
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={selectedDecisionService.description || ''}
+                    onChange={(e) =>
+                      onChangeDmnModel({
+                        ...dmnModel,
+                        decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                          s.id === selectedDecisionService.id
+                            ? { ...s, description: e.target.value }
+                            : s
+                        ),
+                      })
+                    }
+                    placeholder="Describe exposed decisions..."
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <p className="text-xs font-semibold text-slate-700">Exposed Output Decisions</p>
+                  <div className="max-h-32 overflow-y-auto space-y-1 bg-slate-50 border border-slate-200 rounded p-2">
+                    {dmnModel.decisions.map((dec) => {
+                      const checked = (selectedDecisionService.outputDecisionKeys || []).includes(
+                        dec.decisionKey
+                      );
+                      return (
+                        <label
+                          key={dec.id}
+                          className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const prev = selectedDecisionService.outputDecisionKeys || [];
+                              const next = e.target.checked
+                                ? Array.from(new Set([...prev, dec.decisionKey]))
+                                : prev.filter((k) => k !== dec.decisionKey);
+                              onChangeDmnModel({
+                                ...dmnModel,
+                                decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                                  s.id === selectedDecisionService.id
+                                    ? { ...s, outputDecisionKeys: next }
+                                    : s
+                                ),
+                              });
+                            }}
+                            className="rounded border-slate-300"
+                          />
+                          <span className="truncate">{dec.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs font-semibold text-slate-700">Encapsulated Decisions</p>
+                  <div className="max-h-32 overflow-y-auto space-y-1 bg-slate-50 border border-slate-200 rounded p-2">
+                    {dmnModel.decisions.map((dec) => {
+                      const checked = (
+                        selectedDecisionService.encapsulatedDecisionKeys || []
+                      ).includes(dec.decisionKey);
+                      return (
+                        <label
+                          key={dec.id}
+                          className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const prev = selectedDecisionService.encapsulatedDecisionKeys || [];
+                              const next = e.target.checked
+                                ? Array.from(new Set([...prev, dec.decisionKey]))
+                                : prev.filter((k) => k !== dec.decisionKey);
+                              onChangeDmnModel({
+                                ...dmnModel,
+                                decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                                  s.id === selectedDecisionService.id
+                                    ? { ...s, encapsulatedDecisionKeys: next }
+                                    : s
+                                ),
+                              });
+                            }}
+                            className="rounded border-slate-300"
+                          />
+                          <span className="truncate">{dec.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
+                    <ObjectColorPickerButton
+                      value={selectedDecisionService.backgroundColor}
+                      onChange={(color: ObjectBackgroundColor) =>
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                            s.id === selectedDecisionService.id
+                              ? { ...s, backgroundColor: color }
+                              : s
+                          ),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedDecisionService.x)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                              s.id === selectedDecisionService.id
+                                ? { ...s, x: Number(e.target.value) || 0 }
+                                : s
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedDecisionService.y)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                              s.id === selectedDecisionService.id
+                                ? { ...s, y: Number(e.target.value) || 0 }
+                                : s
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
+                      <input
+                        type="number"
+                        min={160}
+                        value={Math.round(selectedDecisionService.width || 280)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                              s.id === selectedDecisionService.id
+                                ? { ...s, width: Math.max(160, Number(e.target.value) || 280) }
+                                : s
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
+                      <input
+                        type="number"
+                        min={120}
+                        value={Math.round(selectedDecisionService.height || 200)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            decisionServices: (dmnModel.decisionServices || []).map((s) =>
+                              s.id === selectedDecisionService.id
+                                ? { ...s, height: Math.max(120, Number(e.target.value) || 200) }
+                                : s
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
             {selectedAnnotation && (
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <p className="text-[11px] font-semibold text-amber-700">
-                    DRD Text Annotation
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        textAnnotations: (dmnModel.textAnnotations || []).filter(
-                          (a) => a.id !== selectedAnnotation.id
-                        ),
-                        associations: (dmnModel.associations || []).filter(
-                          (assoc) =>
-                            assoc.sourceId !== selectedAnnotation.id &&
-                            assoc.targetId !== selectedAnnotation.id
-                        ),
-                      });
-                      setDrdSelected(null);
-                    }}
-                    className="text-slate-400 hover:text-red-600 cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+                <EditablePanelTitle
+                  value={selectedAnnotation.text}
+                  multiline
+                  subtitle="DRD Text Annotation"
+                  ariaLabel="Annotation Text"
+                  onChange={(nextText) =>
+                    onChangeDmnModel({
+                      ...dmnModel,
+                      textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+                        a.id === selectedAnnotation.id
+                          ? { ...a, text: nextText }
+                          : a
+                      ),
+                    })
+                  }
+                  rightSlot={
+                    <button
+                      type="button"
+                      title="Delete Annotation"
+                      aria-label="Delete Annotation"
+                      onClick={() => {
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          textAnnotations: (dmnModel.textAnnotations || []).filter(
+                            (a) => a.id !== selectedAnnotation.id
+                          ),
+                          associations: (dmnModel.associations || []).filter(
+                            (assoc) =>
+                              assoc.sourceId !== selectedAnnotation.id &&
+                              assoc.targetId !== selectedAnnotation.id
+                          ),
+                        });
+                        setDrdSelected(null);
+                      }}
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  }
+                />
                 <ObjectDiagnosticsPanel
                   diagnostics={diagnosticsByTarget.get(selectedAnnotation.id) || []}
                   onFix={onFixDiagnostic}
                 />
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Annotation Text
-                  </label>
-                  <textarea
-                    rows={4}
-                    value={selectedAnnotation.text}
-                    onChange={(e) =>
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
-                          a.id === selectedAnnotation.id
-                            ? { ...a, text: e.target.value }
-                            : a
-                        ),
-                      })
-                    }
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                  />
-                </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
                     Annotation ID
@@ -6298,6 +7220,98 @@ export function DmnDrdWorkbench({
                     className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                   />
                 </div>
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
+                    <ObjectColorPickerButton
+                      value={selectedAnnotation.backgroundColor}
+                      onChange={(color: ObjectBackgroundColor) =>
+                        onChangeDmnModel({
+                          ...dmnModel,
+                          textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+                            a.id === selectedAnnotation.id ? { ...a, backgroundColor: color } : a
+                          ),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedAnnotation.x)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+                              a.id === selectedAnnotation.id
+                                ? { ...a, x: Number(e.target.value) || 0 }
+                                : a
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
+                      <input
+                        type="number"
+                        value={Math.round(selectedAnnotation.y)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+                              a.id === selectedAnnotation.id
+                                ? { ...a, y: Number(e.target.value) || 0 }
+                                : a
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
+                      <input
+                        type="number"
+                        min={100}
+                        value={Math.round(selectedAnnotation.width || 160)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+                              a.id === selectedAnnotation.id
+                                ? { ...a, width: Math.max(100, Number(e.target.value) || 160) }
+                                : a
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
+                      <input
+                        type="number"
+                        min={40}
+                        value={Math.round(selectedAnnotation.height || 58)}
+                        onChange={(e) =>
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
+                              a.id === selectedAnnotation.id
+                                ? { ...a, height: Math.max(40, Number(e.target.value) || 58) }
+                                : a
+                            ),
+                          })
+                        }
+                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -6312,26 +7326,31 @@ export function DmnDrdWorkbench({
                 id;
               return (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <p className="text-[11px] font-semibold text-slate-600">
-                      DRD Association Link
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          associations: (dmnModel.associations || []).filter(
-                            (assoc) => assoc.id !== selectedAssociation.id
-                          ),
-                        });
-                        setDrdSelected(null);
-                      }}
-                      className="text-slate-400 hover:text-red-600 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
+                  <EditablePanelTitle
+                    value="DRD Association Link"
+                    subtitle="DRD Annotation Link"
+                    readOnly
+                    onChange={() => {}}
+                    rightSlot={
+                      <button
+                        type="button"
+                        title="Delete Association Link"
+                        aria-label="Delete Association Link"
+                        onClick={() => {
+                          onChangeDmnModel({
+                            ...dmnModel,
+                            associations: (dmnModel.associations || []).filter(
+                              (assoc) => assoc.id !== selectedAssociation.id
+                            ),
+                          });
+                          setDrdSelected(null);
+                        }}
+                        className="text-slate-400 hover:text-red-600 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    }
+                  />
                   <ObjectDiagnosticsPanel
                     diagnostics={diagnosticsByTarget.get(selectedAssociation.id) || []}
                     onFix={onFixDiagnostic}
@@ -6376,55 +7395,27 @@ export function DmnDrdWorkbench({
 
             {!drdSelected && (
               <div className="space-y-3">
-                <div>
-                  <p className="text-[11px] font-semibold text-slate-500">DRD Overview</p>
-                  <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                    {drds.find((g) => g.id === activeDrdId)?.name || dmnModel.name}
-                  </h3>
-                </div>
-                <div>
-                  <label
-                    htmlFor="drd-overview-name-input"
-                    className="block text-[11px] font-medium text-slate-700 mb-1"
-                  >
-                    DRD Name
-                  </label>
-                  <input
-                    id="drd-overview-name-input"
-                    type="text"
-                    value={drds.find((g) => g.id === activeDrdId)?.name ?? ''}
-                    onChange={(e) => {
-                      const nextName = e.target.value;
-                      const nextDrds = drds.map((g) =>
-                        g.id === activeDrdId ? { ...g, name: nextName } : g
-                      );
-                      onChangeDmnModel({
-                        ...dmnModel,
-                        ...(drds.length === 1 ? { name: nextName } : {}),
-                        drds: nextDrds,
-                        activeDrdId,
-                      });
-                    }}
-                    onBlur={(e) => {
-                      if (!e.target.value.trim()) {
-                        const fallbackName = `DRD Diagram ${
-                          drds.findIndex((g) => g.id === activeDrdId) + 1
-                        }`;
-                        const nextDrds = drds.map((g) =>
-                          g.id === activeDrdId ? { ...g, name: fallbackName } : g
-                        );
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          ...(drds.length === 1 ? { name: fallbackName } : {}),
-                          drds: nextDrds,
-                          activeDrdId,
-                        });
-                      }
-                    }}
-                    placeholder="Enter DRD name..."
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                </div>
+                <EditablePanelTitle
+                  value={drds.find((g) => g.id === activeDrdId)?.name ?? dmnModel.name}
+                  subtitle="DRD Overview"
+                  placeholder="Enter DRD name..."
+                  ariaLabel="DRD Name"
+                  onChange={(nextName) => {
+                    const fallbackName = `DRD Diagram ${
+                      drds.findIndex((g) => g.id === activeDrdId) + 1
+                    }`;
+                    const trimmed = nextName.trim() || fallbackName;
+                    const nextDrds = drds.map((g) =>
+                      g.id === activeDrdId ? { ...g, name: trimmed } : g
+                    );
+                    onChangeDmnModel({
+                      ...dmnModel,
+                      ...(drds.length === 1 ? { name: trimmed } : {}),
+                      drds: nextDrds,
+                      activeDrdId,
+                    });
+                  }}
+                />
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1.5 text-xs text-slate-600">
                   <p>
                     {drdDecisions.filter((d) => d.decisionKind !== 'literalExpression').length}{' '}
@@ -6465,6 +7456,12 @@ export function DmnDrdWorkbench({
           onClose={() => setEditingParam(null)}
         />
       )}
+
+      <FeelGuideModal
+        open={feelGuideOpen}
+        onClose={() => setFeelGuideOpen(false)}
+        onInsertSnippet={insertTokenIntoExpression}
+      />
     </div>
   );
 }

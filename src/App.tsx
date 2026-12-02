@@ -56,7 +56,13 @@ import {
   saveProjectToDb,
 } from './engine/projectStorage';
 import { UploadedModelFile } from './engine/zipUpload';
-import { findReferences, replaceReferences } from './engine/referenceSync';
+import {
+  findReferences,
+  replaceReferences,
+  syncLinkedDecisionName,
+  syncLinkedProcessName,
+  syncLinkedVariableFriendlyName,
+} from './engine/referenceSync';
 import {
   addVariableToSchema,
   flattenSchemaVariables,
@@ -73,8 +79,10 @@ import {
   BpmnProcess,
   ConsistencyRuleSettings,
   DmnDecisionKind,
+  DmnDecisionTable,
   DmnModel,
   EngineTargetProfile,
+  ProcessSchema,
   SchemaField,
   ValidationDiagnostic,
   WorkspaceMode,
@@ -1180,6 +1188,58 @@ export default function App() {
     }
   };
 
+  const handleRenameLinkedDecision = (
+    decisionIdOrKey: string,
+    nextName: string,
+    extraDecisionPatch?: Partial<DmnDecisionTable>
+  ) => {
+    commitProjectUpdate((prev) => {
+      const synced = syncLinkedDecisionName(prev, decisionIdOrKey, nextName);
+      if (!extraDecisionPatch) return synced;
+      return {
+        ...synced,
+        dmnModel: {
+          ...synced.dmnModel,
+          decisions: synced.dmnModel.decisions.map((d) =>
+            d.id === decisionIdOrKey || d.decisionKey === decisionIdOrKey
+              ? { ...d, ...extraDecisionPatch }
+              : d
+          ),
+        },
+      };
+    });
+  };
+
+  const handleRenameLinkedProcess = (
+    processIdOrKey: string,
+    nextName: string,
+    extraProcPatch?: Partial<BpmnProcess>
+  ) => {
+    commitProjectUpdate((prev) => {
+      const synced = syncLinkedProcessName(prev, processIdOrKey, nextName);
+      if (!extraProcPatch) return synced;
+      return {
+        ...synced,
+        processes: synced.processes.map((p) =>
+          p.id === processIdOrKey || p.processKey === processIdOrKey
+            ? { ...p, ...extraProcPatch }
+            : p
+        ),
+      };
+    });
+  };
+
+  const handleSyncLinkedVariableFriendlyName = (
+    schemaPath: string,
+    nextFriendlyName: string,
+    nextSchemaOverride?: ProcessSchema
+  ) => {
+    commitProjectUpdate((prev) => {
+      const base = nextSchemaOverride ? { ...prev, schema: nextSchemaOverride } : prev;
+      return syncLinkedVariableFriendlyName(base, schemaPath, nextFriendlyName);
+    });
+  };
+
   const activeProcess = activeProject
     ? activeProject.processes.find((p) => p.id === activeProject.activeProcessId) ||
       activeProject.processes[0]
@@ -1372,6 +1432,7 @@ export default function App() {
               onChangeDatabaseSources={(nextDbs) =>
                 commitProjectUpdate((prev) => ({ ...prev, databaseSources: nextDbs }))
               }
+              onRenameVariableFriendlyName={handleSyncLinkedVariableFriendlyName}
               onRequestReferenceCheck={handleRequestReferenceCheck}
             />
           )}
@@ -1398,6 +1459,8 @@ export default function App() {
                   schema: nextSchema,
                 }))
               }
+              onRenameLinkedDecision={handleRenameLinkedDecision}
+              onSyncVariableFriendlyName={handleSyncLinkedVariableFriendlyName}
               onSelectDecision={(decId) =>
                 commitProjectUpdate((prev) => ({ ...prev, activeDecisionId: decId }), false)
               }
@@ -1495,6 +1558,8 @@ export default function App() {
                 commitProjectUpdate((prev) => ({ ...prev, activeProcessId: procId }), false);
                 setActiveMode('bpmn');
               }}
+              onRenameLinkedDecision={handleRenameLinkedDecision}
+              onRenameLinkedProcess={handleRenameLinkedProcess}
               onRequestReferenceCheck={handleRequestReferenceCheck}
             />
           )}

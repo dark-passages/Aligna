@@ -10,10 +10,12 @@ import {
 import { compareAlpha } from '../engine/sortUtils';
 import {
   BpmnExecutionListener,
+  BpmnFormField,
   BpmnMultiInstanceConfig,
   BpmnNode,
   BpmnProcess,
   BpmnTaskListener,
+  CamundaTypeRef,
   EngineTargetProfile,
   ServiceImplementationType,
   VersionedBindingKind,
@@ -369,138 +371,160 @@ export function NodeProductionSection({
 
   return (
     <>
-      {/* Enhanced Call Activity Cross-Process Selector & Versioning */}
-      {node.type === 'callActivity' && (
+      {/* Unified Sub-Process & Call Activity Execution / Target Section */}
+      {(node.type === 'callActivity' || node.type === 'subProcess') && (
         <CollapsibleBlock
-          title="Called Process & Version Binding"
-          badge={node.calledElementBinding || 'latest'}
+          title="Process Target & Variable Scope"
+          badge={
+            node.type === 'callActivity'
+              ? node.calledElementBinding || 'latest'
+              : node.isExpanded !== false
+              ? 'expanded'
+              : 'collapsed'
+          }
           defaultOpen
         >
-          <div>
-            <div className="flex items-center justify-between mb-1">
-              <label className="text-[11px] font-medium text-slate-700">
-                Link Existing Workspace Process
-              </label>
-              {calledTargetProc &&
-                calledTargetProc.id !== currentProcessId &&
-                onJumpToProcess && (
-                  <button
-                    type="button"
-                    onClick={() => onJumpToProcess(calledTargetProc.id)}
-                    className="text-[11px] text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
-                  >
-                    <span>Open Process</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </button>
-                )}
-            </div>
-            <select
-              value={calledTargetProc ? calledTargetProc.processKey : ''}
-              onChange={(e) => {
-                const chosenKey = e.target.value;
-                const target = allProcesses.find((p) => p.processKey === chosenKey);
-                onUpdateNode((n) => ({
-                  ...n,
-                  calledElement: chosenKey || n.calledElement,
-                  name:
-                    target && (!n.name || n.name.startsWith('Call Activity'))
-                      ? target.name
-                      : n.name,
-                }));
-              }}
-              className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
-            >
-              <option value="">-- Select or type custom key above --</option>
-              {[...allProcesses]
-                .sort((a, b) => compareAlpha(a.name || a.processKey, b.name || b.processKey))
-                .map((p) => (
-                  <option key={p.id} value={p.processKey}>
-                    {p.name} ({p.processKey})
-                  </option>
-                ))}
-            </select>
-          </div>
-
-          {engineProfile !== 'camunda8' && (
+          {node.type === 'callActivity' ? (
             <>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    {ext}:calledElementBinding
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] font-medium text-slate-700">
+                    Link Existing Workspace Process
                   </label>
-                  <select
-                    value={node.calledElementBinding || 'latest'}
-                    onChange={(e) =>
-                      onUpdateNode((n) => ({
-                        ...n,
-                        calledElementBinding: e.target.value as VersionedBindingKind,
-                      }))
-                    }
-                    className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
-                  >
-                    <option value="latest">latest</option>
-                    <option value="deployment">deployment</option>
-                    <option value="version">version</option>
-                    <option value="versionTag">versionTag</option>
-                  </select>
+                  {calledTargetProc &&
+                    calledTargetProc.id !== currentProcessId &&
+                    onJumpToProcess && (
+                      <button
+                        type="button"
+                        onClick={() => onJumpToProcess(calledTargetProc.id)}
+                        className="text-[11px] text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>Open Process</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </button>
+                    )}
                 </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Tenant ID
-                  </label>
-                  <input
-                    type="text"
-                    value={node.calledElementTenantId || ''}
-                    onChange={(e) =>
-                      onUpdateNode((n) => ({
-                        ...n,
-                        calledElementTenantId: e.target.value,
-                      }))
-                    }
-                    placeholder="optional tenant"
-                    className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
-                  />
-                </div>
+                <select
+                  value={calledTargetProc ? calledTargetProc.processKey : ''}
+                  onChange={(e) => {
+                    const chosenKey = e.target.value;
+                    const target = allProcesses.find((p) => p.processKey === chosenKey);
+                    onUpdateNode((n) => ({
+                      ...n,
+                      calledElement: chosenKey || n.calledElement,
+                      name: target ? target.name : n.name,
+                    }));
+                  }}
+                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+                >
+                  <option value="">-- Select or type custom key above --</option>
+                  {[...allProcesses]
+                    .sort((a, b) =>
+                      compareAlpha(a.name || a.processKey, b.name || b.processKey)
+                    )
+                    .map((p) => (
+                      <option key={p.id} value={p.processKey}>
+                        {p.name} ({p.processKey})
+                      </option>
+                    ))}
+                </select>
               </div>
-              {node.calledElementBinding === 'version' && (
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    {ext}:calledElementVersion
-                  </label>
-                  <input
-                    type="text"
-                    value={node.calledElementVersion || ''}
-                    onChange={(e) =>
-                      onUpdateNode((n) => ({
-                        ...n,
-                        calledElementVersion: e.target.value,
-                      }))
-                    }
-                    placeholder="e.g. 2"
-                    className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
-                  />
-                </div>
-              )}
-              {node.calledElementBinding === 'versionTag' && (
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    {ext}:calledElementVersionTag
-                  </label>
-                  <input
-                    type="text"
-                    value={node.calledElementVersionTag || ''}
-                    onChange={(e) =>
-                      onUpdateNode((n) => ({
-                        ...n,
-                        calledElementVersionTag: e.target.value,
-                      }))
-                    }
-                    placeholder="e.g. v1.2"
-                    className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
-                  />
-                </div>
+
+              {engineProfile !== 'camunda8' && (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        {ext}:calledElementBinding
+                      </label>
+                      <select
+                        value={node.calledElementBinding || 'latest'}
+                        onChange={(e) =>
+                          onUpdateNode((n) => ({
+                            ...n,
+                            calledElementBinding: e.target
+                              .value as VersionedBindingKind,
+                          }))
+                        }
+                        className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+                      >
+                        <option value="latest">latest</option>
+                        <option value="deployment">deployment</option>
+                        <option value="version">version</option>
+                        <option value="versionTag">versionTag</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Tenant ID
+                      </label>
+                      <input
+                        type="text"
+                        value={node.calledElementTenantId || ''}
+                        onChange={(e) =>
+                          onUpdateNode((n) => ({
+                            ...n,
+                            calledElementTenantId: e.target.value,
+                          }))
+                        }
+                        placeholder="optional tenant"
+                        className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                      />
+                    </div>
+                  </div>
+                  {node.calledElementBinding === 'version' && (
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        {ext}:calledElementVersion
+                      </label>
+                      <input
+                        type="text"
+                        value={node.calledElementVersion || ''}
+                        onChange={(e) =>
+                          onUpdateNode((n) => ({
+                            ...n,
+                            calledElementVersion: e.target.value,
+                          }))
+                        }
+                        placeholder="e.g. 2"
+                        className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                      />
+                    </div>
+                  )}
+                  {node.calledElementBinding === 'versionTag' && (
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        {ext}:calledElementVersionTag
+                      </label>
+                      <input
+                        type="text"
+                        value={node.calledElementVersionTag || ''}
+                        onChange={(e) =>
+                          onUpdateNode((n) => ({
+                            ...n,
+                            calledElementVersionTag: e.target.value,
+                          }))
+                        }
+                        placeholder="e.g. v1.2"
+                        className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                      />
+                    </div>
+                  )}
+                </>
               )}
             </>
+          ) : (
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={node.isExpanded !== false}
+                onChange={(e) =>
+                  onUpdateNode((n) => ({ ...n, isExpanded: e.target.checked }))
+                }
+                className="rounded border-slate-300 text-blue-600"
+              />
+              <span>Expanded container on canvas (show inner steps)</span>
+            </label>
           )}
 
           <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
@@ -868,6 +892,148 @@ export function NodeProductionSection({
                 className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
               />
             </div>
+          </div>
+
+          {node.formRef && engineProfile !== 'camunda8' && (
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                {ext}:formRefBinding
+              </label>
+              <select
+                value={node.formRefBinding || 'latest'}
+                onChange={(e) =>
+                  onUpdateNode((n) => ({
+                    ...n,
+                    formRefBinding: e.target.value as VersionedBindingKind,
+                  }))
+                }
+                className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+              >
+                <option value="latest">latest</option>
+                <option value="deployment">deployment</option>
+                <option value="version">version</option>
+                <option value="versionTag">versionTag</option>
+              </select>
+            </div>
+          )}
+
+          <div className="pt-1 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-slate-700">
+                Form Fields ({(node.formFields || []).length})
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateNode((n) => ({
+                    ...n,
+                    formFields: [
+                      ...(n.formFields || []),
+                      {
+                        id: `ff_${Math.random().toString(36).slice(2, 7)}`,
+                        schemaPath: '',
+                        label: 'New Field',
+                        type: 'string',
+                        required: false,
+                      },
+                    ],
+                  }))
+                }
+                className="text-[11px] font-medium text-blue-600 hover:underline flex items-center gap-0.5 cursor-pointer"
+              >
+                <Plus className="w-3 h-3" /> Add Field
+              </button>
+            </div>
+            {(node.formFields || []).map((ff: BpmnFormField) => (
+              <div
+                key={ff.id}
+                className="p-2 bg-slate-50 border border-slate-200 rounded space-y-1.5"
+              >
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={ff.label}
+                    onChange={(e) =>
+                      onUpdateNode((n) => ({
+                        ...n,
+                        formFields: (n.formFields || []).map((item) =>
+                          item.id === ff.id ? { ...item, label: e.target.value } : item
+                        ),
+                      }))
+                    }
+                    placeholder="Field label"
+                    className="flex-1 min-w-0 px-2 py-1 text-[11px] bg-white border border-slate-200 rounded"
+                  />
+                  <select
+                    value={ff.type}
+                    onChange={(e) =>
+                      onUpdateNode((n) => ({
+                        ...n,
+                        formFields: (n.formFields || []).map((item) =>
+                          item.id === ff.id
+                            ? { ...item, type: e.target.value as CamundaTypeRef }
+                            : item
+                        ),
+                      }))
+                    }
+                    className="px-1.5 py-1 text-[11px] border border-slate-200 rounded bg-white"
+                  >
+                    <option value="string">string</option>
+                    <option value="integer">integer</option>
+                    <option value="long">long</option>
+                    <option value="double">double</option>
+                    <option value="boolean">boolean</option>
+                    <option value="date">date</option>
+                  </select>
+                  <label className="flex items-center gap-1 text-[10px] text-slate-600 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={ff.required}
+                      onChange={(e) =>
+                        onUpdateNode((n) => ({
+                          ...n,
+                          formFields: (n.formFields || []).map((item) =>
+                            item.id === ff.id
+                              ? { ...item, required: e.target.checked }
+                              : item
+                          ),
+                        }))
+                      }
+                      className="rounded border-slate-300 text-blue-600"
+                    />
+                    <span>Req</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateNode((n) => ({
+                        ...n,
+                        formFields: (n.formFields || []).filter((i) => i.id !== ff.id),
+                      }))
+                    }
+                    className="text-slate-400 hover:text-red-600 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={ff.schemaPath}
+                  onChange={(e) =>
+                    onUpdateNode((n) => ({
+                      ...n,
+                      formFields: (n.formFields || []).map((item) =>
+                        item.id === ff.id
+                          ? { ...item, schemaPath: e.target.value }
+                          : item
+                      ),
+                    }))
+                  }
+                  placeholder="variable.path"
+                  className="w-full px-2 py-1 text-[11px] font-mono bg-white border border-slate-200 rounded"
+                />
+              </div>
+            ))}
           </div>
 
           <div className="pt-1 space-y-1.5">

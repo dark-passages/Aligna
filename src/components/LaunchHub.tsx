@@ -98,7 +98,7 @@ export function LaunchHub({
             }`}
           />
           <span className="font-display text-base font-bold tracking-tight text-slate-900">
-            Aligna
+            Aligna v0.9
           </span>
         </div>
         <span className="text-xs text-slate-500">

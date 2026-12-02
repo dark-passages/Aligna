@@ -53,6 +53,11 @@ interface SchemaWorkbenchProps {
   onChangeSubTab?: (tab: 'variables' | 'databases') => void;
   onChangeSchema: (next: ProcessSchema) => void;
   onChangeDatabaseSources: (next: DatabaseSource[]) => void;
+  onRenameVariableFriendlyName?: (
+    schemaPath: string,
+    nextFriendlyName: string,
+    nextSchema?: ProcessSchema
+  ) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
 }
 
@@ -86,6 +91,7 @@ export function SchemaWorkbench({
   onChangeSubTab,
   onChangeSchema,
   onChangeDatabaseSources,
+  onRenameVariableFriendlyName,
   onRequestReferenceCheck,
 }: SchemaWorkbenchProps) {
   const [internalSubTab, setInternalSubTab] = useState<'variables' | 'databases'>('variables');
@@ -419,7 +425,7 @@ export function SchemaWorkbench({
                           const shouldGen =
                             autoIdSessionRef.current === sessionKey || !field.name.trim();
                           if (shouldGen) autoIdSessionRef.current = sessionKey;
-                          onChangeSchema({
+                          const nextSchema: ProcessSchema = {
                             ...schema,
                             fields: updateFieldInTree(schema.fields, field.id, (f) => ({
                               ...f,
@@ -435,7 +441,18 @@ export function SchemaWorkbench({
                                   }
                                 : {}),
                             })),
-                          });
+                          };
+                          const effectiveLeaf = shouldGen
+                            ? generateMeaningfulId(nextFriendly, undefined, 'variable')
+                            : field.name;
+                          const targetPath = parentPath
+                            ? `${parentPath}.${effectiveLeaf}`
+                            : effectiveLeaf;
+                          if (onRenameVariableFriendlyName && targetPath.trim()) {
+                            onRenameVariableFriendlyName(targetPath, nextFriendly, nextSchema);
+                          } else {
+                            onChangeSchema(nextSchema);
+                          }
                         }}
                         onBlur={() => {
                           autoIdSessionRef.current = null;

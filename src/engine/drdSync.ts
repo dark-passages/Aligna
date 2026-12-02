@@ -284,29 +284,37 @@ function addPathsToDecisionInputs(
  */
 export function connectDrdNodesAndSyncInputs(
   dmnModel: DmnModel,
-  sourceKind: 'decision' | 'inputData' | 'knowledgeSource',
+  sourceKind: 'decision' | 'inputData' | 'knowledgeSource' | 'bkm' | 'decisionService',
   sourceId: string,
-  targetDecisionId: string,
+  targetNodeId: string,
   schemaVariables: FlattenedSchemaVariable[],
   databaseSources: DatabaseSource[]
 ): DmnModel {
-  if (sourceKind === 'decision' && sourceId === targetDecisionId) return dmnModel;
-
-  const targetDecision = dmnModel.decisions.find((d) => d.id === targetDecisionId);
-  if (!targetDecision) return dmnModel;
+  const { drds, activeDrdId } = ensureDmnDrds(dmnModel);
+  const targetDecision = dmnModel.decisions.find((d) => d.id === targetNodeId);
+  const targetDrdId =
+    targetDecision?.drdId ||
+    dmnModel.inputData.find((i) => i.id === targetNodeId)?.drdId ||
+    dmnModel.knowledgeSources.find((k) => k.id === targetNodeId)?.drdId ||
+    (dmnModel.businessKnowledgeModels || []).find((b) => b.id === targetNodeId)?.drdId ||
+    (dmnModel.decisionServices || []).find((s) => s.id === targetNodeId)?.drdId ||
+    activeDrdId ||
+    drds[0]?.id;
 
   const reqKind: DmnRequirementEdge['kind'] =
     sourceKind === 'decision'
       ? 'requiredDecision'
       : sourceKind === 'inputData'
       ? 'requiredInput'
+      : sourceKind === 'bkm'
+      ? 'knowledgeRequirement'
       : 'authorityRequirement';
 
   const exists = dmnModel.requirements.some(
     (r) =>
       r.kind === reqKind &&
       r.sourceId === sourceId &&
-      r.targetDecisionId === targetDecisionId
+      r.targetDecisionId === targetNodeId
   );
 
   const nextRequirements = exists
@@ -316,11 +324,18 @@ export function connectDrdNodesAndSyncInputs(
         {
           id: `req_${Math.random().toString(36).slice(2, 8)}`,
           kind: reqKind,
-          drdId: targetDecision.drdId,
+          drdId: targetDrdId,
           sourceId,
-          targetDecisionId,
+          targetDecisionId: targetNodeId,
         },
       ];
+
+  if (!targetDecision || sourceId === targetNodeId) {
+    return {
+      ...dmnModel,
+      requirements: nextRequirements,
+    };
+  }
 
   let candidateEntries: {
     schemaPath: string;
@@ -356,7 +371,7 @@ export function connectDrdNodesAndSyncInputs(
         sourceKind: ks.sourceType === 'database' ? 'database' : undefined,
       }));
     }
-  } else {
+  } else if (sourceKind === 'decision') {
     const upDec = dmnModel.decisions.find((d) => d.id === sourceId);
     if (upDec) {
       candidateEntries = upDec.outputs
@@ -371,11 +386,14 @@ export function connectDrdNodesAndSyncInputs(
     }
   }
 
-  const nextDecisions = dmnModel.decisions.map((d) =>
-    d.id === targetDecisionId
-      ? addPathsToDecisionInputs(d, candidateEntries, schemaVariables)
-      : d
-  );
+  const nextDecisions =
+    candidateEntries.length > 0
+      ? dmnModel.decisions.map((d) =>
+          d.id === targetNodeId
+            ? addPathsToDecisionInputs(d, candidateEntries, schemaVariables)
+            : d
+        )
+      : dmnModel.decisions;
 
   return {
     ...dmnModel,

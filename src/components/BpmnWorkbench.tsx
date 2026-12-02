@@ -84,6 +84,7 @@ import {
 } from '../types/model';
 import { CanvasMinimap, MinimapEdge, MinimapItem } from './CanvasMinimap';
 import { DecisionRefPicker } from './DecisionRefPicker';
+import { EditablePanelTitle } from './EditablePanelTitle';
 import { ObjectColorPickerButton } from './ObjectColorPicker';
 import { ObjectDiagnosticsPanel } from './ObjectDiagnosticsPanel';
 import { PanelResizeHandle } from './PanelResizeHandle';
@@ -131,6 +132,15 @@ interface BpmnWorkbenchProps {
     processId: string,
     subProcessId?: string | null,
     elementId?: string | null
+  ) => void;
+  onRenameLinkedDecision?: (
+    decisionIdOrKey: string,
+    nextName: string
+  ) => void;
+  onRenameLinkedProcess?: (
+    processIdOrKey: string,
+    nextName: string,
+    extraProcPatch?: Partial<BpmnProcess>
   ) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
   onFixDiagnostic?: (diag: ValidationDiagnostic) => void;
@@ -260,9 +270,44 @@ const TASK_TYPE_OPTIONS: { value: BpmnNodeType; label: string }[] = [
   { value: 'receiveTask', label: 'Receive Task' },
   { value: 'manualTask', label: 'Manual Task' },
   { value: 'callActivity', label: 'Call Activity' },
+  { value: 'subProcess', label: 'Sub-Process' },
 ];
 
 type PoolResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+const BPMN_GRID = 20;
+
+function snapCenterToGrid(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  grid = BPMN_GRID,
+  minCoord = 20
+): { x: number; y: number } {
+  const cx = Math.round((x + w / 2) / grid) * grid;
+  const cy = Math.round((y + h / 2) / grid) * grid;
+  return {
+    x: Math.max(minCoord, Math.round(cx - w / 2)),
+    y: Math.max(minCoord, Math.round(cy - h / 2)),
+  };
+}
+
+function isResizableNodeType(type: BpmnNodeType): boolean {
+  return !isEventType(type) && !isGatewayType(type) && !isArtifactType(type);
+}
+
+interface ResizeBoxState {
+  targetKind: 'pool' | 'node' | 'textAnnotation';
+  id: string;
+  handle: PoolResizeHandle;
+  startMouseX: number;
+  startMouseY: number;
+  origX: number;
+  origY: number;
+  origW: number;
+  origH: number;
+}
 
 function isEventType(type: BpmnNodeType): boolean {
   return (
@@ -642,6 +687,8 @@ export function BpmnWorkbench({
   onJumpToDecision,
   onJumpToDrd,
   onJumpToProcess,
+  onRenameLinkedDecision,
+  onRenameLinkedProcess,
   onRequestReferenceCheck,
   onFixDiagnostic,
 }: BpmnWorkbenchProps) {
@@ -649,7 +696,6 @@ export function BpmnWorkbench({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const nodeAnnotationInputRef = useRef<HTMLTextAreaElement>(null);
   const didDragRef = useRef(false);
-  const autoIdSessionRef = useRef<string | null>(null);
   const focusBaselineRef = useRef<Record<string, string>>({});
   const lastHandledCommandIdRef = useRef<number>(0);
   const pendingDropPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -657,6 +703,15 @@ export function BpmnWorkbench({
   const [isConnectMode, setIsConnectMode] = useState(false);
   const [taskCreationKind, setTaskCreationKind] = useState<DmnDecisionKind | null>(null);
   const [dropHintLabel, setDropHintLabel] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
+    selectedElementId ? [selectedElementId] : []
+  );
+  const [marquee, setMarquee] = useState<{
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+  } | null>(null);
   const {
     width: rightPanelWidth,
     isDragging: isRightPanelDragging,
@@ -670,6 +725,34 @@ export function BpmnWorkbench({
     side: 'right',
   });
 
+  useEffect(() => {
+    if (!selectedElementId) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds((prev) =>
+        prev.includes(selectedElementId) ? prev : [selectedElementId]
+      );
+    }
+  }, [selectedElementId]);
+
+  const applyElementClickSelection = (
+    id: string,
+    e?: React.MouseEvent | undefined
+  ) => {
+    if (e && (e.shiftKey || e.metaKey || e.ctrlKey)) {
+      setSelectedIds((prev) => {
+        const next = prev.includes(id)
+          ? prev.filter((item) => item !== id)
+          : [...prev, id];
+        onSelectElement(next[0] ?? null);
+        return next;
+      });
+    } else {
+      setSelectedIds([id]);
+      onSelectElement(id);
+    }
+  };
+
   const focusNodeAnnotationField = () => {
     requestAnimationFrame(() => {
       nodeAnnotationInputRef.current?.focus();
@@ -679,6 +762,16 @@ export function BpmnWorkbench({
     nodeId: string;
     offsetX: number;
     offsetY: number;
+    baseX: number;
+    baseY: number;
+    w: number;
+    h: number;
+    groupNodeStart: Record<string, { x: number; y: number }>;
+    groupAnnStart: Record<string, { x: number; y: number }>;
+    groupPoolStart: Record<
+      string,
+      { x: number; y: number; lanes: Record<string, { x: number; y: number }> }
+    >;
   } | null>(null);
   const [draggingPool, setDraggingPool] = useState<{
     poolId: string;
@@ -691,6 +784,12 @@ export function BpmnWorkbench({
         id: string;
         offsetX: number;
         offsetY: number;
+        w: number;
+        h: number;
+        baseX: number;
+        baseY: number;
+        groupNodeStart: Record<string, { x: number; y: number }>;
+        groupAnnStart: Record<string, { x: number; y: number }>;
       }
     | {
         kind: 'nodeAnnotation';
@@ -700,16 +799,7 @@ export function BpmnWorkbench({
       }
     | null
   >(null);
-  const [resizingPool, setResizingPool] = useState<{
-    poolId: string;
-    handle: PoolResizeHandle;
-    startMouseX: number;
-    startMouseY: number;
-    origX: number;
-    origY: number;
-    origW: number;
-    origH: number;
-  } | null>(null);
+  const [resizingBox, setResizingBox] = useState<ResizeBoxState | null>(null);
   const [draggingEdgeSeg, setDraggingEdgeSeg] = useState<{
     edgeId: string;
     segIdx: number;
@@ -1043,16 +1133,15 @@ export function BpmnWorkbench({
         ? container.scrollTop + container.clientHeight / 2
         : 240;
 
-    let x = Math.max(20, Math.round(rawCenterX - boxW / 2));
-    let y = Math.max(20, Math.round(rawCenterY - boxH / 2));
+    let { x, y } = snapCenterToGrid(rawCenterX - boxW / 2, rawCenterY - boxH / 2, boxW, boxH);
 
     let guard = 0;
     while (
       guard < 12 &&
       visibleNodes.some((n) => Math.abs(n.x - x) < 16 && Math.abs(n.y - y) < 16)
     ) {
-      x += 24;
-      y += 24;
+      x += BPMN_GRID;
+      y += BPMN_GRID;
       guard++;
     }
     return { x, y };
@@ -1104,10 +1193,7 @@ export function BpmnWorkbench({
     );
     const defBox = defaultBpmnNodeSize(type);
     const pos = dropCenter
-      ? {
-          x: Math.max(20, Math.round(dropCenter.x - defBox.w / 2)),
-          y: Math.max(20, Math.round(dropCenter.y - defBox.h / 2)),
-        }
+      ? snapCenterToGrid(dropCenter.x - defBox.w / 2, dropCenter.y - defBox.h / 2, defBox.w, defBox.h)
       : getViewportCenterPosition(defBox.w, defBox.h);
 
     const newNode: BpmnNode = {
@@ -1154,16 +1240,15 @@ export function BpmnWorkbench({
       : container && container.clientHeight > 0
       ? container.scrollTop + container.clientHeight / 2
       : 240;
-    let x = Math.max(40, Math.round(rawCenterX - width / 2));
-    let y = Math.max(40, Math.round(rawCenterY - height / 2));
+    let { x, y } = snapCenterToGrid(rawCenterX - width / 2, rawCenterY - height / 2, width, height, BPMN_GRID, 40);
     let guard = 0;
     while (
       !dropCenter &&
       guard < 8 &&
       existingPools.some((p) => Math.abs(p.x - x) < 20 && Math.abs(p.y - y) < 20)
     ) {
-      x += 28;
-      y += 28;
+      x += BPMN_GRID;
+      y += BPMN_GRID;
       guard++;
     }
     const siblingPoolIds = existingPools.map((p) => p.elementId);
@@ -1192,10 +1277,7 @@ export function BpmnWorkbench({
     const width = 160;
     const height = 60;
     const pos = dropCenter
-      ? {
-          x: Math.max(20, Math.round(dropCenter.x - width / 2)),
-          y: Math.max(20, Math.round(dropCenter.y - height / 2)),
-        }
+      ? snapCenterToGrid(dropCenter.x - width / 2, dropCenter.y - height / 2, width, height)
       : getViewportCenterPosition(width, height);
     const siblingIds = [
       ...process.nodes.map((n) => n.elementId),
@@ -1300,10 +1382,7 @@ export function BpmnWorkbench({
     if (payload.kind === 'existingProcess') {
       const defBox = defaultBpmnNodeSize('callActivity');
       const pos = dropPos
-        ? {
-            x: Math.max(20, Math.round(dropPos.x - defBox.w / 2)),
-            y: Math.max(20, Math.round(dropPos.y - defBox.h / 2)),
-          }
+        ? snapCenterToGrid(dropPos.x - defBox.w / 2, dropPos.y - defBox.h / 2, defBox.w, defBox.h)
         : getViewportCenterPosition(defBox.w, defBox.h);
       const siblingIds = process.nodes.map((n) => n.elementId);
       const callNode: BpmnNode = {
@@ -1334,10 +1413,7 @@ export function BpmnWorkbench({
       const nodeType: BpmnNodeType = isExpr ? 'expressionTask' : 'businessRuleTask';
       const defBox = defaultBpmnNodeSize(nodeType);
       const pos = dropPos
-        ? {
-            x: Math.max(20, Math.round(dropPos.x - defBox.w / 2)),
-            y: Math.max(20, Math.round(dropPos.y - defBox.h / 2)),
-          }
+        ? snapCenterToGrid(dropPos.x - defBox.w / 2, dropPos.y - defBox.h / 2, defBox.w, defBox.h)
         : getViewportCenterPosition(defBox.w, defBox.h);
       const siblingIds = process.nodes.map((n) => n.elementId);
       const linkedDec = dmnModel.decisions.find(
@@ -1379,10 +1455,7 @@ export function BpmnWorkbench({
     const pendingCenter = pendingDropPosRef.current;
     pendingDropPosRef.current = null;
     const pos = pendingCenter
-      ? {
-          x: Math.max(20, Math.round(pendingCenter.x - defBox.w / 2)),
-          y: Math.max(20, Math.round(pendingCenter.y - defBox.h / 2)),
-        }
+      ? snapCenterToGrid(pendingCenter.x - defBox.w / 2, pendingCenter.y - defBox.h / 2, defBox.w, defBox.h)
       : getViewportCenterPosition(defBox.w, defBox.h);
 
     if (res.mode === 'existing') {
@@ -1502,8 +1575,18 @@ export function BpmnWorkbench({
   };
 
   const deleteSelected = () => {
-    if (!selectedElementId) return;
-    const removedNodeIds = new Set<string>([selectedElementId]);
+    const targets = new Set<string>(
+      selectedIds.length > 0
+        ? selectedIds
+        : selectedElementId
+        ? [selectedElementId]
+        : []
+    );
+    if (targets.size === 0) return;
+
+    const removedNodeIds = new Set<string>(
+      process.nodes.filter((n) => targets.has(n.id)).map((n) => n.id)
+    );
     let grew = true;
     while (grew) {
       grew = false;
@@ -1522,20 +1605,20 @@ export function BpmnWorkbench({
       (process.textAnnotations || [])
         .filter(
           (a) =>
-            a.id === selectedElementId ||
+            targets.has(a.id) ||
             (a.parentSubProcessId && removedNodeIds.has(a.parentSubProcessId))
         )
         .map((a) => a.id)
     );
     const isRemovedRef = (id: string) =>
-      id === selectedElementId || removedNodeIds.has(id) || removedAnnIds.has(id);
+      targets.has(id) || removedNodeIds.has(id) || removedAnnIds.has(id);
 
     onChangeProcess({
       ...process,
       nodes: process.nodes.filter((n) => !removedNodeIds.has(n.id)),
       edges: process.edges.filter(
         (e) =>
-          e.id !== selectedElementId &&
+          !targets.has(e.id) &&
           !removedNodeIds.has(e.sourceId) &&
           !removedNodeIds.has(e.targetId)
       ),
@@ -1543,10 +1626,10 @@ export function BpmnWorkbench({
         (a) => !isRemovedRef(a.id) && !isRemovedRef(a.sourceId) && !isRemovedRef(a.targetId)
       ),
       pools: (process.pools || [])
-        .filter((p) => p.id !== selectedElementId)
+        .filter((p) => !targets.has(p.id))
         .map((p) => ({
           ...p,
-          lanes: p.lanes.filter((l) => l.id !== selectedElementId),
+          lanes: p.lanes.filter((l) => !targets.has(l.id)),
         })),
       textAnnotations: (process.textAnnotations || []).filter(
         (a) => !removedAnnIds.has(a.id)
@@ -1555,8 +1638,31 @@ export function BpmnWorkbench({
     if (activeSubProcessId && removedNodeIds.has(activeSubProcessId)) {
       onChangeActiveSubProcessId?.(null);
     }
+    setSelectedIds([]);
     onSelectElement(null);
   };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+      const el = document.activeElement as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          el.tagName === 'SELECT' ||
+          el.isContentEditable)
+      ) {
+        return;
+      }
+      if (selectedIds.length > 0 || selectedElementId) {
+        e.preventDefault();
+        deleteSelected();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const collectProcessElementIds = (excludeId?: string): string[] => {
     const ids: string[] = [];
@@ -1576,7 +1682,7 @@ export function BpmnWorkbench({
     return ids;
   };
 
-  const handleNodeClick = (node: BpmnNode) => {
+  const handleNodeClick = (node: BpmnNode, e?: React.MouseEvent) => {
     if (isConnectMode) {
       if (!connectSourceId) {
         setConnectSourceId(node.id);
@@ -1630,10 +1736,10 @@ export function BpmnWorkbench({
       }
       return;
     }
-    onSelectElement(node.id);
+    applyElementClickSelection(node.id, e);
   };
 
-  const handleTextAnnotationClick = (ann: BpmnTextAnnotation) => {
+  const handleTextAnnotationClick = (ann: BpmnTextAnnotation, e?: React.MouseEvent) => {
     if (isConnectMode) {
       if (!connectSourceId) {
         setConnectSourceId(ann.id);
@@ -1662,7 +1768,7 @@ export function BpmnWorkbench({
       }
       return;
     }
-    onSelectElement(ann.id);
+    applyElementClickSelection(ann.id, e);
   };
 
   const updatePool = (poolId: string, updater: (p: BpmnPool) => BpmnPool) => {
@@ -1736,103 +1842,172 @@ export function BpmnWorkbench({
   const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!svgRef.current) return;
 
-    if (resizingPool) {
+    if (marquee) {
+      const rect = svgRef.current.getBoundingClientRect();
+      const curX = e.clientX - rect.left;
+      const curY = e.clientY - rect.top;
+      if (Math.abs(curX - marquee.startX) > 4 || Math.abs(curY - marquee.startY) > 4) {
+        didDragRef.current = true;
+      }
+      setMarquee({ ...marquee, curX, curY });
+      return;
+    }
+
+    if (resizingBox) {
       didDragRef.current = true;
       const rect = svgRef.current.getBoundingClientRect();
       const mouseX = e.clientX - rect.left;
       const mouseY = e.clientY - rect.top;
-      const dx = mouseX - resizingPool.startMouseX;
-      const dy = mouseY - resizingPool.startMouseY;
-      const minW = 260;
-      const minH = 140;
+      const dx = mouseX - resizingBox.startMouseX;
+      const dy = mouseY - resizingBox.startMouseY;
 
-      let nextX = resizingPool.origX;
-      let nextY = resizingPool.origY;
-      let nextW = resizingPool.origW;
-      let nextH = resizingPool.origH;
-      const h = resizingPool.handle;
+      const targetNode =
+        resizingBox.targetKind === 'node'
+          ? process.nodes.find((n) => n.id === resizingBox.id)
+          : undefined;
+      const minW =
+        resizingBox.targetKind === 'pool'
+          ? 260
+          : resizingBox.targetKind === 'textAnnotation'
+          ? 90
+          : targetNode?.type === 'subProcess'
+          ? 140
+          : 100;
+      const minH =
+        resizingBox.targetKind === 'pool'
+          ? 140
+          : resizingBox.targetKind === 'textAnnotation'
+          ? 40
+          : targetNode?.type === 'subProcess'
+          ? 80
+          : 56;
+
+      let nextX = resizingBox.origX;
+      let nextY = resizingBox.origY;
+      let nextW = resizingBox.origW;
+      let nextH = resizingBox.origH;
+      const h = resizingBox.handle;
 
       if (h.includes('e')) {
-        nextW = Math.max(minW, Math.round(resizingPool.origW + dx));
+        nextW = Math.max(minW, Math.round(resizingBox.origW + dx));
       }
       if (h.includes('s')) {
-        nextH = Math.max(minH, Math.round(resizingPool.origH + dy));
+        nextH = Math.max(minH, Math.round(resizingBox.origH + dy));
       }
       if (h.includes('w')) {
-        const clampedDx = Math.min(dx, resizingPool.origW - minW);
-        nextX = Math.max(20, Math.round(resizingPool.origX + clampedDx));
-        nextW = Math.max(minW, Math.round(resizingPool.origX + resizingPool.origW - nextX));
+        const clampedDx = Math.min(dx, resizingBox.origW - minW);
+        nextX = Math.max(20, Math.round(resizingBox.origX + clampedDx));
+        nextW = Math.max(minW, Math.round(resizingBox.origX + resizingBox.origW - nextX));
       }
       if (h.includes('n')) {
-        const clampedDy = Math.min(dy, resizingPool.origH - minH);
-        nextY = Math.max(20, Math.round(resizingPool.origY + clampedDy));
-        nextH = Math.max(minH, Math.round(resizingPool.origY + resizingPool.origH - nextY));
+        const clampedDy = Math.min(dy, resizingBox.origH - minH);
+        nextY = Math.max(20, Math.round(resizingBox.origY + clampedDy));
+        nextH = Math.max(minH, Math.round(resizingBox.origY + resizingBox.origH - nextY));
       }
 
-      updatePool(resizingPool.poolId, (pool) => {
-        const isVert = pool.isHorizontal === false;
-        const oldW = Math.max(1, pool.width);
-        const oldH = Math.max(1, pool.height);
-        const nextLanes = pool.lanes.map((lane, idx) => {
-          if (isVert) {
-            const innerOrigW = Math.max(1, oldW);
-            const relX = (lane.x - pool.x) / innerOrigW;
-            const relW = lane.width / innerOrigW;
-            const lx = Math.round(nextX + relX * nextW);
-            const lw =
+      if (resizingBox.targetKind === 'pool') {
+        updatePool(resizingBox.id, (pool) => {
+          const isVert = pool.isHorizontal === false;
+          const oldW = Math.max(1, pool.width);
+          const oldH = Math.max(1, pool.height);
+          const nextLanes = pool.lanes.map((lane, idx) => {
+            if (isVert) {
+              const innerOrigW = Math.max(1, oldW);
+              const relX = (lane.x - pool.x) / innerOrigW;
+              const relW = lane.width / innerOrigW;
+              const lx = Math.round(nextX + relX * nextW);
+              const lw =
+                idx === pool.lanes.length - 1
+                  ? nextX + nextW - lx
+                  : Math.max(50, Math.round(relW * nextW));
+              return {
+                ...lane,
+                x: lx,
+                y: nextY + 30,
+                width: lw,
+                height: Math.max(40, nextH - 30),
+              };
+            }
+            const innerOrigH = Math.max(1, oldH);
+            const relY = (lane.y - pool.y) / innerOrigH;
+            const relH = lane.height / innerOrigH;
+            const ly = Math.round(nextY + relY * nextH);
+            const lh =
               idx === pool.lanes.length - 1
-                ? nextX + nextW - lx
-                : Math.max(50, Math.round(relW * nextW));
+                ? nextY + nextH - ly
+                : Math.max(40, Math.round(relH * nextH));
             return {
               ...lane,
-              x: lx,
-              y: nextY + 30,
-              width: lw,
-              height: Math.max(40, nextH - 30),
+              x: nextX + 32,
+              y: ly,
+              width: Math.max(80, nextW - 32),
+              height: lh,
             };
-          }
-          const innerOrigH = Math.max(1, oldH);
-          const relY = (lane.y - pool.y) / innerOrigH;
-          const relH = lane.height / innerOrigH;
-          const ly = Math.round(nextY + relY * nextH);
-          const lh =
-            idx === pool.lanes.length - 1
-              ? nextY + nextH - ly
-              : Math.max(40, Math.round(relH * nextH));
+          });
           return {
-            ...lane,
-            x: nextX + 32,
-            y: ly,
-            width: Math.max(80, nextW - 32),
-            height: lh,
+            ...pool,
+            x: nextX,
+            y: nextY,
+            width: nextW,
+            height: nextH,
+            lanes: nextLanes,
           };
         });
-        return {
-          ...pool,
-          x: nextX,
-          y: nextY,
-          width: nextW,
-          height: nextH,
-          lanes: nextLanes,
-        };
-      });
+      } else if (resizingBox.targetKind === 'node') {
+        onChangeProcess({
+          ...process,
+          nodes: process.nodes.map((n) =>
+            n.id === resizingBox.id
+              ? { ...n, x: nextX, y: nextY, width: nextW, height: nextH }
+              : n
+          ),
+          edges: process.edges.map((edge) =>
+            edge.sourceId === resizingBox.id || edge.targetId === resizingBox.id
+              ? { ...edge, waypoints: undefined }
+              : edge
+          ),
+          associations: process.associations?.map((assoc) =>
+            assoc.sourceId === resizingBox.id || assoc.targetId === resizingBox.id
+              ? { ...assoc, waypoints: undefined }
+              : assoc
+          ),
+        });
+      } else if (resizingBox.targetKind === 'textAnnotation') {
+        onChangeProcess({
+          ...process,
+          textAnnotations: (process.textAnnotations || []).map((a) =>
+            a.id === resizingBox.id
+              ? { ...a, x: nextX, y: nextY, width: nextW, height: nextH }
+              : a
+          ),
+          associations: process.associations?.map((assoc) =>
+            assoc.sourceId === resizingBox.id || assoc.targetId === resizingBox.id
+              ? { ...assoc, waypoints: undefined }
+              : assoc
+          ),
+        });
+      }
       return;
     }
 
     if (draggingPool) {
       didDragRef.current = true;
       const rect = svgRef.current.getBoundingClientRect();
-      const x = Math.max(20, Math.round(e.clientX - rect.left - draggingPool.offsetX));
-      const y = Math.max(20, Math.round(e.clientY - rect.top - draggingPool.offsetY));
       const movedPool = (process.pools || []).find((p) => p.id === draggingPool.poolId);
       if (!movedPool) return;
-      const dx = x - movedPool.x;
-      const dy = y - movedPool.y;
+      const snapped = snapCenterToGrid(
+        e.clientX - rect.left - draggingPool.offsetX,
+        e.clientY - rect.top - draggingPool.offsetY,
+        movedPool.width,
+        movedPool.height
+      );
+      const dx = snapped.x - movedPool.x;
+      const dy = snapped.y - movedPool.y;
       if (dx === 0 && dy === 0) return;
       updatePool(draggingPool.poolId, (pool) => ({
         ...pool,
-        x,
-        y,
+        x: snapped.x,
+        y: snapped.y,
         lanes: pool.lanes.map((lane) => ({
           ...lane,
           x: lane.x + dx,
@@ -1872,16 +2047,45 @@ export function BpmnWorkbench({
       didDragRef.current = true;
       const rect = svgRef.current.getBoundingClientRect();
       if (draggingAnnotation.kind === 'textAnnotation') {
-        const x = Math.max(12, Math.round(e.clientX - rect.left - draggingAnnotation.offsetX));
-        const y = Math.max(12, Math.round(e.clientY - rect.top - draggingAnnotation.offsetY));
+        const snapped = snapCenterToGrid(
+          e.clientX - rect.left - draggingAnnotation.offsetX,
+          e.clientY - rect.top - draggingAnnotation.offsetY,
+          draggingAnnotation.w,
+          draggingAnnotation.h,
+          BPMN_GRID,
+          12
+        );
+        const dx = snapped.x - draggingAnnotation.baseX;
+        const dy = snapped.y - draggingAnnotation.baseY;
+        const movedNodeIds = new Set(Object.keys(draggingAnnotation.groupNodeStart));
+        const movedAnnIds = new Set(Object.keys(draggingAnnotation.groupAnnStart));
         onChangeProcess({
           ...process,
-          textAnnotations: (process.textAnnotations || []).map((a) =>
-            a.id === draggingAnnotation.id ? { ...a, x, y } : a
-          ),
+          nodes:
+            movedNodeIds.size > 0
+              ? process.nodes.map((n) => {
+                  const st = draggingAnnotation.groupNodeStart[n.id];
+                  return st ? { ...n, x: Math.max(20, st.x + dx), y: Math.max(20, st.y + dy) } : n;
+                })
+              : process.nodes,
+          textAnnotations: (process.textAnnotations || []).map((a) => {
+            const st = draggingAnnotation.groupAnnStart[a.id];
+            if (st) return { ...a, x: Math.max(12, st.x + dx), y: Math.max(12, st.y + dy) };
+            return a.id === draggingAnnotation.id ? { ...a, x: snapped.x, y: snapped.y } : a;
+          }),
+          edges:
+            movedNodeIds.size > 0
+              ? process.edges.map((edge) =>
+                  movedNodeIds.has(edge.sourceId) || movedNodeIds.has(edge.targetId)
+                    ? { ...edge, waypoints: undefined }
+                    : edge
+                )
+              : process.edges,
           associations: process.associations?.map((assoc) =>
-            assoc.sourceId === draggingAnnotation.id ||
-            assoc.targetId === draggingAnnotation.id
+            movedAnnIds.has(assoc.sourceId) ||
+            movedAnnIds.has(assoc.targetId) ||
+            movedNodeIds.has(assoc.sourceId) ||
+            movedNodeIds.has(assoc.targetId)
               ? { ...assoc, waypoints: undefined }
               : assoc
           ),
@@ -1910,36 +2114,56 @@ export function BpmnWorkbench({
     if (!dragging) return;
     didDragRef.current = true;
     const rect = svgRef.current.getBoundingClientRect();
-    const x = Math.max(20, e.clientX - rect.left - dragging.offsetX);
-    const y = Math.max(20, e.clientY - rect.top - dragging.offsetY);
-    const movedNode = process.nodes.find((n) => n.id === dragging.nodeId);
-    if (!movedNode) return;
-    const dx = x - movedNode.x;
-    const dy = y - movedNode.y;
+    const rawX = e.clientX - rect.left - dragging.offsetX;
+    const rawY = e.clientY - rect.top - dragging.offsetY;
+    const snapped = snapCenterToGrid(rawX, rawY, dragging.w, dragging.h);
+    const dx = snapped.x - dragging.baseX;
+    const dy = snapped.y - dragging.baseY;
 
-    const attachedBoundaryIds = new Set(
-      process.nodes
-        .filter((n) => n.attachedToNodeId === movedNode.id)
-        .map((n) => n.id)
-    );
+    const movedNodeIds = new Set(Object.keys(dragging.groupNodeStart));
+    const movedAnnIds = new Set(Object.keys(dragging.groupAnnStart));
 
     onChangeProcess({
       ...process,
       nodes: process.nodes.map((n) => {
-        if (n.id === movedNode.id) return { ...n, x, y };
-        if (attachedBoundaryIds.has(n.id)) return { ...n, x: n.x + dx, y: n.y + dy };
-        return n;
+        const st = dragging.groupNodeStart[n.id];
+        if (!st) return n;
+        return { ...n, x: Math.max(20, st.x + dx), y: Math.max(20, st.y + dy) };
       }),
+      textAnnotations:
+        movedAnnIds.size > 0
+          ? (process.textAnnotations || []).map((a) => {
+              const st = dragging.groupAnnStart[a.id];
+              if (!st) return a;
+              return { ...a, x: Math.max(12, st.x + dx), y: Math.max(12, st.y + dy) };
+            })
+          : process.textAnnotations,
+      pools:
+        Object.keys(dragging.groupPoolStart).length > 0
+          ? (process.pools || []).map((p) => {
+              const st = dragging.groupPoolStart[p.id];
+              if (!st) return p;
+              return {
+                ...p,
+                x: Math.max(20, st.x + dx),
+                y: Math.max(20, st.y + dy),
+                lanes: p.lanes.map((l) => {
+                  const lst = st.lanes[l.id];
+                  return lst ? { ...l, x: Math.max(20, lst.x + dx), y: Math.max(20, lst.y + dy) } : l;
+                }),
+              };
+            })
+          : process.pools,
       edges: process.edges.map((edge) =>
-        edge.sourceId === movedNode.id ||
-        edge.targetId === movedNode.id ||
-        attachedBoundaryIds.has(edge.sourceId) ||
-        attachedBoundaryIds.has(edge.targetId)
+        movedNodeIds.has(edge.sourceId) || movedNodeIds.has(edge.targetId)
           ? { ...edge, waypoints: undefined }
           : edge
       ),
       associations: process.associations?.map((assoc) =>
-        assoc.sourceId === movedNode.id || assoc.targetId === movedNode.id
+        movedNodeIds.has(assoc.sourceId) ||
+        movedNodeIds.has(assoc.targetId) ||
+        movedAnnIds.has(assoc.sourceId) ||
+        movedAnnIds.has(assoc.targetId)
           ? { ...assoc, waypoints: undefined }
           : assoc
       ),
@@ -1947,6 +2171,34 @@ export function BpmnWorkbench({
   };
 
   const handleSvgMouseUpOrLeave = () => {
+    if (marquee) {
+      const mx1 = Math.min(marquee.startX, marquee.curX);
+      const my1 = Math.min(marquee.startY, marquee.curY);
+      const mx2 = Math.max(marquee.startX, marquee.curX);
+      const my2 = Math.max(marquee.startY, marquee.curY);
+      if (mx2 - mx1 > 6 || my2 - my1 > 6) {
+        const hits: string[] = [];
+        for (const n of visibleNodes) {
+          const b = getNodeBox(n);
+          if (n.x <= mx2 && n.x + b.w >= mx1 && n.y <= my2 && n.y + b.h >= my1) {
+            hits.push(n.id);
+          }
+        }
+        for (const a of visibleTextAnnotations) {
+          if (a.x <= mx2 && a.x + a.width >= mx1 && a.y <= my2 && a.y + a.height >= my1) {
+            hits.push(a.id);
+          }
+        }
+        for (const p of visiblePools) {
+          if (p.x <= mx2 && p.x + p.width >= mx1 && p.y <= my2 && p.y + p.height >= my1) {
+            hits.push(p.id);
+          }
+        }
+        setSelectedIds(hits);
+        onSelectElement(hits[0] || null);
+      }
+      setMarquee(null);
+    }
     if (draggingEdgeSeg) {
       const draggedId = draggingEdgeSeg.edgeId;
       const targetEdge = process.edges.find((ed) => ed.id === draggedId);
@@ -1970,8 +2222,8 @@ export function BpmnWorkbench({
     if (draggingAnnotation) {
       setDraggingAnnotation(null);
     }
-    if (resizingPool) {
-      setResizingPool(null);
+    if (resizingBox) {
+      setResizingBox(null);
     }
   };
 
@@ -2518,8 +2770,14 @@ export function BpmnWorkbench({
                       : 'cursor-ew-resize'
                     : ''
                 }`}
-                onMouseDown={() => {
+                onMouseDown={(e) => {
                   didDragRef.current = false;
+                  if (e.target === svgRef.current && !isConnectMode) {
+                    const rect = svgRef.current.getBoundingClientRect();
+                    const sx = e.clientX - rect.left;
+                    const sy = e.clientY - rect.top;
+                    setMarquee({ startX: sx, startY: sy, curX: sx, curY: sy });
+                  }
                 }}
                 onMouseMove={handleSvgMouseMove}
                 onMouseUp={handleSvgMouseUpOrLeave}
@@ -2603,7 +2861,8 @@ export function BpmnWorkbench({
                 {/* Layer 1: Pools & Lanes */}
                 {visiblePools.map((pool) => {
                   const poolVertical = pool.isHorizontal === false;
-                  const isPoolSel = selectedElementId === pool.id;
+                  const isPoolSel =
+                    selectedElementId === pool.id || selectedIds.includes(pool.id);
                   const poolColor = getObjectColorPreset(pool.backgroundColor);
                   const startPoolDrag = (e: React.MouseEvent) => {
                     if (isConnectMode) return;
@@ -2644,7 +2903,7 @@ export function BpmnWorkbench({
                         onMouseDown={startPoolDrag}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onSelectElement(pool.id);
+                          applyElementClickSelection(pool.id, e);
                         }}
                         className="cursor-move"
                       />
@@ -2653,7 +2912,7 @@ export function BpmnWorkbench({
                           onMouseDown={startPoolDrag}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onSelectElement(pool.id);
+                            applyElementClickSelection(pool.id, e);
                           }}
                           className="cursor-move"
                         >
@@ -2687,7 +2946,7 @@ export function BpmnWorkbench({
                           onMouseDown={startPoolDrag}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onSelectElement(pool.id);
+                            applyElementClickSelection(pool.id, e);
                           }}
                           className="cursor-move"
                         >
@@ -2822,6 +3081,7 @@ export function BpmnWorkbench({
                       })}
 
                       {isPoolSel &&
+                        selectedIds.length <= 1 &&
                         resizeHandles.map((rh) => (
                           <rect
                             key={rh.handle}
@@ -2839,8 +3099,9 @@ export function BpmnWorkbench({
                               e.stopPropagation();
                               const rect = svgRef.current?.getBoundingClientRect();
                               if (!rect) return;
-                              setResizingPool({
-                                poolId: pool.id,
+                              setResizingBox({
+                                targetKind: 'pool',
+                                id: pool.id,
                                 handle: rh.handle,
                                 startMouseX: e.clientX - rect.left,
                                 startMouseY: e.clientY - rect.top,
@@ -2861,7 +3122,14 @@ export function BpmnWorkbench({
                   .filter((n) => n.type === 'subProcess')
                   .map((node) => {
                     const box = getNodeBox(node);
-                    const isSel = selectedElementId === node.id || connectSourceId === node.id;
+                    const isSel =
+                      selectedElementId === node.id ||
+                      selectedIds.includes(node.id) ||
+                      connectSourceId === node.id;
+                    const showResize =
+                      selectedElementId === node.id &&
+                      selectedIds.length <= 1 &&
+                      !isConnectMode;
                     const nodeDiags = diagnosticsByTarget.get(node.id) || [];
                     const hasErr = nodeDiags.some((d) => d.severity === 'error');
                     const hasWarn = !hasErr && nodeDiags.some((d) => d.severity === 'warning');
@@ -2872,7 +3140,7 @@ export function BpmnWorkbench({
                       : hasWarn
                       ? '#d97706'
                       : '#334155';
-                    const isCollapsed = node.isExpanded === false || box.h <= 100;
+                    const isCollapsed = node.isExpanded === false;
                     const lineHeight = 13;
                     const titleCx = box.w / 2;
                     let titleLines: string[];
@@ -2908,13 +3176,29 @@ export function BpmnWorkbench({
                       titleStartY = 22;
                     }
 
+                    const subResizeHandles: {
+                      handle: PoolResizeHandle;
+                      cx: number;
+                      cy: number;
+                      cursor: string;
+                    }[] = [
+                      { handle: 'nw', cx: 0, cy: 0, cursor: 'cursor-nwse-resize' },
+                      { handle: 'n', cx: box.w / 2, cy: 0, cursor: 'cursor-ns-resize' },
+                      { handle: 'ne', cx: box.w, cy: 0, cursor: 'cursor-nesw-resize' },
+                      { handle: 'e', cx: box.w, cy: box.h / 2, cursor: 'cursor-ew-resize' },
+                      { handle: 'se', cx: box.w, cy: box.h, cursor: 'cursor-nwse-resize' },
+                      { handle: 's', cx: box.w / 2, cy: box.h, cursor: 'cursor-ns-resize' },
+                      { handle: 'sw', cx: 0, cy: box.h, cursor: 'cursor-nesw-resize' },
+                      { handle: 'w', cx: 0, cy: box.h / 2, cursor: 'cursor-ew-resize' },
+                    ];
+
                     return (
                       <g
                         key={node.id}
                         transform={`translate(${node.x}, ${node.y})`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleNodeClick(node);
+                          handleNodeClick(node, e);
                         }}
                         onDoubleClick={(e) => {
                           e.stopPropagation();
@@ -2924,10 +3208,46 @@ export function BpmnWorkbench({
                           if (isConnectMode) return;
                           const rect = svgRef.current?.getBoundingClientRect();
                           if (!rect) return;
+                          const groupIds = new Set<string>(
+                            selectedIds.includes(node.id) && selectedIds.length > 1
+                              ? selectedIds
+                              : [node.id]
+                          );
+                          for (const n of process.nodes) {
+                            if (n.attachedToNodeId && groupIds.has(n.attachedToNodeId)) {
+                              groupIds.add(n.id);
+                            }
+                          }
+                          const groupNodeStart: Record<string, { x: number; y: number }> = {};
+                          for (const n of process.nodes) {
+                            if (groupIds.has(n.id)) groupNodeStart[n.id] = { x: n.x, y: n.y };
+                          }
+                          const groupAnnStart: Record<string, { x: number; y: number }> = {};
+                          for (const a of process.textAnnotations || []) {
+                            if (groupIds.has(a.id)) groupAnnStart[a.id] = { x: a.x, y: a.y };
+                          }
+                          const groupPoolStart: Record<
+                            string,
+                            { x: number; y: number; lanes: Record<string, { x: number; y: number }> }
+                          > = {};
+                          for (const p of process.pools || []) {
+                            if (groupIds.has(p.id)) {
+                              const lanes: Record<string, { x: number; y: number }> = {};
+                              for (const l of p.lanes) lanes[l.id] = { x: l.x, y: l.y };
+                              groupPoolStart[p.id] = { x: p.x, y: p.y, lanes };
+                            }
+                          }
                           setDragging({
                             nodeId: node.id,
                             offsetX: e.clientX - rect.left - node.x,
                             offsetY: e.clientY - rect.top - node.y,
+                            baseX: node.x,
+                            baseY: node.y,
+                            w: box.w,
+                            h: box.h,
+                            groupNodeStart,
+                            groupAnnStart,
+                            groupPoolStart,
                           });
                         }}
                         className="cursor-pointer"
@@ -2957,13 +3277,24 @@ export function BpmnWorkbench({
                             </tspan>
                           ))}
                         </text>
-                        {isCollapsed && (
-                          <g transform={`translate(${box.w / 2 - 7}, ${box.h - 17})`}>
-                            <rect x={0} y={0} width={14} height={14} rx={2} fill="none" stroke="#475569" strokeWidth={1.2} />
+                        <g
+                          transform={`translate(${box.w / 2 - 7}, ${box.h - 17})`}
+                          className="cursor-pointer"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            updateNode(node.id, (n) => ({
+                              ...n,
+                              isExpanded: n.isExpanded === false,
+                            }));
+                          }}
+                        >
+                          <rect x={0} y={0} width={14} height={14} rx={2} fill="#ffffff" stroke="#475569" strokeWidth={1.2} />
+                          {isCollapsed && (
                             <line x1={7} y1={3} x2={7} y2={11} stroke="#475569" strokeWidth={1.2} />
-                            <line x1={3} y1={7} x2={11} y2={7} stroke="#475569" strokeWidth={1.2} />
-                          </g>
-                        )}
+                          )}
+                          <line x1={3} y1={7} x2={11} y2={7} stroke="#475569" strokeWidth={1.2} />
+                        </g>
                         {(hasErr || hasWarn) && (
                           <g transform={`translate(${box.w - 8}, -6)`}>
                             <circle cx={8} cy={8} r={8} fill={hasErr ? '#dc2626' : '#d97706'} />
@@ -2977,6 +3308,38 @@ export function BpmnWorkbench({
                             </text>
                           </g>
                         )}
+                        {showResize &&
+                          subResizeHandles.map((rh) => (
+                            <rect
+                              key={rh.handle}
+                              x={rh.cx - 4}
+                              y={rh.cy - 4}
+                              width={8}
+                              height={8}
+                              rx={1.5}
+                              fill="#ffffff"
+                              stroke="#2563eb"
+                              strokeWidth={1.6}
+                              className={rh.cursor}
+                              onClick={(e) => e.stopPropagation()}
+                              onMouseDown={(e) => {
+                                e.stopPropagation();
+                                const rect = svgRef.current?.getBoundingClientRect();
+                                if (!rect) return;
+                                setResizingBox({
+                                  targetKind: 'node',
+                                  id: node.id,
+                                  handle: rh.handle,
+                                  startMouseX: e.clientX - rect.left,
+                                  startMouseY: e.clientY - rect.top,
+                                  origX: node.x,
+                                  origY: node.y,
+                                  origW: box.w,
+                                  origH: box.h,
+                                });
+                              }}
+                            />
+                          ))}
                       </g>
                     );
                   })}
@@ -3132,7 +3495,15 @@ export function BpmnWorkbench({
                   })
                   .map((node) => {
                     const box = getNodeBox(node);
-                    const isSel = selectedElementId === node.id || connectSourceId === node.id;
+                    const isSel =
+                      selectedElementId === node.id ||
+                      selectedIds.includes(node.id) ||
+                      connectSourceId === node.id;
+                    const showResize =
+                      selectedElementId === node.id &&
+                      selectedIds.length <= 1 &&
+                      isResizableNodeType(node.type) &&
+                      !isConnectMode;
                     const nodeDiags = diagnosticsByTarget.get(node.id) || [];
                     const hasErr = nodeDiags.some((d) => d.severity === 'error');
                     const hasWarn = !hasErr && nodeDiags.some((d) => d.severity === 'warning');
@@ -3168,16 +3539,52 @@ export function BpmnWorkbench({
                         transform={`translate(${node.x}, ${node.y})`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleNodeClick(node);
+                          handleNodeClick(node, e);
                         }}
                         onMouseDown={(e) => {
                           if (isConnectMode) return;
                           const rect = svgRef.current?.getBoundingClientRect();
                           if (!rect) return;
+                          const groupIds = new Set<string>(
+                            selectedIds.includes(node.id) && selectedIds.length > 1
+                              ? selectedIds
+                              : [node.id]
+                          );
+                          for (const n of process.nodes) {
+                            if (n.attachedToNodeId && groupIds.has(n.attachedToNodeId)) {
+                              groupIds.add(n.id);
+                            }
+                          }
+                          const groupNodeStart: Record<string, { x: number; y: number }> = {};
+                          for (const n of process.nodes) {
+                            if (groupIds.has(n.id)) groupNodeStart[n.id] = { x: n.x, y: n.y };
+                          }
+                          const groupAnnStart: Record<string, { x: number; y: number }> = {};
+                          for (const a of process.textAnnotations || []) {
+                            if (groupIds.has(a.id)) groupAnnStart[a.id] = { x: a.x, y: a.y };
+                          }
+                          const groupPoolStart: Record<
+                            string,
+                            { x: number; y: number; lanes: Record<string, { x: number; y: number }> }
+                          > = {};
+                          for (const p of process.pools || []) {
+                            if (groupIds.has(p.id)) {
+                              const lanes: Record<string, { x: number; y: number }> = {};
+                              for (const l of p.lanes) lanes[l.id] = { x: l.x, y: l.y };
+                              groupPoolStart[p.id] = { x: p.x, y: p.y, lanes };
+                            }
+                          }
                           setDragging({
                             nodeId: node.id,
                             offsetX: e.clientX - rect.left - node.x,
                             offsetY: e.clientY - rect.top - node.y,
+                            baseX: node.x,
+                            baseY: node.y,
+                            w: box.w,
+                            h: box.h,
+                            groupNodeStart,
+                            groupAnnStart,
+                            groupPoolStart,
                           });
                         }}
                         className="cursor-pointer"
@@ -3772,6 +4179,54 @@ export function BpmnWorkbench({
                             </text>
                           </g>
                         )}
+                        {showResize &&
+                          (
+                            [
+                              { handle: 'nw', cx: 0, cy: 0, cursor: 'cursor-nwse-resize' },
+                              { handle: 'n', cx: box.w / 2, cy: 0, cursor: 'cursor-ns-resize' },
+                              { handle: 'ne', cx: box.w, cy: 0, cursor: 'cursor-nesw-resize' },
+                              { handle: 'e', cx: box.w, cy: box.h / 2, cursor: 'cursor-ew-resize' },
+                              { handle: 'se', cx: box.w, cy: box.h, cursor: 'cursor-nwse-resize' },
+                              { handle: 's', cx: box.w / 2, cy: box.h, cursor: 'cursor-ns-resize' },
+                              { handle: 'sw', cx: 0, cy: box.h, cursor: 'cursor-nesw-resize' },
+                              { handle: 'w', cx: 0, cy: box.h / 2, cursor: 'cursor-ew-resize' },
+                            ] as {
+                              handle: PoolResizeHandle;
+                              cx: number;
+                              cy: number;
+                              cursor: string;
+                            }[]
+                          ).map((rh) => (
+                            <rect
+                              key={rh.handle}
+                              x={rh.cx - 4}
+                              y={rh.cy - 4}
+                              width={8}
+                              height={8}
+                              rx={1.5}
+                              fill="#ffffff"
+                              stroke="#2563eb"
+                              strokeWidth={1.6}
+                              className={rh.cursor}
+                              onClick={(e) => e.stopPropagation()}
+                              onMouseDown={(e) => {
+                                e.stopPropagation();
+                                const rect = svgRef.current?.getBoundingClientRect();
+                                if (!rect) return;
+                                setResizingBox({
+                                  targetKind: 'node',
+                                  id: node.id,
+                                  handle: rh.handle,
+                                  startMouseX: e.clientX - rect.left,
+                                  startMouseY: e.clientY - rect.top,
+                                  origX: node.x,
+                                  origY: node.y,
+                                  origW: box.w,
+                                  origH: box.h,
+                                });
+                              }}
+                            />
+                          ))}
                       </g>
                     );
                   })}
@@ -4019,7 +4474,14 @@ export function BpmnWorkbench({
 
                 {/* Standalone XML Text Annotations */}
                 {visibleTextAnnotations.map((ann) => {
-                  const isSel = selectedElementId === ann.id || connectSourceId === ann.id;
+                  const isSel =
+                    selectedElementId === ann.id ||
+                    selectedIds.includes(ann.id) ||
+                    connectSourceId === ann.id;
+                  const showResize =
+                    selectedElementId === ann.id &&
+                    selectedIds.length <= 1 &&
+                    !isConnectMode;
                   const annColor = getObjectColorPreset(ann.backgroundColor, '#fffbeb');
                   const maxLines = Math.max(1, Math.floor((ann.height - 12) / 13));
                   const annLines = wrapSvgTextLines(
@@ -4036,16 +4498,35 @@ export function BpmnWorkbench({
                         if (isConnectMode) return;
                         const rect = svgRef.current?.getBoundingClientRect();
                         if (!rect) return;
+                        const groupIds = new Set<string>(
+                          selectedIds.includes(ann.id) && selectedIds.length > 1
+                            ? selectedIds
+                            : [ann.id]
+                        );
+                        const groupNodeStart: Record<string, { x: number; y: number }> = {};
+                        for (const n of process.nodes) {
+                          if (groupIds.has(n.id)) groupNodeStart[n.id] = { x: n.x, y: n.y };
+                        }
+                        const groupAnnStart: Record<string, { x: number; y: number }> = {};
+                        for (const a of process.textAnnotations || []) {
+                          if (groupIds.has(a.id)) groupAnnStart[a.id] = { x: a.x, y: a.y };
+                        }
                         setDraggingAnnotation({
                           kind: 'textAnnotation',
                           id: ann.id,
                           offsetX: e.clientX - rect.left - ann.x,
                           offsetY: e.clientY - rect.top - ann.y,
+                          w: ann.width,
+                          h: ann.height,
+                          baseX: ann.x,
+                          baseY: ann.y,
+                          groupNodeStart,
+                          groupAnnStart,
                         });
                       }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleTextAnnotationClick(ann);
+                        handleTextAnnotationClick(ann, e);
                       }}
                       className={isConnectMode ? 'cursor-crosshair' : 'cursor-move'}
                     >
@@ -4076,6 +4557,54 @@ export function BpmnWorkbench({
                           </tspan>
                         ))}
                       </text>
+                      {showResize &&
+                        (
+                          [
+                            { handle: 'nw', cx: 0, cy: 0, cursor: 'cursor-nwse-resize' },
+                            { handle: 'n', cx: ann.width / 2, cy: 0, cursor: 'cursor-ns-resize' },
+                            { handle: 'ne', cx: ann.width, cy: 0, cursor: 'cursor-nesw-resize' },
+                            { handle: 'e', cx: ann.width, cy: ann.height / 2, cursor: 'cursor-ew-resize' },
+                            { handle: 'se', cx: ann.width, cy: ann.height, cursor: 'cursor-nwse-resize' },
+                            { handle: 's', cx: ann.width / 2, cy: ann.height, cursor: 'cursor-ns-resize' },
+                            { handle: 'sw', cx: 0, cy: ann.height, cursor: 'cursor-nesw-resize' },
+                            { handle: 'w', cx: 0, cy: ann.height / 2, cursor: 'cursor-ew-resize' },
+                          ] as {
+                            handle: PoolResizeHandle;
+                            cx: number;
+                            cy: number;
+                            cursor: string;
+                          }[]
+                        ).map((rh) => (
+                          <rect
+                            key={rh.handle}
+                            x={rh.cx - 4}
+                            y={rh.cy - 4}
+                            width={8}
+                            height={8}
+                            rx={1.5}
+                            fill="#ffffff"
+                            stroke="#2563eb"
+                            strokeWidth={1.6}
+                            className={rh.cursor}
+                            onClick={(e) => e.stopPropagation()}
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              const rect = svgRef.current?.getBoundingClientRect();
+                              if (!rect) return;
+                              setResizingBox({
+                                targetKind: 'textAnnotation',
+                                id: ann.id,
+                                handle: rh.handle,
+                                startMouseX: e.clientX - rect.left,
+                                startMouseY: e.clientY - rect.top,
+                                origX: ann.x,
+                                origY: ann.y,
+                                origW: ann.width,
+                                origH: ann.height,
+                              });
+                            }}
+                          />
+                        ))}
                     </g>
                   );
                 })}
@@ -4166,6 +4695,21 @@ export function BpmnWorkbench({
                       </g>
                     );
                   })}
+
+                {marquee && (
+                  <rect
+                    x={Math.min(marquee.startX, marquee.curX)}
+                    y={Math.min(marquee.startY, marquee.curY)}
+                    width={Math.abs(marquee.curX - marquee.startX)}
+                    height={Math.abs(marquee.curY - marquee.startY)}
+                    fill="#3b82f6"
+                    fillOpacity={0.1}
+                    stroke="#2563eb"
+                    strokeWidth={1.25}
+                    strokeDasharray="4 3"
+                    pointerEvents="none"
+                  />
+                )}
               </svg>
 
               {/* Floating Context Menu next to Selected Symbol */}
@@ -4176,6 +4720,10 @@ export function BpmnWorkbench({
                   const menuTop = Math.max(8, selectedNode.y);
                   const isConnectingFromHere =
                     isConnectMode && connectSourceId === selectedNode.id;
+                  const calledProc =
+                    selectedNode.type === 'callActivity'
+                      ? allProcesses.find((p) => p.processKey === selectedNode.calledElement)
+                      : undefined;
                   return (
                     <div
                       style={{ left: menuLeft, top: menuTop }}
@@ -4186,13 +4734,28 @@ export function BpmnWorkbench({
                         {selectedNode.type === 'subProcess' && onChangeActiveSubProcessId && (
                           <button
                             type="button"
-                            title="Open subprocess"
-                            aria-label="Open subprocess"
+                            title="Open sub-process drawing"
+                            aria-label="Open sub-process drawing"
                             onClick={() => onChangeActiveSubProcessId(selectedNode.id)}
-                            className="px-2 py-1 rounded text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            className="p-1.5 rounded text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors cursor-pointer"
                           >
                             <FolderOpen className="w-3.5 h-3.5" />
-                            <span>Open subprocess</span>
+                          </button>
+                        )}
+                        {selectedNode.type === 'callActivity' && onJumpToProcess && (
+                          <button
+                            type="button"
+                            disabled={!calledProc}
+                            title={
+                              calledProc
+                                ? `Open called process: ${calledProc.name}`
+                                : 'Link a called process first'
+                            }
+                            aria-label="Open called process"
+                            onClick={() => calledProc && onJumpToProcess(calledProc.id)}
+                            className="p-1.5 rounded text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
                           </button>
                         )}
                         <button
@@ -4479,14 +5042,30 @@ export function BpmnWorkbench({
             !selectedTextAnnotation &&
             (activeSubProcessNode ? (
               <div className="space-y-4">
-                <div>
-                  <p className="text-[11px] font-semibold text-blue-600">
-                    Sub-Process Properties
-                  </p>
-                  <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                    {activeSubProcessNode.name}
-                  </h3>
-                </div>
+                <EditablePanelTitle
+                  value={activeSubProcessNode.name}
+                  subtitle="Sub-Process Properties"
+                  placeholder="Unnamed Sub-Process"
+                  ariaLabel="Rename active sub-process"
+                  onChange={(nextName) => {
+                    const siblingIds = process.nodes
+                      .filter((n) => n.id !== activeSubProcessNode.id)
+                      .map((n) => n.elementId);
+                    updateNode(activeSubProcessNode.id, (n) => ({
+                      ...n,
+                      name: nextName,
+                      ...(!n.elementId.trim()
+                        ? {
+                            elementId: generatePrefixedId(
+                              getBpmnNodeIdPrefix('subProcess'),
+                              nextName,
+                              siblingIds
+                            ),
+                          }
+                        : {}),
+                    }));
+                  }}
+                />
                 {onChangeActiveSubProcessId && (
                   <button
                     type="button"
@@ -4507,22 +5086,6 @@ export function BpmnWorkbench({
                   diagnostics={diagnosticsByTarget.get(activeSubProcessNode.id) || []}
                   onFix={onFixDiagnostic}
                 />
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Sub-Process Name
-                  </label>
-                  <input
-                    type="text"
-                    value={activeSubProcessNode.name}
-                    onChange={(e) =>
-                      updateNode(activeSubProcessNode.id, (n) => ({
-                        ...n,
-                        name: e.target.value,
-                      }))
-                    }
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                  />
-                </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
                     BPMN Element ID
@@ -4604,6 +5167,72 @@ export function BpmnWorkbench({
                     </button>
                   </div>
                 </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Annotation
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={activeSubProcessNode.annotation || ''}
+                    onChange={(e) =>
+                      updateNode(activeSubProcessNode.id, (n) => ({
+                        ...n,
+                        annotation: e.target.value,
+                      }))
+                    }
+                    placeholder="Add workflow note for this sub-process..."
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={activeSubProcessNode.isExpanded !== false}
+                    onChange={(e) =>
+                      updateNode(activeSubProcessNode.id, (n) => ({
+                        ...n,
+                        isExpanded: e.target.checked,
+                      }))
+                    }
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Expanded container on parent diagram</span>
+                </label>
+                <div className="grid grid-cols-4 gap-1.5 pt-1">
+                  {(['x', 'y', 'width', 'height'] as const).map((coordKey) => {
+                    const box = getNodeBox(activeSubProcessNode);
+                    const val =
+                      coordKey === 'x'
+                        ? activeSubProcessNode.x
+                        : coordKey === 'y'
+                        ? activeSubProcessNode.y
+                        : coordKey === 'width'
+                        ? box.w
+                        : box.h;
+                    return (
+                      <div key={coordKey}>
+                        <label className="block text-[10px] font-medium text-slate-500 uppercase mb-0.5">
+                          {coordKey === 'width' ? 'W' : coordKey === 'height' ? 'H' : coordKey}
+                        </label>
+                        <input
+                          type="number"
+                          value={Math.round(val)}
+                          onChange={(e) => {
+                            const num = Number(e.target.value);
+                            if (!Number.isFinite(num)) return;
+                            updateNode(activeSubProcessNode.id, (n) => ({
+                              ...n,
+                              [coordKey]: coordKey === 'width' || coordKey === 'height'
+                                ? Math.max(40, Math.round(num))
+                                : Math.max(20, Math.round(num)),
+                            }));
+                          }}
+                          className="w-full px-1.5 py-1 text-[11px] font-mono border border-slate-200 rounded"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
                 <p className="text-xs text-slate-500 leading-relaxed">
                   Viewing separate drawing for sub-process ({visibleNodes.length}{' '}
                   {visibleNodes.length === 1 ? 'element' : 'elements'}). Select any inner step or sequence flow to configure its properties.
@@ -4611,53 +5240,26 @@ export function BpmnWorkbench({
               </div>
             ) : (
             <div className="space-y-4">
-              <div>
-                <p className="text-[11px] font-semibold text-slate-500">Process Properties</p>
-                <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                  {process.name}
-                </h3>
-              </div>
-              <div>
-                <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                  Process Name
-                </label>
-                <input
-                  type="text"
-                  value={process.name}
-                  onFocus={() => {
-                    if (!process.processKey.trim()) {
-                      autoIdSessionRef.current = `process:${process.id}`;
-                    }
-                  }}
-                  onChange={(e) => {
-                    const nextName = e.target.value;
-                    const shouldGen =
-                      autoIdSessionRef.current === `process:${process.id}` ||
-                      !process.processKey.trim();
-                    if (shouldGen) autoIdSessionRef.current = `process:${process.id}`;
+              <EditablePanelTitle
+                value={process.name}
+                subtitle="Process Properties"
+                placeholder="Unnamed Process"
+                ariaLabel="Rename process"
+                onChange={(nextName) => {
+                  const extraPatch = !process.processKey.trim()
+                    ? { processKey: generatePrefixedId('Process', nextName) }
+                    : undefined;
+                  if (onRenameLinkedProcess) {
+                    onRenameLinkedProcess(process.id, nextName, extraPatch);
+                  } else {
                     onChangeProcess({
                       ...process,
                       name: nextName,
-                      ...(shouldGen
-                        ? { processKey: generatePrefixedId('Process', nextName) }
-                        : {}),
+                      ...(extraPatch || {}),
                     });
-                  }}
-                  onBlur={() => {
-                    const wasAuto = autoIdSessionRef.current === `process:${process.id}`;
-                    autoIdSessionRef.current = null;
-                    if (!process.processKey.trim() && process.name.trim()) {
-                      onChangeProcess({
-                        ...process,
-                        processKey: generatePrefixedId('Process', process.name),
-                      });
-                    } else if (wasAuto && !process.name.trim()) {
-                      onChangeProcess({ ...process, processKey: '' });
-                    }
-                  }}
-                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                />
-              </div>
+                  }
+                }}
+              />
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
                   Process ID
@@ -4670,10 +5272,9 @@ export function BpmnWorkbench({
                       focusBaselineRef.current[`prockey:${process.id}`] =
                         process.processKey;
                     }}
-                    onChange={(e) => {
-                      autoIdSessionRef.current = null;
-                      onChangeProcess({ ...process, processKey: e.target.value });
-                    }}
+                    onChange={(e) =>
+                      onChangeProcess({ ...process, processKey: e.target.value })
+                    }
                     onBlur={() => {
                       const baseline =
                         focusBaselineRef.current[`prockey:${process.id}`];
@@ -4742,25 +5343,78 @@ export function BpmnWorkbench({
 
           {selectedNode && (
             <div className="space-y-4">
-              <div>
-                <div className="flex items-center gap-1.5">
-                  {selectedNode.type === 'businessRuleTask' && <DmnTableIcon size={13} />}
-                  {selectedNode.type === 'expressionTask' && <ExpressionBracesIcon size={13} />}
-                  <p
-                    className={`text-[11px] font-semibold ${
+              <div className="flex items-start gap-2">
+                <div className="min-w-0 flex-1">
+                  <EditablePanelTitle
+                    value={selectedNode.name}
+                    placeholder="Unnamed Element"
+                    subtitle={
                       selectedNode.type === 'expressionTask'
-                        ? 'text-violet-700'
-                        : 'text-blue-600'
-                    }`}
-                  >
-                    {selectedNode.type === 'expressionTask'
-                      ? 'Expression Task (FEEL)'
-                      : selectedNode.type}
-                  </p>
+                        ? 'Expression Task (FEEL)'
+                        : selectedNode.type === 'subProcess'
+                        ? 'Sub-Process'
+                        : selectedNode.type === 'callActivity'
+                        ? 'Call Activity'
+                        : selectedNode.type
+                    }
+                    ariaLabel="Rename BPMN element"
+                    rightSlot={
+                      selectedNode.type === 'businessRuleTask' ? (
+                        <DmnTableIcon size={14} />
+                      ) : selectedNode.type === 'expressionTask' ? (
+                        <ExpressionBracesIcon size={14} />
+                      ) : undefined
+                    }
+                    onChange={(nextName) => {
+                      const siblingIds = process.nodes
+                        .filter((n) => n.id !== selectedNode.id)
+                        .map((n) => n.elementId);
+                      const nextElId = !selectedNode.elementId.trim()
+                        ? generatePrefixedId(
+                            getBpmnNodeIdPrefix(selectedNode.type),
+                            nextName,
+                            siblingIds
+                          )
+                        : undefined;
+                      if (
+                        (selectedNode.type === 'businessRuleTask' ||
+                          selectedNode.type === 'expressionTask') &&
+                        selectedNode.decisionRef &&
+                        onRenameLinkedDecision
+                      ) {
+                        onRenameLinkedDecision(selectedNode.decisionRef, nextName);
+                        if (nextElId) {
+                          updateNode(selectedNode.id, (n) => ({
+                            ...n,
+                            name: nextName,
+                            elementId: nextElId,
+                          }));
+                        }
+                        return;
+                      }
+                      if (
+                        selectedNode.type === 'callActivity' &&
+                        selectedNode.calledElement &&
+                        onRenameLinkedProcess
+                      ) {
+                        onRenameLinkedProcess(selectedNode.calledElement, nextName);
+                        if (nextElId) {
+                          updateNode(selectedNode.id, (n) => ({
+                            ...n,
+                            name: nextName,
+                            elementId: nextElId,
+                          }));
+                        }
+                        return;
+                      }
+                      updateNode(selectedNode.id, (n) => ({
+                        ...n,
+                        name: nextName,
+                        ...(nextElId ? { elementId: nextElId } : {}),
+                      }));
+                    }}
+                  />
                 </div>
-                <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                  {selectedNode.name}
-                </h3>
               </div>
 
               <ObjectDiagnosticsPanel
@@ -4855,11 +5509,10 @@ export function BpmnWorkbench({
 
                 {!isEventType(selectedNode.type) &&
                   !isGatewayType(selectedNode.type) &&
-                  !isArtifactType(selectedNode.type) &&
-                  selectedNode.type !== 'subProcess' && (
+                  !isArtifactType(selectedNode.type) && (
                     <div>
                       <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                        Task Type
+                        Task / Activity Type
                       </label>
                       <select
                         value={selectedNode.type}
@@ -4879,6 +5532,10 @@ export function BpmnWorkbench({
                                 nextType === 'scriptTask'
                                   ? n.scriptFormat || 'javascript'
                                   : n.scriptFormat,
+                              isExpanded:
+                                nextType === 'subProcess'
+                                  ? n.isExpanded ?? true
+                                  : n.isExpanded,
                             };
                             if (
                               (nextType === 'businessRuleTask' ||
@@ -4901,64 +5558,19 @@ export function BpmnWorkbench({
                     </div>
                   )}
 
-                {(selectedNode.type === 'subProcess' ||
-                  isArtifactType(selectedNode.type)) && (
+                {isArtifactType(selectedNode.type) && (
                   <div>
                     <label className="block text-[11px] font-medium text-slate-700 mb-1">
                       Object Type
                     </label>
                     <div className="w-full px-2.5 py-1.5 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-md">
-                      {selectedNode.type === 'subProcess'
-                        ? 'Sub-Process'
-                        : selectedNode.type === 'dataObjectReference'
+                      {selectedNode.type === 'dataObjectReference'
                         ? 'Data Object Reference'
                         : 'Data Store Reference'}
                     </div>
                   </div>
                 )}
 
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Element Name
-                  </label>
-                  <input
-                    type="text"
-                    value={selectedNode.name}
-                    onFocus={() => {
-                      if (!selectedNode.elementId.trim()) {
-                        autoIdSessionRef.current = `node:${selectedNode.id}`;
-                      }
-                    }}
-                    onChange={(e) => {
-                      const nextName = e.target.value;
-                      const sessionKey = `node:${selectedNode.id}`;
-                      const shouldGen =
-                        autoIdSessionRef.current === sessionKey ||
-                        !selectedNode.elementId.trim();
-                      if (shouldGen) autoIdSessionRef.current = sessionKey;
-                      const siblingIds = process.nodes
-                        .filter((n) => n.id !== selectedNode.id)
-                        .map((n) => n.elementId);
-                      updateNode(selectedNode.id, (n) => ({
-                        ...n,
-                        name: nextName,
-                        ...(shouldGen
-                          ? {
-                              elementId: generatePrefixedId(
-                                getBpmnNodeIdPrefix(selectedNode.type),
-                                nextName,
-                                siblingIds
-                              ),
-                            }
-                          : {}),
-                      }));
-                    }}
-                    onBlur={() => {
-                      autoIdSessionRef.current = null;
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                  />
-                </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-700 mb-1">
                     BPMN Element ID
@@ -4972,7 +5584,6 @@ export function BpmnWorkbench({
                           selectedNode.elementId;
                       }}
                       onChange={(e) => {
-                        autoIdSessionRef.current = null;
                         updateNode(selectedNode.id, (n) => ({
                           ...n,
                           elementId: e.target.value,
@@ -5123,10 +5734,14 @@ export function BpmnWorkbench({
                               : 'Select DMN Decision Table...'
                           }
                           onSelect={(nextRef) => {
+                            const matchedDec = dmnModel.decisions.find(
+                              (d) => d.decisionKey === nextRef || d.id === nextRef
+                            );
                             const updated = autoMapBusinessRuleTask(
                               {
                                 ...selectedNode,
                                 decisionRef: nextRef,
+                                name: matchedDec ? matchedDec.name : selectedNode.name,
                                 resultVariable: undefined,
                               },
                               dmnModel
@@ -5384,73 +5999,81 @@ export function BpmnWorkbench({
                 </div>
               )}
 
-              {/* Call Activity Fields */}
-              {selectedNode.type === 'callActivity' && (
-                <div className="pt-3 border-t border-slate-200 space-y-2.5">
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Called Element (Process Key)
-                    </label>
-                    <input
-                      type="text"
-                      value={selectedNode.calledElement || ''}
-                      onChange={(e) =>
-                        updateNode(selectedNode.id, (n) => ({
-                          ...n,
-                          calledElement: e.target.value,
-                        }))
-                      }
-                      placeholder="subProcessKey"
-                      className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
-                    />
-                  </div>
-                </div>
-              )}
+              {/* Unified Sub-Process / Call Activity Drawing & Target Section */}
+              {(selectedNode.type === 'callActivity' || selectedNode.type === 'subProcess') &&
+                (() => {
+                  const calledTarget =
+                    selectedNode.type === 'callActivity' && selectedNode.calledElement
+                      ? allProcesses.find(
+                          (p) => p.processKey === selectedNode.calledElement
+                        ) || null
+                      : null;
+                  const innerCount =
+                    selectedNode.type === 'subProcess'
+                      ? process.nodes.filter((n) => n.parentSubProcessId === selectedNode.id)
+                          .length
+                      : calledTarget
+                      ? calledTarget.nodes.length
+                      : 0;
+                  const canOpen =
+                    selectedNode.type === 'subProcess'
+                      ? Boolean(onChangeActiveSubProcessId)
+                      : Boolean(calledTarget && onJumpToProcess);
 
-              {/* Send / Receive Task Message Fields */}
-              {(selectedNode.type === 'sendTask' || selectedNode.type === 'receiveTask') && (
-                <div className="pt-3 border-t border-slate-200 space-y-2.5">
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Message Name
-                    </label>
-                    <input
-                      type="text"
-                      value={selectedNode.messageName || ''}
-                      onChange={(e) =>
-                        updateNode(selectedNode.id, (n) => ({
-                          ...n,
-                          messageName: e.target.value,
-                        }))
-                      }
-                      placeholder="e.g. OrderConfirmedMessage"
-                      className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Sub-Process Fields */}
-              {selectedNode.type === 'subProcess' && (
-                <div className="pt-3 border-t border-slate-200 space-y-2.5">
-                  <div className="flex items-center justify-between text-[11px] text-slate-600">
-                    <span>Inner steps</span>
-                    <span className="font-semibold text-slate-800 tabular-nums">
-                      {process.nodes.filter((n) => n.parentSubProcessId === selectedNode.id).length}
-                    </span>
-                  </div>
-                  {onChangeActiveSubProcessId && (
-                    <button
-                      type="button"
-                      onClick={() => onChangeActiveSubProcessId(selectedNode.id)}
-                      className="w-full px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      <span>Open Sub-Process Drawing</span>
-                    </button>
-                  )}
-                </div>
-              )}
+                  return (
+                    <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                      <div className="flex items-center justify-between text-[11px] text-slate-600">
+                        <span>
+                          {selectedNode.type === 'subProcess'
+                            ? 'Embedded inner steps'
+                            : 'Called process elements'}
+                        </span>
+                        <span className="font-semibold text-slate-800 tabular-nums">
+                          {innerCount}
+                        </span>
+                      </div>
+                      {selectedNode.type === 'callActivity' && (
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Called Element (Process Key)
+                          </label>
+                          <input
+                            type="text"
+                            value={selectedNode.calledElement || ''}
+                            onChange={(e) =>
+                              updateNode(selectedNode.id, (n) => ({
+                                ...n,
+                                calledElement: e.target.value,
+                              }))
+                            }
+                            placeholder="subProcessKey"
+                            className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                          />
+                        </div>
+                      )}
+                      {canOpen && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (selectedNode.type === 'subProcess') {
+                              onChangeActiveSubProcessId?.(selectedNode.id);
+                            } else if (calledTarget) {
+                              onJumpToProcess?.(calledTarget.id);
+                            }
+                          }}
+                          className="w-full px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          <span>
+                            {selectedNode.type === 'subProcess'
+                              ? 'Open Sub-Process Drawing'
+                              : 'Open Called Process Drawing'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
               {/* Referencing Drawings for Task / Activity / Sub-Process */}
               {(nodeDrawingRefs.length > 0 ||
@@ -5916,81 +6539,146 @@ export function BpmnWorkbench({
                   </div>
                 </div>
               )}
+              {/* Send / Receive Task Message Fields */}
+              {(selectedNode.type === 'sendTask' || selectedNode.type === 'receiveTask') && (
+                <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                      Message Name
+                    </label>
+                    <input
+                      type="text"
+                      value={selectedNode.messageName || ''}
+                      onChange={(e) =>
+                        updateNode(selectedNode.id, (n) => ({
+                          ...n,
+                          messageName: e.target.value,
+                        }))
+                      }
+                      placeholder="e.g. OrderConfirmedMessage"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Layout Geometry & Appearance */}
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-slate-700">
+                    Position &amp; Size
+                  </span>
+                  <ObjectColorPickerButton
+                    value={selectedNode.backgroundColor}
+                    onChange={(color) =>
+                      updateNode(selectedNode.id, (n) => ({
+                        ...n,
+                        backgroundColor: color,
+                      }))
+                    }
+                    title="Change object color"
+                  />
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(['x', 'y', 'width', 'height'] as const).map((coordKey) => {
+                    const box = getNodeBox(selectedNode);
+                    const val =
+                      coordKey === 'x'
+                        ? selectedNode.x
+                        : coordKey === 'y'
+                        ? selectedNode.y
+                        : coordKey === 'width'
+                        ? box.w
+                        : box.h;
+                    return (
+                      <div key={coordKey}>
+                        <label className="block text-[10px] font-medium text-slate-500 uppercase mb-0.5">
+                          {coordKey === 'width' ? 'W' : coordKey === 'height' ? 'H' : coordKey}
+                        </label>
+                        <input
+                          type="number"
+                          value={Math.round(val)}
+                          disabled={
+                            (coordKey === 'width' || coordKey === 'height') &&
+                            !isResizableNodeType(selectedNode.type)
+                          }
+                          onChange={(e) => {
+                            const num = Number(e.target.value);
+                            if (!Number.isFinite(num)) return;
+                            updateNode(selectedNode.id, (n) => ({
+                              ...n,
+                              [coordKey]:
+                                coordKey === 'width' || coordKey === 'height'
+                                  ? Math.max(40, Math.round(num))
+                                  : Math.max(20, Math.round(num)),
+                            }));
+                          }}
+                          className="w-full px-1.5 py-1 text-[11px] font-mono border border-slate-200 rounded disabled:bg-slate-50 disabled:text-slate-400"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           )}
 
           {selectedEdge && (
             <div className="space-y-4">
-              <div>
-                <p className="text-[11px] font-semibold text-blue-600">Sequence Flow</p>
-                <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                  {selectedEdge.name || selectedEdge.elementId}
-                </h3>
-              </div>
+              <EditablePanelTitle
+                value={selectedEdge.name || ''}
+                allowEmpty
+                placeholder={selectedEdge.elementId || 'Unnamed Sequence Flow'}
+                subtitle="Sequence Flow"
+                ariaLabel="Rename sequence flow"
+                onChange={(nextName) => {
+                  const srcNode = process.nodes.find(
+                    (n) => n.id === selectedEdge.sourceId
+                  );
+                  const curId = selectedEdge.elementId.trim();
+                  const unlabeledAutoId = generateSequenceFlowId({
+                    upstreamName: srcNode?.name,
+                    upstreamElementId: srcNode?.elementId,
+                  });
+                  const shouldGen =
+                    !curId ||
+                    /^Flow_\d+$/.test(curId) ||
+                    (!(selectedEdge.name || '').trim() &&
+                      (curId === unlabeledAutoId ||
+                        curId.startsWith(`${unlabeledAutoId}_`)));
+                  const existingIds = collectProcessElementIds(selectedEdge.id);
+                  updateEdge(selectedEdge.id, (edge) => ({
+                    ...edge,
+                    name: nextName,
+                    ...(shouldGen
+                      ? {
+                          elementId: generateSequenceFlowId({
+                            flowLabel: nextName,
+                            upstreamName: srcNode?.name,
+                            upstreamElementId: srcNode?.elementId,
+                            existingIds,
+                          }),
+                        }
+                      : {}),
+                  }));
+                }}
+              />
 
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedEdge.id) || []}
                 onFix={onFixDiagnostic}
               />
 
-              <div>
-                <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                  Flow Label
-                </label>
-                <input
-                  type="text"
-                  value={selectedEdge.name || ''}
-                  onFocus={() => {
-                    const srcNode = process.nodes.find(
-                      (n) => n.id === selectedEdge.sourceId
-                    );
-                    const curId = selectedEdge.elementId.trim();
-                    const unlabeledAutoId = generateSequenceFlowId({
-                      upstreamName: srcNode?.name,
-                      upstreamElementId: srcNode?.elementId,
-                    });
-                    const isUntouchedAutoId =
-                      !curId ||
-                      /^Flow_\d+$/.test(curId) ||
-                      (!(selectedEdge.name || '').trim() &&
-                        (curId === unlabeledAutoId ||
-                          curId.startsWith(`${unlabeledAutoId}_`)));
-                    if (isUntouchedAutoId) {
-                      autoIdSessionRef.current = `edge:${selectedEdge.id}`;
-                    }
-                  }}
-                  onChange={(e) => {
-                    const nextName = e.target.value;
-                    const sessionKey = `edge:${selectedEdge.id}`;
-                    const shouldGen =
-                      autoIdSessionRef.current === sessionKey ||
-                      !selectedEdge.elementId.trim();
-                    if (shouldGen) autoIdSessionRef.current = sessionKey;
-                    const srcNode = process.nodes.find(
-                      (n) => n.id === selectedEdge.sourceId
-                    );
-                    const existingIds = collectProcessElementIds(selectedEdge.id);
-                    updateEdge(selectedEdge.id, (edge) => ({
-                      ...edge,
-                      name: nextName,
-                      ...(shouldGen
-                        ? {
-                            elementId: generateSequenceFlowId({
-                              flowLabel: nextName,
-                              upstreamName: srcNode?.name,
-                              upstreamElementId: srcNode?.elementId,
-                              existingIds,
-                            }),
-                          }
-                        : {}),
-                    }));
-                  }}
-                  onBlur={() => {
-                    autoIdSessionRef.current = null;
-                  }}
-                  placeholder="e.g. Approved"
-                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                />
+              <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 flex items-center gap-1.5">
+                <span className="font-medium text-slate-800 truncate">
+                  {process.nodes.find((n) => n.id === selectedEdge.sourceId)?.name ||
+                    selectedEdge.sourceId}
+                </span>
+                <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                <span className="font-medium text-slate-800 truncate">
+                  {process.nodes.find((n) => n.id === selectedEdge.targetId)?.name ||
+                    selectedEdge.targetId}
+                </span>
               </div>
 
               <div>
@@ -6002,7 +6690,6 @@ export function BpmnWorkbench({
                     type="text"
                     value={selectedEdge.elementId}
                     onChange={(e) => {
-                      autoIdSessionRef.current = null;
                       updateEdge(selectedEdge.id, (edge) => ({
                         ...edge,
                         elementId: e.target.value,
@@ -6202,53 +6889,42 @@ export function BpmnWorkbench({
 
           {selectedAssociation && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-[11px] font-semibold text-blue-600">
-                    {selectedAssociation.kind === 'messageFlow'
-                      ? 'Message Flow'
-                      : selectedAssociation.kind === 'dataInputAssociation' ||
-                        selectedAssociation.kind === 'dataOutputAssociation'
-                      ? 'Data Association'
-                      : 'Association'}
-                  </p>
-                  <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                    {selectedAssociation.name || selectedAssociation.elementId}
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={deleteSelected}
-                  title="Delete association"
-                  className="text-slate-400 hover:text-red-600 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
+              <EditablePanelTitle
+                value={selectedAssociation.name || ''}
+                allowEmpty
+                placeholder={selectedAssociation.elementId}
+                subtitle={
+                  selectedAssociation.kind === 'messageFlow'
+                    ? 'Message Flow'
+                    : selectedAssociation.kind === 'dataInputAssociation' ||
+                      selectedAssociation.kind === 'dataOutputAssociation'
+                    ? 'Data Association'
+                    : 'Association'
+                }
+                ariaLabel="Rename association"
+                onChange={(nextName) =>
+                  onChangeProcess({
+                    ...process,
+                    associations: (process.associations || []).map((a) =>
+                      a.id === selectedAssociation.id ? { ...a, name: nextName } : a
+                    ),
+                  })
+                }
+                rightSlot={
+                  <button
+                    type="button"
+                    onClick={deleteSelected}
+                    title="Delete association"
+                    className="text-slate-400 hover:text-red-600 cursor-pointer p-1"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                }
+              />
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedAssociation.id) || []}
                 onFix={onFixDiagnostic}
               />
-              <div>
-                <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                  Name / Label
-                </label>
-                <input
-                  type="text"
-                  value={selectedAssociation.name || ''}
-                  onChange={(e) =>
-                    onChangeProcess({
-                      ...process,
-                      associations: (process.associations || []).map((a) =>
-                        a.id === selectedAssociation.id
-                          ? { ...a, name: e.target.value }
-                          : a
-                      ),
-                    })
-                  }
-                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                />
-              </div>
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
                   Element ID
@@ -6269,51 +6945,56 @@ export function BpmnWorkbench({
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                 />
               </div>
+              <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 flex items-center gap-1.5">
+                <span className="font-medium text-slate-800 truncate">
+                  {process.nodes.find((n) => n.id === selectedAssociation.sourceId)?.name ||
+                    (process.pools || []).find((p) => p.id === selectedAssociation.sourceId)?.name ||
+                    (process.textAnnotations || []).find((t) => t.id === selectedAssociation.sourceId)
+                      ?.elementId ||
+                    selectedAssociation.sourceId}
+                </span>
+                <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                <span className="font-medium text-slate-800 truncate">
+                  {process.nodes.find((n) => n.id === selectedAssociation.targetId)?.name ||
+                    (process.pools || []).find((p) => p.id === selectedAssociation.targetId)?.name ||
+                    (process.textAnnotations || []).find((t) => t.id === selectedAssociation.targetId)
+                      ?.elementId ||
+                    selectedAssociation.targetId}
+                </span>
+              </div>
             </div>
           )}
 
           {selectedPool && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-[11px] font-semibold text-blue-600">
-                    Pool / Participant
-                  </p>
-                  <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                    {selectedPool.name || selectedPool.elementId}
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={deleteSelected}
-                  title="Delete pool"
-                  className="text-slate-400 hover:text-red-600 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
+              <EditablePanelTitle
+                value={selectedPool.name}
+                placeholder={selectedPool.elementId}
+                subtitle="Pool / Participant"
+                ariaLabel="Rename pool"
+                onChange={(nextName) =>
+                  onChangeProcess({
+                    ...process,
+                    pools: (process.pools || []).map((p) =>
+                      p.id === selectedPool.id ? { ...p, name: nextName } : p
+                    ),
+                  })
+                }
+                rightSlot={
+                  <button
+                    type="button"
+                    onClick={deleteSelected}
+                    title="Delete pool"
+                    className="text-slate-400 hover:text-red-600 cursor-pointer p-1"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                }
+              />
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedPool.id) || []}
                 onFix={onFixDiagnostic}
               />
-              <div>
-                <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                  Participant Name
-                </label>
-                <input
-                  type="text"
-                  value={selectedPool.name}
-                  onChange={(e) =>
-                    onChangeProcess({
-                      ...process,
-                      pools: (process.pools || []).map((p) =>
-                        p.id === selectedPool.id ? { ...p, name: e.target.value } : p
-                      ),
-                    })
-                  }
-                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                />
-              </div>
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
                   Participant Element ID
@@ -6349,6 +7030,58 @@ export function BpmnWorkbench({
                   }
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                 />
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={selectedPool.isHorizontal !== false}
+                  onChange={(e) =>
+                    onChangeProcess({
+                      ...process,
+                      pools: (process.pools || []).map((p) =>
+                        p.id === selectedPool.id
+                          ? { ...p, isHorizontal: e.target.checked }
+                          : p
+                      ),
+                    })
+                  }
+                  className="rounded border-slate-300 text-blue-600"
+                />
+                <span>Horizontal Pool Orientation</span>
+              </label>
+              <div className="grid grid-cols-4 gap-1.5">
+                {(['x', 'y', 'width', 'height'] as const).map((coordKey) => (
+                  <div key={coordKey}>
+                    <label className="block text-[10px] font-medium text-slate-500 uppercase mb-0.5">
+                      {coordKey === 'width' ? 'W' : coordKey === 'height' ? 'H' : coordKey}
+                    </label>
+                    <input
+                      type="number"
+                      value={Math.round(selectedPool[coordKey])}
+                      onChange={(e) => {
+                        const num = Number(e.target.value);
+                        if (!Number.isFinite(num)) return;
+                        onChangeProcess({
+                          ...process,
+                          pools: (process.pools || []).map((p) =>
+                            p.id === selectedPool.id
+                              ? {
+                                  ...p,
+                                  [coordKey]:
+                                    coordKey === 'width'
+                                      ? Math.max(240, Math.round(num))
+                                      : coordKey === 'height'
+                                      ? Math.max(110, Math.round(num))
+                                      : Math.max(10, Math.round(num)),
+                                }
+                              : p
+                          ),
+                        });
+                      }}
+                      className="w-full px-1.5 py-1 text-[11px] font-mono border border-slate-200 rounded"
+                    />
+                  </div>
+                ))}
               </div>
               <div className="pt-3 border-t border-slate-200 space-y-2">
                 <div className="flex items-center justify-between">
@@ -6391,55 +7124,43 @@ export function BpmnWorkbench({
 
           {selectedLaneInfo && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-[11px] font-semibold text-blue-600">
-                    Swimlane ({selectedLaneInfo.pool.name || selectedLaneInfo.pool.elementId})
-                  </p>
-                  <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                    {selectedLaneInfo.lane.name || selectedLaneInfo.lane.elementId}
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={deleteSelected}
-                  title="Delete lane"
-                  className="text-slate-400 hover:text-red-600 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
+              <EditablePanelTitle
+                value={selectedLaneInfo.lane.name}
+                placeholder={selectedLaneInfo.lane.elementId}
+                subtitle={`Swimlane (${selectedLaneInfo.pool.name || selectedLaneInfo.pool.elementId})`}
+                ariaLabel="Rename swimlane"
+                onChange={(nextName) =>
+                  onChangeProcess({
+                    ...process,
+                    pools: (process.pools || []).map((p) =>
+                      p.id === selectedLaneInfo.pool.id
+                        ? {
+                            ...p,
+                            lanes: p.lanes.map((l) =>
+                              l.id === selectedLaneInfo.lane.id
+                                ? { ...l, name: nextName }
+                                : l
+                            ),
+                          }
+                        : p
+                    ),
+                  })
+                }
+                rightSlot={
+                  <button
+                    type="button"
+                    onClick={deleteSelected}
+                    title="Delete lane"
+                    className="text-slate-400 hover:text-red-600 cursor-pointer p-1"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                }
+              />
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedLaneInfo.lane.id) || []}
                 onFix={onFixDiagnostic}
               />
-              <div>
-                <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                  Lane Name
-                </label>
-                <input
-                  type="text"
-                  value={selectedLaneInfo.lane.name}
-                  onChange={(e) =>
-                    onChangeProcess({
-                      ...process,
-                      pools: (process.pools || []).map((p) =>
-                        p.id === selectedLaneInfo.pool.id
-                          ? {
-                              ...p,
-                              lanes: p.lanes.map((l) =>
-                                l.id === selectedLaneInfo.lane.id
-                                  ? { ...l, name: e.target.value }
-                                  : l
-                              ),
-                            }
-                          : p
-                      ),
-                    })
-                  }
-                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                />
-              </div>
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
                   Lane Element ID
@@ -6467,6 +7188,42 @@ export function BpmnWorkbench({
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                 />
               </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {(['x', 'y', 'width', 'height'] as const).map((coordKey) => (
+                  <div key={coordKey}>
+                    <label className="block text-[10px] font-medium text-slate-500 uppercase mb-0.5">
+                      {coordKey === 'width' ? 'W' : coordKey === 'height' ? 'H' : coordKey}
+                    </label>
+                    <input
+                      type="number"
+                      value={Math.round(selectedLaneInfo.lane[coordKey])}
+                      onChange={(e) => {
+                        const num = Number(e.target.value);
+                        if (!Number.isFinite(num)) return;
+                        onChangeProcess({
+                          ...process,
+                          pools: (process.pools || []).map((p) =>
+                            p.id === selectedLaneInfo.pool.id
+                              ? {
+                                  ...p,
+                                  lanes: p.lanes.map((l) =>
+                                    l.id === selectedLaneInfo.lane.id
+                                      ? {
+                                          ...l,
+                                          [coordKey]: Math.max(20, Math.round(num)),
+                                        }
+                                      : l
+                                  ),
+                                }
+                              : p
+                          ),
+                        });
+                      }}
+                      className="w-full px-1.5 py-1 text-[11px] font-mono border border-slate-200 rounded"
+                    />
+                  </div>
+                ))}
+              </div>
               <button
                 type="button"
                 onClick={() => onSelectElement(selectedLaneInfo.pool.id)}
@@ -6480,48 +7237,37 @@ export function BpmnWorkbench({
 
           {selectedTextAnnotation && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-[11px] font-semibold text-amber-700">
-                    Text Annotation
-                  </p>
-                  <h3 className="font-display text-sm font-semibold text-slate-900 mt-0.5">
-                    {selectedTextAnnotation.elementId}
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={deleteSelected}
-                  title="Delete annotation"
-                  className="text-slate-400 hover:text-red-600 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
+              <EditablePanelTitle
+                value={selectedTextAnnotation.text}
+                multiline
+                placeholder="Empty text annotation"
+                subtitle="Text Annotation"
+                ariaLabel="Edit text annotation"
+                onChange={(nextText) =>
+                  onChangeProcess({
+                    ...process,
+                    textAnnotations: (process.textAnnotations || []).map((a) =>
+                      a.id === selectedTextAnnotation.id
+                        ? { ...a, text: nextText }
+                        : a
+                    ),
+                  })
+                }
+                rightSlot={
+                  <button
+                    type="button"
+                    onClick={deleteSelected}
+                    title="Delete annotation"
+                    className="text-slate-400 hover:text-red-600 cursor-pointer p-1"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                }
+              />
               <ObjectDiagnosticsPanel
                 diagnostics={diagnosticsByTarget.get(selectedTextAnnotation.id) || []}
                 onFix={onFixDiagnostic}
               />
-              <div>
-                <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                  Annotation Text
-                </label>
-                <textarea
-                  rows={4}
-                  value={selectedTextAnnotation.text}
-                  onChange={(e) =>
-                    onChangeProcess({
-                      ...process,
-                      textAnnotations: (process.textAnnotations || []).map((a) =>
-                        a.id === selectedTextAnnotation.id
-                          ? { ...a, text: e.target.value }
-                          : a
-                      ),
-                    })
-                  }
-                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
-                />
-              </div>
               <div>
                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
                   Annotation Element ID
@@ -6541,6 +7287,38 @@ export function BpmnWorkbench({
                   }
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                 />
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {(['x', 'y', 'width', 'height'] as const).map((coordKey) => (
+                  <div key={coordKey}>
+                    <label className="block text-[10px] font-medium text-slate-500 uppercase mb-0.5">
+                      {coordKey === 'width' ? 'W' : coordKey === 'height' ? 'H' : coordKey}
+                    </label>
+                    <input
+                      type="number"
+                      value={Math.round(selectedTextAnnotation[coordKey])}
+                      onChange={(e) => {
+                        const num = Number(e.target.value);
+                        if (!Number.isFinite(num)) return;
+                        onChangeProcess({
+                          ...process,
+                          textAnnotations: (process.textAnnotations || []).map((a) =>
+                            a.id === selectedTextAnnotation.id
+                              ? {
+                                  ...a,
+                                  [coordKey]:
+                                    coordKey === 'width' || coordKey === 'height'
+                                      ? Math.max(40, Math.round(num))
+                                      : Math.max(12, Math.round(num)),
+                                }
+                              : a
+                          ),
+                        });
+                      }}
+                      className="w-full px-1.5 py-1 text-[11px] font-mono border border-slate-200 rounded"
+                    />
+                  </div>
+                ))}
               </div>
             </div>
           )}

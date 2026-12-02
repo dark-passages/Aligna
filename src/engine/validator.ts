@@ -275,6 +275,136 @@ export function validateProject(project: WorkspaceProject): ValidationDiagnostic
   }
 
   // 2. DRD diagnostics
+  const drdNodeInfoById = new Map<
+    string,
+    { kind: 'decision' | 'inputData' | 'knowledgeSource' | 'bkm' | 'decisionService'; name: string }
+  >();
+  for (const d of project.dmnModel.decisions) {
+    drdNodeInfoById.set(d.id, { kind: 'decision', name: d.name || d.decisionKey });
+  }
+  for (const i of project.dmnModel.inputData) {
+    drdNodeInfoById.set(i.id, { kind: 'inputData', name: i.name || i.key });
+  }
+  for (const k of project.dmnModel.knowledgeSources) {
+    drdNodeInfoById.set(k.id, { kind: 'knowledgeSource', name: k.name || k.key });
+  }
+  for (const b of project.dmnModel.businessKnowledgeModels || []) {
+    drdNodeInfoById.set(b.id, { kind: 'bkm', name: b.name || b.key });
+  }
+  for (const s of project.dmnModel.decisionServices || []) {
+    drdNodeInfoById.set(s.id, { kind: 'decisionService', name: s.name || s.key });
+  }
+
+  const kindLabel = (
+    k: 'decision' | 'inputData' | 'knowledgeSource' | 'bkm' | 'decisionService'
+  ): string => {
+    switch (k) {
+      case 'decision':
+        return 'Decision';
+      case 'inputData':
+        return 'Input Data';
+      case 'knowledgeSource':
+        return 'Knowledge Source';
+      case 'bkm':
+        return 'Business Knowledge Model';
+      case 'decisionService':
+        return 'Decision Service';
+    }
+  };
+
+  const seenReqPairs = new Set<string>();
+  for (const req of project.dmnModel.requirements) {
+    const srcInfo = drdNodeInfoById.get(req.sourceId);
+    const tgtInfo = drdNodeInfoById.get(req.targetDecisionId);
+    if (!srcInfo || !tgtInfo) {
+      diagnostics.push({
+        id: `diag_drd_broken_req_${req.id}`,
+        severity: 'error',
+        scope: 'drd',
+        targetId: req.id,
+        title: 'Broken DRD connection',
+        message: 'This DRD connection references a missing source or target node.',
+      });
+      continue;
+    }
+
+    const pairKey = `${req.kind}::${req.sourceId}::${req.targetDecisionId}`;
+    if (seenReqPairs.has(pairKey)) {
+      diagnostics.push({
+        id: `diag_drd_dup_req_${req.id}`,
+        severity: 'error',
+        scope: 'drd',
+        targetId: req.id,
+        title: `Duplicate connection "${srcInfo.name}" → "${tgtInfo.name}"`,
+        message: `A ${req.kind} link between "${srcInfo.name}" and "${tgtInfo.name}" already exists.`,
+      });
+      continue;
+    }
+    seenReqPairs.add(pairKey);
+
+    if (req.sourceId === req.targetDecisionId) {
+      diagnostics.push({
+        id: `diag_drd_self_req_${req.id}`,
+        severity: 'error',
+        scope: 'drd',
+        targetId: req.id,
+        title: `Self-referencing connection on "${srcInfo.name}"`,
+        message: `In DMN, "${srcInfo.name}" cannot connect to itself because a decision element cannot depend on its own output.`,
+      });
+      continue;
+    }
+
+    let invalidReason: string | null = null;
+    if (srcInfo.kind === 'decisionService' || tgtInfo.kind === 'decisionService') {
+      invalidReason = `Decision Service "${
+        srcInfo.kind === 'decisionService' ? srcInfo.name : tgtInfo.name
+      }" is a grouping boundary and cannot directly connect with requirement arrows; connect the underlying Decisions inside it instead.`;
+    } else if (tgtInfo.kind === 'inputData') {
+      invalidReason = `Input Data "${tgtInfo.name}" represents external input data and cannot depend on ${kindLabel(
+        srcInfo.kind
+      )} "${srcInfo.name}". Draw connections from Input Data toward a Decision or Knowledge Source instead.`;
+    } else if (tgtInfo.kind === 'bkm' && (srcInfo.kind === 'decision' || srcInfo.kind === 'inputData')) {
+      invalidReason = `A Business Knowledge Model ("${tgtInfo.name}") defines reusable logic and cannot depend on ${kindLabel(
+        srcInfo.kind
+      )} "${srcInfo.name}". Connect "${tgtInfo.name}" to a Decision or invoke another BKM / Knowledge Source instead.`;
+    } else if (srcInfo.kind === 'bkm' && tgtInfo.kind === 'knowledgeSource') {
+      invalidReason = `Business Knowledge Model "${srcInfo.name}" cannot govern Knowledge Source "${tgtInfo.name}". Knowledge Requirements may only point from a BKM to a Decision or another BKM.`;
+    } else if (req.kind === 'requiredInput' && (srcInfo.kind !== 'inputData' || tgtInfo.kind !== 'decision')) {
+      invalidReason = `Information Requirement (requiredInput) must go from Input Data to a Decision, not from ${kindLabel(
+        srcInfo.kind
+      )} "${srcInfo.name}" to ${kindLabel(tgtInfo.kind)} "${tgtInfo.name}".`;
+    } else if (req.kind === 'requiredDecision' && (srcInfo.kind !== 'decision' || tgtInfo.kind !== 'decision')) {
+      invalidReason = `Information Requirement (requiredDecision) must go from a Decision to another Decision, not from ${kindLabel(
+        srcInfo.kind
+      )} "${srcInfo.name}" to ${kindLabel(tgtInfo.kind)} "${tgtInfo.name}".`;
+    } else if (req.kind === 'knowledgeRequirement' && (srcInfo.kind !== 'bkm' || (tgtInfo.kind !== 'decision' && tgtInfo.kind !== 'bkm'))) {
+      invalidReason = `Knowledge Requirement must connect from a Business Knowledge Model to a Decision or BKM, not from ${kindLabel(
+        srcInfo.kind
+      )} "${srcInfo.name}" to ${kindLabel(tgtInfo.kind)} "${tgtInfo.name}".`;
+    } else if (
+      req.kind === 'authorityRequirement' &&
+      !(
+        (srcInfo.kind === 'knowledgeSource' &&
+          (tgtInfo.kind === 'decision' || tgtInfo.kind === 'bkm' || tgtInfo.kind === 'knowledgeSource')) ||
+        (tgtInfo.kind === 'knowledgeSource' &&
+          (srcInfo.kind === 'decision' || srcInfo.kind === 'inputData'))
+      )
+    ) {
+      invalidReason = `Authority Requirement must either connect from a Knowledge Source to a Decision / BKM / Knowledge Source, or from Input Data / Decision to a Knowledge Source.`;
+    }
+
+    if (invalidReason) {
+      diagnostics.push({
+        id: `diag_drd_invalid_req_${req.id}`,
+        severity: 'error',
+        scope: 'drd',
+        targetId: req.id,
+        title: `Invalid DRD connection: ${srcInfo.name} → ${tgtInfo.name}`,
+        message: invalidReason,
+      });
+    }
+  }
+
   const topo = sortDecisionsTopologically(project.dmnModel);
   if (topo.hasCycle) {
     diagnostics.push({
