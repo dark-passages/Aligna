@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   FolderOpen,
   LayoutGrid,
@@ -18,7 +19,12 @@ import {
 } from 'lucide-react';
 import { reorganiseBpmnProcessLayout } from '../engine/bpmnAutoLayout';
 import { defaultBpmnNodeSize } from '../engine/camundaXml';
-import { createDecisionItem, ensureDmnDrds } from '../engine/dmnDefaults';
+import {
+  createDecisionItem,
+  createEmptyInputColumn,
+  createEmptyOutputColumn,
+  ensureDmnDrds,
+} from '../engine/dmnDefaults';
 import {
   clearModelerDrag,
   getActiveModelerDragPayload,
@@ -43,16 +49,18 @@ import { normalizeBooleanKeywords, validateJuelExpression } from '../engine/juel
 import { getObjectColorPreset } from '../engine/objectColors';
 import {
   buildRoundedOrthogonalPath,
+  CanvasViewportBox,
+  clampPopupToViewport,
   computeEdgeLabelLayout,
-  dragOrthogonalSegment,
   findPolylineMidpointWithSegment,
   getBpmnShapeKind,
   getEdgeOrthogonalPoints,
-  getEdgeSegments,
   intersectRayWithShapePerimeter,
+  movePolylineJoint,
   NodeRect,
   PerimeterShape,
-  simplifyOrthogonalPoints,
+  projectPointToPolylineT,
+  rebaseOrthogonalWaypointsForMove,
 } from '../engine/orthogonalRouting';
 import { syncDecisionOutputObject } from '../engine/schemaSync';
 import { compareAlpha, sortByAlpha } from '../engine/sortUtils';
@@ -72,6 +80,7 @@ import {
   CamundaMapDecisionResult,
   DatabaseSource,
   DiagramPoint,
+  DmnCollectAggregator,
   DmnDecisionKind,
   DmnHitPolicy,
   DmnModel,
@@ -155,20 +164,76 @@ const HIT_POLICIES: DmnHitPolicy[] = [
   'RULE ORDER',
 ];
 
-const EVENT_DEFINITION_OPTIONS: { value: BpmnEventDefinition; label: string }[] = [
-  { value: 'none', label: 'None' },
-  { value: 'message', label: 'Message' },
-  { value: 'timer', label: 'Timer' },
-  { value: 'error', label: 'Error' },
-  { value: 'signal', label: 'Signal' },
-  { value: 'escalation', label: 'Escalation' },
-  { value: 'conditional', label: 'Conditional' },
-  { value: 'link', label: 'Link' },
-  { value: 'compensate', label: 'Compensate' },
-  { value: 'cancel', label: 'Cancel' },
-  { value: 'terminate', label: 'Terminate' },
-  { value: 'multiple', label: 'Multiple' },
-  { value: 'parallelMultiple', label: 'Parallel Multiple' },
+const EVENT_DEFINITION_OPTIONS: {
+  value: BpmnEventDefinition;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: 'none',
+    label: 'None (Untyped)',
+    description: 'Standard event without a technical trigger; started or reached directly by sequence flow.',
+  },
+  {
+    value: 'message',
+    label: 'Message',
+    description: 'Catches or sends a named external message correlating to a specific process instance.',
+  },
+  {
+    value: 'timer',
+    label: 'Timer',
+    description: 'Fires after a duration, at a specific ISO-8601 date, or on a recurring cycle (e.g. PT15M).',
+  },
+  {
+    value: 'error',
+    label: 'Error',
+    description: 'Throws or catches a BPMN business/technical error code to trigger exception handling paths.',
+  },
+  {
+    value: 'signal',
+    label: 'Signal',
+    description: 'Broadcasts or listens for a global named signal across all waiting processes.',
+  },
+  {
+    value: 'escalation',
+    label: 'Escalation',
+    description: 'Communicates a status or SLA breach upward from a sub-process to a parent scope without aborting.',
+  },
+  {
+    value: 'conditional',
+    label: 'Conditional',
+    description: 'Triggers when a FEEL/JUEL boolean condition on process variables evaluates to true.',
+  },
+  {
+    value: 'link',
+    label: 'Link',
+    description: 'Pairs a Throw and Catch intermediate event to act as an off-page connector within the same process.',
+  },
+  {
+    value: 'compensate',
+    label: 'Compensate',
+    description: 'Triggers or catches rollback/compensation handlers for previously completed activities.',
+  },
+  {
+    value: 'cancel',
+    label: 'Cancel',
+    description: 'Cancels an enclosing transaction sub-process and invokes any attached compensation handlers.',
+  },
+  {
+    value: 'terminate',
+    label: 'Terminate',
+    description: 'Immediately stops the entire active process or sub-process scope, ending all parallel tokens.',
+  },
+  {
+    value: 'multiple',
+    label: 'Multiple',
+    description: 'Groups several alternative triggers where any single matching trigger activates or completes the event.',
+  },
+  {
+    value: 'parallelMultiple',
+    label: 'Parallel Multiple',
+    description: 'Requires all configured triggers to occur before the event activates and continues the token.',
+  },
 ];
 
 type BpmnEventNodeType =
@@ -251,12 +316,66 @@ const GATEWAY_TYPE_OPTIONS: { value: BpmnNodeType; label: string }[] = [
   { value: 'complexGateway', label: 'Complex Gateway' },
 ];
 
-const EVENT_TYPE_OPTIONS: { value: BpmnEventNodeType; label: string }[] = [
-  { value: 'startEvent', label: 'Start Event' },
-  { value: 'intermediateCatchEvent', label: 'Intermediate Catch Event' },
-  { value: 'intermediateThrowEvent', label: 'Intermediate Throw Event' },
-  { value: 'boundaryEvent', label: 'Boundary Event' },
-  { value: 'endEvent', label: 'End Event' },
+type EventVariantChoiceKey =
+  | 'startEvent_interrupting'
+  | 'startEvent_nonInterrupting'
+  | 'intermediateCatchEvent'
+  | 'intermediateThrowEvent'
+  | 'boundaryEvent_interrupting'
+  | 'boundaryEvent_nonInterrupting'
+  | 'endEvent';
+
+const EVENT_TYPE_OPTIONS: {
+  key: EventVariantChoiceKey;
+  nodeType: BpmnEventNodeType;
+  nonInterrupting?: boolean;
+  label: string;
+  description: string;
+}[] = [
+  {
+    key: 'startEvent_interrupting',
+    nodeType: 'startEvent',
+    label: 'Start Event (Interrupting)',
+    description: 'Entry point that starts a new process instance or an interrupting event sub-process.',
+  },
+  {
+    key: 'startEvent_nonInterrupting',
+    nodeType: 'startEvent',
+    nonInterrupting: true,
+    label: 'Start Event (Non-Interrupting)',
+    description: 'Triggered inside an event sub-process to run a parallel side-flow without stopping the parent scope.',
+  },
+  {
+    key: 'intermediateCatchEvent',
+    nodeType: 'intermediateCatchEvent',
+    label: 'Intermediate Catch Event',
+    description: 'Pauses the token mid-process until a timer, message, signal, condition, or link trigger arrives.',
+  },
+  {
+    key: 'intermediateThrowEvent',
+    nodeType: 'intermediateThrowEvent',
+    label: 'Intermediate Throw Event',
+    description: 'Emits a message, signal, escalation, link, or compensation trigger mid-flow and continues immediately.',
+  },
+  {
+    key: 'boundaryEvent_interrupting',
+    nodeType: 'boundaryEvent',
+    label: 'Boundary Event (Interrupting)',
+    description: 'Attached to a task or sub-process; cancels the host activity when triggered and routes along the exception flow.',
+  },
+  {
+    key: 'boundaryEvent_nonInterrupting',
+    nodeType: 'boundaryEvent',
+    nonInterrupting: true,
+    label: 'Boundary Event (Non-Interrupting)',
+    description: 'Attached to a task or sub-process (dashed double ring); spawns a parallel escalation/timer flow without cancelling the host.',
+  },
+  {
+    key: 'endEvent',
+    nodeType: 'endEvent',
+    label: 'End Event',
+    description: 'Marks completion of a branch or entire process, optionally throwing a final message, signal, error, or terminate.',
+  },
 ];
 
 const TASK_TYPE_OPTIONS: { value: BpmnNodeType; label: string }[] = [
@@ -694,7 +813,7 @@ export function BpmnWorkbench({
 }: BpmnWorkbenchProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const nodeAnnotationInputRef = useRef<HTMLTextAreaElement>(null);
+  const eventMenuContainerRef = useRef<HTMLDivElement>(null);
   const didDragRef = useRef(false);
   const focusBaselineRef = useRef<Record<string, string>>({});
   const lastHandledCommandIdRef = useRef<number>(0);
@@ -703,6 +822,8 @@ export function BpmnWorkbench({
   const [isConnectMode, setIsConnectMode] = useState(false);
   const [taskCreationKind, setTaskCreationKind] = useState<DmnDecisionKind | null>(null);
   const [dropHintLabel, setDropHintLabel] = useState<string | null>(null);
+  const [openEventDropdown, setOpenEventDropdown] = useState<'type' | 'def' | null>(null);
+  const [canvasViewport, setCanvasViewport] = useState<CanvasViewportBox | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     selectedElementId ? [selectedElementId] : []
   );
@@ -733,7 +854,39 @@ export function BpmnWorkbench({
         prev.includes(selectedElementId) ? prev : [selectedElementId]
       );
     }
+    setOpenEventDropdown(null);
   }, [selectedElementId]);
+
+  useEffect(() => {
+    if (!openEventDropdown) return;
+    const handleOutside = (ev: MouseEvent) => {
+      if (
+        eventMenuContainerRef.current &&
+        !eventMenuContainerRef.current.contains(ev.target as Node)
+      ) {
+        setOpenEventDropdown(null);
+      }
+    };
+    window.addEventListener('mousedown', handleOutside);
+    return () => window.removeEventListener('mousedown', handleOutside);
+  }, [openEventDropdown]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const syncVp = () => {
+      setCanvasViewport({
+        scrollLeft: el.scrollLeft,
+        scrollTop: el.scrollTop,
+        clientWidth: el.clientWidth,
+        clientHeight: el.clientHeight,
+      });
+    };
+    syncVp();
+    const ro = new ResizeObserver(syncVp);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [process.id, activeSubProcessId]);
 
   const applyElementClickSelection = (
     id: string,
@@ -753,10 +906,10 @@ export function BpmnWorkbench({
     }
   };
 
-  const focusNodeAnnotationField = () => {
-    requestAnimationFrame(() => {
-      nodeAnnotationInputRef.current?.focus();
-    });
+  type EdgeRouteSnap = {
+    pts: DiagramPoint[];
+    src: NodeRect;
+    tgt: NodeRect;
   };
   const [dragging, setDragging] = useState<{
     nodeId: string;
@@ -772,42 +925,68 @@ export function BpmnWorkbench({
       string,
       { x: number; y: number; lanes: Record<string, { x: number; y: number }> }
     >;
+    edgeStartRoutes: Record<string, EdgeRouteSnap>;
+    assocStartRoutes: Record<string, DiagramPoint[]>;
   } | null>(null);
   const [draggingPool, setDraggingPool] = useState<{
     poolId: string;
     offsetX: number;
     offsetY: number;
+    assocStartRoutes: Record<string, DiagramPoint[]>;
   } | null>(null);
-  const [draggingAnnotation, setDraggingAnnotation] = useState<
-    | {
-        kind: 'textAnnotation';
-        id: string;
-        offsetX: number;
-        offsetY: number;
-        w: number;
-        h: number;
-        baseX: number;
-        baseY: number;
-        groupNodeStart: Record<string, { x: number; y: number }>;
-        groupAnnStart: Record<string, { x: number; y: number }>;
-      }
-    | {
-        kind: 'nodeAnnotation';
-        nodeId: string;
-        offsetX: number;
-        offsetY: number;
-      }
-    | null
+  const [draggingAnnotation, setDraggingAnnotation] = useState<{
+    kind: 'textAnnotation';
+    id: string;
+    offsetX: number;
+    offsetY: number;
+    w: number;
+    h: number;
+    baseX: number;
+    baseY: number;
+    groupNodeStart: Record<string, { x: number; y: number }>;
+    groupAnnStart: Record<string, { x: number; y: number }>;
+    edgeStartRoutes: Record<string, EdgeRouteSnap>;
+    assocStartRoutes: Record<string, DiagramPoint[]>;
+  } | null>(null);
+  const [resizingBox, setResizingBox] = useState<
+    (ResizeBoxState & {
+      edgeStartRoutes?: Record<string, EdgeRouteSnap>;
+      assocStartRoutes?: Record<string, DiagramPoint[]>;
+    }) | null
   >(null);
-  const [resizingBox, setResizingBox] = useState<ResizeBoxState | null>(null);
-  const [draggingEdgeSeg, setDraggingEdgeSeg] = useState<{
-    edgeId: string;
-    segIdx: number;
-    orientation: 'horizontal' | 'vertical';
-    offset: number;
+  const [draggingEdgeJoint, setDraggingEdgeJoint] = useState<{
+    kind: 'edge' | 'association';
+    id: string;
+    jointIndex: number;
     basePts: DiagramPoint[];
-    srcRect: NodeRect;
-    tgtRect: NodeRect;
+    srcShape: PerimeterShape;
+    tgtShape: PerimeterShape;
+    srcIsAnn?: boolean;
+    tgtIsAnn?: boolean;
+  } | null>(null);
+  const [pendingEdgeLineJoint, setPendingEdgeLineJoint] = useState<{
+    kind: 'edge' | 'association';
+    id: string;
+    segIndex: number;
+    startX: number;
+    startY: number;
+    basePts: DiagramPoint[];
+    srcShape: PerimeterShape;
+    tgtShape: PerimeterShape;
+    srcIsAnn?: boolean;
+    tgtIsAnn?: boolean;
+  } | null>(null);
+  const [draggingEdgeLabel, setDraggingEdgeLabel] = useState<{
+    edgeId: string;
+    pts: DiagramPoint[];
+  } | null>(null);
+  const [draggingEdgeEnd, setDraggingEdgeEnd] = useState<{
+    kind: 'edge' | 'association';
+    id: string;
+    end: 'source' | 'target';
+    anchorPt: DiagramPoint;
+    curX: number;
+    curY: number;
   } | null>(null);
 
   const selectedNode = useMemo(
@@ -975,20 +1154,8 @@ export function BpmnWorkbench({
       const box = getNodeBox(n);
       const extraGwX = isGatewayType(n.type) && n.name ? 170 : 0;
       const extraGwY = isGatewayType(n.type) && n.name ? 80 : 0;
-      let nodeMaxX = n.x + box.w + Math.max(extraGwX, 40);
-      let nodeMaxY = n.y + box.h + Math.max(extraGwY, 40);
-      if (n.annotation && n.annotation.trim()) {
-        const ax =
-          n.annotationOffsetX !== undefined
-            ? Math.max(12, n.x + n.annotationOffsetX)
-            : n.x + box.w + 26;
-        const ay =
-          n.annotationOffsetY !== undefined
-            ? Math.max(12, n.y + n.annotationOffsetY)
-            : Math.max(12, n.y - 44);
-        nodeMaxX = Math.max(nodeMaxX, ax + 170);
-        nodeMaxY = Math.max(nodeMaxY, ay + 44);
-      }
+      const nodeMaxX = n.x + box.w + Math.max(extraGwX, 40);
+      const nodeMaxY = n.y + box.h + Math.max(extraGwY, 40);
       maxX = Math.max(maxX, nodeMaxX);
       maxY = Math.max(maxY, nodeMaxY);
     }
@@ -1068,6 +1235,24 @@ export function BpmnWorkbench({
     }
 
     const nodeMap = new Map(visibleNodes.map((n) => [n.id, n]));
+    const buildMinimapObstacles = (excludeIds: Set<string>): NodeRect[] => {
+      const obs: NodeRect[] = [];
+      for (const n of visibleNodes) {
+        if (excludeIds.has(n.id)) continue;
+        if (n.type === 'subProcess' && n.isExpanded !== false) continue;
+        if (n.attachedToNodeId && excludeIds.has(n.attachedToNodeId)) continue;
+        const b = getNodeBox(n);
+        obs.push({
+          x: n.x,
+          y: n.y,
+          w: b.w,
+          h: b.h,
+          isGateway: isGatewayType(n.type),
+          shape: getBpmnShapeKind(n.type),
+        });
+      }
+      return obs;
+    };
     const edges: MinimapEdge[] = [];
     for (const e of visibleEdges) {
       const edgeHasError = hasTargetError(e.id);
@@ -1093,7 +1278,8 @@ export function BpmnWorkbench({
             h: tb.h,
             isGateway: isGatewayType(tgt.type),
             shape: getBpmnShapeKind(tgt.type),
-          }
+          },
+          buildMinimapObstacles(new Set([src.id, tgt.id]))
         );
         edges.push({ points: pts, hasError: edgeHasError });
       } else if (e.waypoints && e.waypoints.length >= 2) {
@@ -1839,6 +2025,292 @@ export function BpmnWorkbench({
     onSelectElement(laneId);
   };
 
+  const toNodeRect = (n: BpmnNode): NodeRect => {
+    const b = getNodeBox(n);
+    return {
+      x: n.x,
+      y: n.y,
+      w: b.w,
+      h: b.h,
+      isGateway: isGatewayType(n.type),
+      shape: getBpmnShapeKind(n.type),
+    };
+  };
+
+  const buildEdgeObstacles = (excludeIds: Set<string>): NodeRect[] => {
+    const obs: NodeRect[] = [];
+    for (const n of visibleNodes) {
+      if (excludeIds.has(n.id)) continue;
+      if (n.type === 'subProcess' && n.isExpanded !== false) continue;
+      if (n.attachedToNodeId && excludeIds.has(n.attachedToNodeId)) continue;
+      obs.push(toNodeRect(n));
+    }
+    return obs;
+  };
+
+  const getAssocShapeInfo = (
+    refId: string
+  ): { shape: PerimeterShape; center: DiagramPoint; isTextAnn?: boolean } | null => {
+    const n = visibleNodes.find((item) => item.id === refId);
+    if (n) {
+      const b = getNodeBox(n);
+      const kind = getBpmnShapeKind(n.type);
+      return {
+        shape: {
+          x: n.x,
+          y: n.y,
+          w: b.w,
+          h: b.h,
+          shape: kind,
+          cornerRadius: kind === 'rect' ? (n.type === 'subProcess' ? 10 : 8) : undefined,
+        },
+        center: { x: n.x + b.w / 2, y: n.y + b.h / 2 },
+      };
+    }
+    const p = visiblePools.find((item) => item.id === refId);
+    if (p) {
+      return {
+        shape: { x: p.x, y: p.y, w: p.width, h: p.height, shape: 'rect', cornerRadius: 4 },
+        center: { x: p.x + p.width / 2, y: p.y + p.height / 2 },
+      };
+    }
+    const a = visibleTextAnnotations.find((item) => item.id === refId);
+    if (a) {
+      return {
+        shape: { x: a.x, y: a.y, w: a.width, h: a.height, shape: 'rect', cornerRadius: 0 },
+        center: { x: a.x + a.width / 2, y: a.y + a.height / 2 },
+        isTextAnn: true,
+      };
+    }
+    return null;
+  };
+
+  const computeAssociationPoints = (assoc: BpmnAssociation): DiagramPoint[] | null => {
+    const srcInfo = getAssocShapeInfo(assoc.sourceId);
+    const tgtInfo = getAssocShapeInfo(assoc.targetId);
+    let pts =
+      assoc.waypoints && assoc.waypoints.length >= 2
+        ? assoc.waypoints.map((p) => ({ ...p }))
+        : null;
+    if (!pts) {
+      if (!srcInfo || !tgtInfo) return null;
+      const p2Target = srcInfo.isTextAnn
+        ? {
+            x: srcInfo.center.x < tgtInfo.center.x ? srcInfo.shape.x + srcInfo.shape.w : srcInfo.shape.x,
+            y: srcInfo.center.y,
+          }
+        : srcInfo.center;
+      const p1Target = tgtInfo.isTextAnn
+        ? {
+            x: tgtInfo.center.x < srcInfo.center.x ? tgtInfo.shape.x + tgtInfo.shape.w : tgtInfo.shape.x,
+            y: tgtInfo.center.y,
+          }
+        : tgtInfo.center;
+
+      const p1 = srcInfo.isTextAnn
+        ? p2Target
+        : intersectRayWithShapePerimeter(srcInfo.shape, p1Target);
+      const p2 = tgtInfo.isTextAnn
+        ? p1Target
+        : intersectRayWithShapePerimeter(tgtInfo.shape, p2Target);
+      pts = [p1, p2];
+    } else if (srcInfo && tgtInfo && pts.length >= 2) {
+      const first = pts[0];
+      const last = pts[pts.length - 1];
+      if (
+        !srcInfo.isTextAnn &&
+        Math.hypot(first.x - srcInfo.center.x, first.y - srcInfo.center.y) <= 2
+      ) {
+        pts[0] = intersectRayWithShapePerimeter(srcInfo.shape, pts[1]);
+      }
+      if (
+        !tgtInfo.isTextAnn &&
+        Math.hypot(last.x - tgtInfo.center.x, last.y - tgtInfo.center.y) <= 2
+      ) {
+        pts[pts.length - 1] = intersectRayWithShapePerimeter(
+          tgtInfo.shape,
+          pts[pts.length - 2]
+        );
+      }
+    }
+    return pts;
+  };
+
+  const snapshotBpmnRoutes = (touchedIds: Set<string>) => {
+    const edgeStartRoutes: Record<string, EdgeRouteSnap> = {};
+    for (const edge of process.edges) {
+      if (!touchedIds.has(edge.sourceId) && !touchedIds.has(edge.targetId)) continue;
+      const src = process.nodes.find((n) => n.id === edge.sourceId);
+      const tgt = process.nodes.find((n) => n.id === edge.targetId);
+      if (!src || !tgt) continue;
+      const sRect = toNodeRect(src);
+      const tRect = toNodeRect(tgt);
+      const pts = getEdgeOrthogonalPoints(
+        edge.waypoints,
+        sRect,
+        tRect,
+        buildEdgeObstacles(new Set([src.id, tgt.id]))
+      );
+      edgeStartRoutes[edge.id] = { pts, src: sRect, tgt: tRect };
+    }
+    const assocStartRoutes: Record<string, DiagramPoint[]> = {};
+    for (const assoc of process.associations || []) {
+      if (!touchedIds.has(assoc.sourceId) && !touchedIds.has(assoc.targetId)) continue;
+      const pts = computeAssociationPoints(assoc);
+      if (pts && pts.length >= 2) {
+        assocStartRoutes[assoc.id] = pts.map((p) => ({ ...p }));
+      }
+    }
+    return { edgeStartRoutes, assocStartRoutes };
+  };
+
+  const rebaseAssociationWaypoints = (
+    basePts: DiagramPoint[],
+    srcMoved: boolean,
+    tgtMoved: boolean,
+    dx: number,
+    dy: number,
+    srcId: string,
+    tgtId: string,
+    nextNodes: BpmnNode[],
+    nextAnns: BpmnTextAnnotation[],
+    nextPools: BpmnPool[]
+  ): DiagramPoint[] | undefined => {
+    if (basePts.length < 2) return undefined;
+    if (srcMoved && tgtMoved) {
+      return basePts.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+    }
+    const resolveAfter = (
+      refId: string
+    ): { shape: PerimeterShape; center: DiagramPoint; isTextAnn?: boolean } | null => {
+      const n = nextNodes.find((item) => item.id === refId);
+      if (n) {
+        const b = getNodeBox(n);
+        const kind = getBpmnShapeKind(n.type);
+        return {
+          shape: {
+            x: n.x,
+            y: n.y,
+            w: b.w,
+            h: b.h,
+            shape: kind,
+            cornerRadius: kind === 'rect' ? (n.type === 'subProcess' ? 10 : 8) : undefined,
+          },
+          center: { x: n.x + b.w / 2, y: n.y + b.h / 2 },
+        };
+      }
+      const p = nextPools.find((item) => item.id === refId);
+      if (p) {
+        return {
+          shape: { x: p.x, y: p.y, w: p.width, h: p.height, shape: 'rect', cornerRadius: 4 },
+          center: { x: p.x + p.width / 2, y: p.y + p.height / 2 },
+        };
+      }
+      const a = nextAnns.find((item) => item.id === refId);
+      if (a) {
+        return {
+          shape: { x: a.x, y: a.y, w: a.width, h: a.height, shape: 'rect', cornerRadius: 0 },
+          center: { x: a.x + a.width / 2, y: a.y + a.height / 2 },
+          isTextAnn: true,
+        };
+      }
+      return null;
+    };
+
+    const sInfo = resolveAfter(srcId);
+    const tInfo = resolveAfter(tgtId);
+    if (!sInfo || !tInfo) return basePts.map((p) => ({ ...p }));
+
+    const next = basePts.map((p) => ({ ...p }));
+    if (srcMoved) {
+      const targetRef = next.length === 2 ? (tInfo.isTextAnn ? { x: tInfo.center.x < sInfo.center.x ? tInfo.shape.x + tInfo.shape.w : tInfo.shape.x, y: tInfo.center.y } : next[1]) : next[1];
+      next[0] = sInfo.isTextAnn
+        ? {
+            x: sInfo.center.x < targetRef.x ? sInfo.shape.x + sInfo.shape.w : sInfo.shape.x,
+            y: sInfo.center.y,
+          }
+        : intersectRayWithShapePerimeter(sInfo.shape, targetRef);
+    }
+    if (tgtMoved) {
+      const last = next.length - 1;
+      const sourceRef = next.length === 2 ? (sInfo.isTextAnn ? { x: sInfo.center.x < tInfo.center.x ? sInfo.shape.x + sInfo.shape.w : sInfo.shape.x, y: sInfo.center.y } : next[0]) : next[last - 1];
+      next[last] = tInfo.isTextAnn
+        ? {
+            x: tInfo.center.x < sourceRef.x ? tInfo.shape.x + tInfo.shape.w : tInfo.shape.x,
+            y: tInfo.center.y,
+          }
+        : intersectRayWithShapePerimeter(tInfo.shape, sourceRef);
+    }
+    return next;
+  };
+
+  const addTextAnnotationAttachedTo = (
+    target: { id: string; x: number; y: number; w: number; h: number }
+  ) => {
+    const annId = `ann_${Math.random().toString(36).slice(2, 8)}`;
+    const existingIds = collectProcessElementIds();
+    const newAnn: BpmnTextAnnotation = {
+      id: annId,
+      elementId: generatePrefixedId('TextAnnotation', 'Note', existingIds),
+      text: 'Annotation note...',
+      x: Math.max(12, target.x + target.w + 36),
+      y: Math.max(12, target.y - 46),
+      width: 160,
+      height: 54,
+      ...(activeSubProcessNode ? { parentSubProcessId: activeSubProcessNode.id } : {}),
+    };
+    const newAssoc: BpmnAssociation = {
+      id: `assoc_${Math.random().toString(36).slice(2, 8)}`,
+      elementId: generatePrefixedId('Association', 'Association', [...existingIds, newAnn.elementId]),
+      kind: 'association',
+      sourceId: target.id,
+      targetId: annId,
+      ...(activeSubProcessNode ? { parentSubProcessId: activeSubProcessNode.id } : {}),
+    };
+    onChangeProcess({
+      ...process,
+      textAnnotations: [...(process.textAnnotations || []), newAnn],
+      associations: [...(process.associations || []), newAssoc],
+    });
+    setSelectedIds([annId]);
+    onSelectElement(annId);
+  };
+
+  const findBpmnDropTargetForEnd = (
+    x: number,
+    y: number,
+    kind: 'edge' | 'association'
+  ): { kind: 'node' | 'annotation' | 'pool'; id: string; x: number; y: number; w: number; h: number } | null => {
+    const pad = 10;
+    const sortedNodes = [...visibleNodes].sort((a, b) => {
+      const aExp = a.type === 'subProcess' && a.isExpanded !== false ? 1 : 0;
+      const bExp = b.type === 'subProcess' && b.isExpanded !== false ? 1 : 0;
+      if (aExp !== bExp) return aExp - bExp;
+      const aBnd = a.type === 'boundaryEvent' ? 0 : 1;
+      const bBnd = b.type === 'boundaryEvent' ? 0 : 1;
+      return aBnd - bBnd;
+    });
+    for (const n of sortedNodes) {
+      const b = getNodeBox(n);
+      if (x >= n.x - pad && x <= n.x + b.w + pad && y >= n.y - pad && y <= n.y + b.h + pad) {
+        return { kind: 'node', id: n.id, x: n.x, y: n.y, w: b.w, h: b.h };
+      }
+    }
+    if (kind === 'association') {
+      for (const a of visibleTextAnnotations) {
+        if (x >= a.x - pad && x <= a.x + a.width + pad && y >= a.y - pad && y <= a.y + a.height + pad) {
+          return { kind: 'annotation', id: a.id, x: a.x, y: a.y, w: a.width, h: a.height };
+        }
+      }
+      for (const p of visiblePools) {
+        if (x >= p.x && x <= p.x + p.width && y >= p.y && y <= p.y + p.height) {
+          return { kind: 'pool', id: p.id, x: p.x, y: p.y, w: p.width, h: p.height };
+        }
+      }
+    }
+    return null;
+  };
+
   const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!svgRef.current) return;
 
@@ -1850,6 +2322,30 @@ export function BpmnWorkbench({
         didDragRef.current = true;
       }
       setMarquee({ ...marquee, curX, curY });
+      return;
+    }
+
+    if (draggingEdgeEnd) {
+      didDragRef.current = true;
+      const rect = svgRef.current.getBoundingClientRect();
+      const curX = e.clientX - rect.left;
+      const curY = e.clientY - rect.top;
+      setDraggingEdgeEnd({ ...draggingEdgeEnd, curX, curY });
+      return;
+    }
+
+    if (draggingEdgeLabel) {
+      didDragRef.current = true;
+      const rect = svgRef.current.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      const mouseY = e.clientY - rect.top;
+      const nextT = projectPointToPolylineT(draggingEdgeLabel.pts, { x: mouseX, y: mouseY });
+      onChangeProcess({
+        ...process,
+        edges: process.edges.map((ed) =>
+          ed.id === draggingEdgeLabel.edgeId ? { ...ed, labelT: nextT } : ed
+        ),
+      });
       return;
     }
 
@@ -1954,37 +2450,93 @@ export function BpmnWorkbench({
           };
         });
       } else if (resizingBox.targetKind === 'node') {
+        const nextNodes = process.nodes.map((n) =>
+          n.id === resizingBox.id
+            ? { ...n, x: nextX, y: nextY, width: nextW, height: nextH }
+            : n
+        );
+        const nodeDelta = {
+          x: (nextX + nextW / 2) - (resizingBox.origX + resizingBox.origW / 2),
+          y: (nextY + nextH / 2) - (resizingBox.origY + resizingBox.origH / 2),
+        };
         onChangeProcess({
           ...process,
-          nodes: process.nodes.map((n) =>
-            n.id === resizingBox.id
-              ? { ...n, x: nextX, y: nextY, width: nextW, height: nextH }
-              : n
-          ),
-          edges: process.edges.map((edge) =>
-            edge.sourceId === resizingBox.id || edge.targetId === resizingBox.id
-              ? { ...edge, waypoints: undefined }
-              : edge
-          ),
-          associations: process.associations?.map((assoc) =>
-            assoc.sourceId === resizingBox.id || assoc.targetId === resizingBox.id
-              ? { ...assoc, waypoints: undefined }
-              : assoc
-          ),
+          nodes: nextNodes,
+          edges: process.edges.map((edge) => {
+            const srcMoved = edge.sourceId === resizingBox.id;
+            const tgtMoved = edge.targetId === resizingBox.id;
+            if (!srcMoved && !tgtMoved) return edge;
+            const snap = resizingBox.edgeStartRoutes?.[edge.id];
+            const sNode = nextNodes.find((n) => n.id === edge.sourceId);
+            const tNode = nextNodes.find((n) => n.id === edge.targetId);
+            if (!snap || !sNode || !tNode) return edge;
+            return {
+              ...edge,
+              waypoints: rebaseOrthogonalWaypointsForMove(
+                snap.pts,
+                toNodeRect(sNode),
+                toNodeRect(tNode),
+                srcMoved,
+                tgtMoved,
+                srcMoved ? nodeDelta : undefined,
+                tgtMoved ? nodeDelta : undefined
+              ),
+            };
+          }),
+          associations: process.associations?.map((assoc) => {
+            const srcMoved = assoc.sourceId === resizingBox.id;
+            const tgtMoved = assoc.targetId === resizingBox.id;
+            if (!srcMoved && !tgtMoved) return assoc;
+            const snap = resizingBox.assocStartRoutes?.[assoc.id];
+            if (!snap) return assoc;
+            return {
+              ...assoc,
+              waypoints: rebaseAssociationWaypoints(
+                snap,
+                srcMoved,
+                tgtMoved,
+                nodeDelta.x,
+                nodeDelta.y,
+                assoc.sourceId,
+                assoc.targetId,
+                nextNodes,
+                process.textAnnotations || [],
+                process.pools || []
+              ),
+            };
+          }),
         });
       } else if (resizingBox.targetKind === 'textAnnotation') {
+        const nextAnns = (process.textAnnotations || []).map((a) =>
+          a.id === resizingBox.id
+            ? { ...a, x: nextX, y: nextY, width: nextW, height: nextH }
+            : a
+        );
         onChangeProcess({
           ...process,
-          textAnnotations: (process.textAnnotations || []).map((a) =>
-            a.id === resizingBox.id
-              ? { ...a, x: nextX, y: nextY, width: nextW, height: nextH }
-              : a
-          ),
-          associations: process.associations?.map((assoc) =>
-            assoc.sourceId === resizingBox.id || assoc.targetId === resizingBox.id
-              ? { ...assoc, waypoints: undefined }
-              : assoc
-          ),
+          textAnnotations: nextAnns,
+          associations: process.associations?.map((assoc) => {
+            const srcMoved = assoc.sourceId === resizingBox.id;
+            const tgtMoved = assoc.targetId === resizingBox.id;
+            if (!srcMoved && !tgtMoved) return assoc;
+            const snap = resizingBox.assocStartRoutes?.[assoc.id];
+            if (!snap) return assoc;
+            return {
+              ...assoc,
+              waypoints: rebaseAssociationWaypoints(
+                snap,
+                srcMoved,
+                tgtMoved,
+                0,
+                0,
+                assoc.sourceId,
+                assoc.targetId,
+                process.nodes,
+                nextAnns,
+                process.pools || []
+              ),
+            };
+          }),
         });
       }
       return;
@@ -2004,110 +2556,210 @@ export function BpmnWorkbench({
       const dx = snapped.x - movedPool.x;
       const dy = snapped.y - movedPool.y;
       if (dx === 0 && dy === 0) return;
-      updatePool(draggingPool.poolId, (pool) => ({
-        ...pool,
-        x: snapped.x,
-        y: snapped.y,
-        lanes: pool.lanes.map((lane) => ({
-          ...lane,
-          x: lane.x + dx,
-          y: lane.y + dy,
-        })),
-      }));
-      return;
-    }
-
-    if (draggingEdgeSeg) {
-      didDragRef.current = true;
-      const rect = svgRef.current.getBoundingClientRect();
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
-      const rawCoord =
-        draggingEdgeSeg.orientation === 'horizontal'
-          ? mouseY - draggingEdgeSeg.offset
-          : mouseX - draggingEdgeSeg.offset;
-      const nextPts = dragOrthogonalSegment(
-        draggingEdgeSeg.basePts,
-        draggingEdgeSeg.segIdx,
-        draggingEdgeSeg.orientation,
-        rawCoord,
-        draggingEdgeSeg.srcRect,
-        draggingEdgeSeg.tgtRect
+      const nextPools = (process.pools || []).map((pool) =>
+        pool.id === draggingPool.poolId
+          ? {
+              ...pool,
+              x: snapped.x,
+              y: snapped.y,
+              lanes: pool.lanes.map((lane) => ({
+                ...lane,
+                x: lane.x + dx,
+                y: lane.y + dy,
+              })),
+            }
+          : pool
       );
       onChangeProcess({
         ...process,
-        edges: process.edges.map((ed) =>
-          ed.id === draggingEdgeSeg.edgeId ? { ...ed, waypoints: nextPts } : ed
-        ),
+        pools: nextPools,
+        associations: process.associations?.map((assoc) => {
+          const srcMoved = assoc.sourceId === draggingPool.poolId;
+          const tgtMoved = assoc.targetId === draggingPool.poolId;
+          if (!srcMoved && !tgtMoved) return assoc;
+          const snap = draggingPool.assocStartRoutes[assoc.id];
+          if (!snap) return assoc;
+          return {
+            ...assoc,
+            waypoints: rebaseAssociationWaypoints(
+              snap,
+              srcMoved,
+              tgtMoved,
+              dx,
+              dy,
+              assoc.sourceId,
+              assoc.targetId,
+              process.nodes,
+              process.textAnnotations || [],
+              nextPools
+            ),
+          };
+        }),
       });
+      return;
+    }
+
+    if (pendingEdgeLineJoint) {
+      const rect = svgRef.current.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      if (Math.hypot(mx - pendingEdgeLineJoint.startX, my - pendingEdgeLineJoint.startY) >= 3) {
+        didDragRef.current = true;
+        const inserted = pendingEdgeLineJoint.basePts.map((p) => ({ ...p }));
+        const jointIndex = pendingEdgeLineJoint.segIndex + 1;
+        inserted.splice(jointIndex, 0, { x: Math.round(mx), y: Math.round(my) });
+        const nextPts = movePolylineJoint(
+          inserted,
+          jointIndex,
+          { x: Math.round(mx), y: Math.round(my) },
+          pendingEdgeLineJoint.srcShape,
+          pendingEdgeLineJoint.tgtShape,
+          pendingEdgeLineJoint.srcIsAnn,
+          pendingEdgeLineJoint.tgtIsAnn
+        );
+        onSelectElement(pendingEdgeLineJoint.id);
+        setDraggingEdgeJoint({
+          kind: pendingEdgeLineJoint.kind,
+          id: pendingEdgeLineJoint.id,
+          jointIndex,
+          basePts: nextPts,
+          srcShape: pendingEdgeLineJoint.srcShape,
+          tgtShape: pendingEdgeLineJoint.tgtShape,
+          srcIsAnn: pendingEdgeLineJoint.srcIsAnn,
+          tgtIsAnn: pendingEdgeLineJoint.tgtIsAnn,
+        });
+        setPendingEdgeLineJoint(null);
+        if (pendingEdgeLineJoint.kind === 'edge') {
+          onChangeProcess({
+            ...process,
+            edges: process.edges.map((ed) =>
+              ed.id === pendingEdgeLineJoint.id ? { ...ed, waypoints: nextPts } : ed
+            ),
+          });
+        } else {
+          onChangeProcess({
+            ...process,
+            associations: (process.associations || []).map((a) =>
+              a.id === pendingEdgeLineJoint.id ? { ...a, waypoints: nextPts } : a
+            ),
+          });
+        }
+      }
+      return;
+    }
+
+    if (draggingEdgeJoint) {
+      didDragRef.current = true;
+      const rect = svgRef.current.getBoundingClientRect();
+      const mx = Math.max(12, Math.round(e.clientX - rect.left));
+      const my = Math.max(12, Math.round(e.clientY - rect.top));
+      const nextPts = movePolylineJoint(
+        draggingEdgeJoint.basePts,
+        draggingEdgeJoint.jointIndex,
+        { x: mx, y: my },
+        draggingEdgeJoint.srcShape,
+        draggingEdgeJoint.tgtShape,
+        draggingEdgeJoint.srcIsAnn,
+        draggingEdgeJoint.tgtIsAnn
+      );
+      if (draggingEdgeJoint.kind === 'edge') {
+        onChangeProcess({
+          ...process,
+          edges: process.edges.map((ed) =>
+            ed.id === draggingEdgeJoint.id ? { ...ed, waypoints: nextPts } : ed
+          ),
+        });
+      } else {
+        onChangeProcess({
+          ...process,
+          associations: (process.associations || []).map((a) =>
+            a.id === draggingEdgeJoint.id ? { ...a, waypoints: nextPts } : a
+          ),
+        });
+      }
       return;
     }
 
     if (draggingAnnotation) {
       didDragRef.current = true;
       const rect = svgRef.current.getBoundingClientRect();
-      if (draggingAnnotation.kind === 'textAnnotation') {
-        const snapped = snapCenterToGrid(
-          e.clientX - rect.left - draggingAnnotation.offsetX,
-          e.clientY - rect.top - draggingAnnotation.offsetY,
-          draggingAnnotation.w,
-          draggingAnnotation.h,
-          BPMN_GRID,
-          12
-        );
-        const dx = snapped.x - draggingAnnotation.baseX;
-        const dy = snapped.y - draggingAnnotation.baseY;
-        const movedNodeIds = new Set(Object.keys(draggingAnnotation.groupNodeStart));
-        const movedAnnIds = new Set(Object.keys(draggingAnnotation.groupAnnStart));
-        onChangeProcess({
-          ...process,
-          nodes:
-            movedNodeIds.size > 0
-              ? process.nodes.map((n) => {
-                  const st = draggingAnnotation.groupNodeStart[n.id];
-                  return st ? { ...n, x: Math.max(20, st.x + dx), y: Math.max(20, st.y + dy) } : n;
-                })
-              : process.nodes,
-          textAnnotations: (process.textAnnotations || []).map((a) => {
-            const st = draggingAnnotation.groupAnnStart[a.id];
-            if (st) return { ...a, x: Math.max(12, st.x + dx), y: Math.max(12, st.y + dy) };
-            return a.id === draggingAnnotation.id ? { ...a, x: snapped.x, y: snapped.y } : a;
-          }),
-          edges:
-            movedNodeIds.size > 0
-              ? process.edges.map((edge) =>
-                  movedNodeIds.has(edge.sourceId) || movedNodeIds.has(edge.targetId)
-                    ? { ...edge, waypoints: undefined }
-                    : edge
-                )
-              : process.edges,
-          associations: process.associations?.map((assoc) =>
-            movedAnnIds.has(assoc.sourceId) ||
-            movedAnnIds.has(assoc.targetId) ||
-            movedNodeIds.has(assoc.sourceId) ||
-            movedNodeIds.has(assoc.targetId)
-              ? { ...assoc, waypoints: undefined }
-              : assoc
-          ),
-        });
-      } else {
-        const host = process.nodes.find((n) => n.id === draggingAnnotation.nodeId);
-        if (!host) return;
-        const ax = Math.max(12, Math.round(e.clientX - rect.left - draggingAnnotation.offsetX));
-        const ay = Math.max(12, Math.round(e.clientY - rect.top - draggingAnnotation.offsetY));
-        onChangeProcess({
-          ...process,
-          nodes: process.nodes.map((n) =>
-            n.id === host.id
-              ? {
-                  ...n,
-                  annotationOffsetX: ax - host.x,
-                  annotationOffsetY: ay - host.y,
-                }
-              : n
-          ),
-        });
-      }
+      const snapped = snapCenterToGrid(
+        e.clientX - rect.left - draggingAnnotation.offsetX,
+        e.clientY - rect.top - draggingAnnotation.offsetY,
+        draggingAnnotation.w,
+        draggingAnnotation.h,
+        BPMN_GRID,
+        12
+      );
+      const dx = snapped.x - draggingAnnotation.baseX;
+      const dy = snapped.y - draggingAnnotation.baseY;
+      const movedNodeIds = new Set(Object.keys(draggingAnnotation.groupNodeStart));
+      const movedAnnIds = new Set(Object.keys(draggingAnnotation.groupAnnStart));
+      movedAnnIds.add(draggingAnnotation.id);
+
+      const nextNodes =
+        movedNodeIds.size > 0
+          ? process.nodes.map((n) => {
+              const st = draggingAnnotation.groupNodeStart[n.id];
+              return st ? { ...n, x: Math.max(20, st.x + dx), y: Math.max(20, st.y + dy) } : n;
+            })
+          : process.nodes;
+      const nextAnns = (process.textAnnotations || []).map((a) => {
+        const st = draggingAnnotation.groupAnnStart[a.id];
+        if (st) return { ...a, x: Math.max(12, st.x + dx), y: Math.max(12, st.y + dy) };
+        return a.id === draggingAnnotation.id ? { ...a, x: snapped.x, y: snapped.y } : a;
+      });
+      onChangeProcess({
+        ...process,
+        nodes: nextNodes,
+        textAnnotations: nextAnns,
+        edges:
+          movedNodeIds.size > 0
+            ? process.edges.map((edge) => {
+                const srcMoved = movedNodeIds.has(edge.sourceId);
+                const tgtMoved = movedNodeIds.has(edge.targetId);
+                if (!srcMoved && !tgtMoved) return edge;
+                const snap = draggingAnnotation.edgeStartRoutes[edge.id];
+                const sNode = nextNodes.find((n) => n.id === edge.sourceId);
+                const tNode = nextNodes.find((n) => n.id === edge.targetId);
+                if (!snap || !sNode || !tNode) return edge;
+                return {
+                  ...edge,
+                  waypoints: rebaseOrthogonalWaypointsForMove(
+                    snap.pts,
+                    toNodeRect(sNode),
+                    toNodeRect(tNode),
+                    srcMoved,
+                    tgtMoved,
+                    srcMoved ? { x: sNode.x - snap.src.x, y: sNode.y - snap.src.y } : undefined,
+                    tgtMoved ? { x: tNode.x - snap.tgt.x, y: tNode.y - snap.tgt.y } : undefined
+                  ),
+                };
+              })
+            : process.edges,
+        associations: process.associations?.map((assoc) => {
+          const srcMoved = movedAnnIds.has(assoc.sourceId) || movedNodeIds.has(assoc.sourceId);
+          const tgtMoved = movedAnnIds.has(assoc.targetId) || movedNodeIds.has(assoc.targetId);
+          if (!srcMoved && !tgtMoved) return assoc;
+          const snap = draggingAnnotation.assocStartRoutes[assoc.id];
+          if (!snap) return assoc;
+          return {
+            ...assoc,
+            waypoints: rebaseAssociationWaypoints(
+              snap,
+              srcMoved,
+              tgtMoved,
+              dx,
+              dy,
+              assoc.sourceId,
+              assoc.targetId,
+              nextNodes,
+              nextAnns,
+              process.pools || []
+            ),
+          };
+        }),
+      });
       return;
     }
 
@@ -2122,55 +2774,164 @@ export function BpmnWorkbench({
 
     const movedNodeIds = new Set(Object.keys(dragging.groupNodeStart));
     const movedAnnIds = new Set(Object.keys(dragging.groupAnnStart));
+    const movedPoolIds = new Set(Object.keys(dragging.groupPoolStart));
+
+    const nextNodes = process.nodes.map((n) => {
+      const st = dragging.groupNodeStart[n.id];
+      if (!st) return n;
+      return { ...n, x: Math.max(20, st.x + dx), y: Math.max(20, st.y + dy) };
+    });
+    const nextAnns =
+      movedAnnIds.size > 0
+        ? (process.textAnnotations || []).map((a) => {
+            const st = dragging.groupAnnStart[a.id];
+            if (!st) return a;
+            return { ...a, x: Math.max(12, st.x + dx), y: Math.max(12, st.y + dy) };
+          })
+        : process.textAnnotations || [];
+    const nextPools =
+      movedPoolIds.size > 0
+        ? (process.pools || []).map((p) => {
+            const st = dragging.groupPoolStart[p.id];
+            if (!st) return p;
+            return {
+              ...p,
+              x: Math.max(20, st.x + dx),
+              y: Math.max(20, st.y + dy),
+              lanes: p.lanes.map((l) => {
+                const lst = st.lanes[l.id];
+                return lst ? { ...l, x: Math.max(20, lst.x + dx), y: Math.max(20, lst.y + dy) } : l;
+              }),
+            };
+          })
+        : process.pools || [];
 
     onChangeProcess({
       ...process,
-      nodes: process.nodes.map((n) => {
-        const st = dragging.groupNodeStart[n.id];
-        if (!st) return n;
-        return { ...n, x: Math.max(20, st.x + dx), y: Math.max(20, st.y + dy) };
-      }),
+      nodes: nextNodes,
       textAnnotations:
-        movedAnnIds.size > 0
-          ? (process.textAnnotations || []).map((a) => {
-              const st = dragging.groupAnnStart[a.id];
-              if (!st) return a;
-              return { ...a, x: Math.max(12, st.x + dx), y: Math.max(12, st.y + dy) };
-            })
-          : process.textAnnotations,
+        movedAnnIds.size > 0 ? nextAnns : process.textAnnotations,
       pools:
-        Object.keys(dragging.groupPoolStart).length > 0
-          ? (process.pools || []).map((p) => {
-              const st = dragging.groupPoolStart[p.id];
-              if (!st) return p;
-              return {
-                ...p,
-                x: Math.max(20, st.x + dx),
-                y: Math.max(20, st.y + dy),
-                lanes: p.lanes.map((l) => {
-                  const lst = st.lanes[l.id];
-                  return lst ? { ...l, x: Math.max(20, lst.x + dx), y: Math.max(20, lst.y + dy) } : l;
-                }),
-              };
-            })
-          : process.pools,
-      edges: process.edges.map((edge) =>
-        movedNodeIds.has(edge.sourceId) || movedNodeIds.has(edge.targetId)
-          ? { ...edge, waypoints: undefined }
-          : edge
-      ),
-      associations: process.associations?.map((assoc) =>
-        movedNodeIds.has(assoc.sourceId) ||
-        movedNodeIds.has(assoc.targetId) ||
-        movedAnnIds.has(assoc.sourceId) ||
-        movedAnnIds.has(assoc.targetId)
-          ? { ...assoc, waypoints: undefined }
-          : assoc
-      ),
+        movedPoolIds.size > 0 ? nextPools : process.pools,
+      edges: process.edges.map((edge) => {
+        const srcMoved = movedNodeIds.has(edge.sourceId);
+        const tgtMoved = movedNodeIds.has(edge.targetId);
+        if (!srcMoved && !tgtMoved) return edge;
+        const snap = dragging.edgeStartRoutes[edge.id];
+        const sNode = nextNodes.find((n) => n.id === edge.sourceId);
+        const tNode = nextNodes.find((n) => n.id === edge.targetId);
+        if (!snap || !sNode || !tNode) return edge;
+        return {
+          ...edge,
+          waypoints: rebaseOrthogonalWaypointsForMove(
+            snap.pts,
+            toNodeRect(sNode),
+            toNodeRect(tNode),
+            srcMoved,
+            tgtMoved,
+            srcMoved ? { x: sNode.x - snap.src.x, y: sNode.y - snap.src.y } : undefined,
+            tgtMoved ? { x: tNode.x - snap.tgt.x, y: tNode.y - snap.tgt.y } : undefined
+          ),
+        };
+      }),
+      associations: process.associations?.map((assoc) => {
+        const srcMoved =
+          movedNodeIds.has(assoc.sourceId) ||
+          movedAnnIds.has(assoc.sourceId) ||
+          movedPoolIds.has(assoc.sourceId);
+        const tgtMoved =
+          movedNodeIds.has(assoc.targetId) ||
+          movedAnnIds.has(assoc.targetId) ||
+          movedPoolIds.has(assoc.targetId);
+        if (!srcMoved && !tgtMoved) return assoc;
+        const snap = dragging.assocStartRoutes[assoc.id];
+        if (!snap) return assoc;
+        return {
+          ...assoc,
+          waypoints: rebaseAssociationWaypoints(
+            snap,
+            srcMoved,
+            tgtMoved,
+            dx,
+            dy,
+            assoc.sourceId,
+            assoc.targetId,
+            nextNodes,
+            nextAnns,
+            nextPools
+          ),
+        };
+      }),
     });
   };
 
   const handleSvgMouseUpOrLeave = () => {
+    if (draggingEdgeEnd) {
+      const target = findBpmnDropTargetForEnd(
+        draggingEdgeEnd.curX,
+        draggingEdgeEnd.curY,
+        draggingEdgeEnd.kind
+      );
+      if (draggingEdgeEnd.kind === 'edge' && target && target.kind === 'node') {
+        const ed = process.edges.find((item) => item.id === draggingEdgeEnd.id);
+        if (ed) {
+          const nextSourceId =
+            draggingEdgeEnd.end === 'source' ? target.id : ed.sourceId;
+          const nextTargetId =
+            draggingEdgeEnd.end === 'target' ? target.id : ed.targetId;
+          if (
+            nextSourceId !== nextTargetId &&
+            (nextSourceId !== ed.sourceId || nextTargetId !== ed.targetId)
+          ) {
+            onChangeProcess({
+              ...process,
+              edges: process.edges.map((item) =>
+                item.id === ed.id
+                  ? {
+                      ...item,
+                      sourceId: nextSourceId,
+                      targetId: nextTargetId,
+                      waypoints: undefined,
+                    }
+                  : item
+              ),
+            });
+          }
+        }
+      } else if (draggingEdgeEnd.kind === 'association' && target) {
+        const assoc = (process.associations || []).find(
+          (item) => item.id === draggingEdgeEnd.id
+        );
+        if (assoc) {
+          const nextSourceId =
+            draggingEdgeEnd.end === 'source' ? target.id : assoc.sourceId;
+          const nextTargetId =
+            draggingEdgeEnd.end === 'target' ? target.id : assoc.targetId;
+          if (
+            nextSourceId !== nextTargetId &&
+            (nextSourceId !== assoc.sourceId || nextTargetId !== assoc.targetId)
+          ) {
+            onChangeProcess({
+              ...process,
+              associations: (process.associations || []).map((item) =>
+                item.id === assoc.id
+                  ? {
+                      ...item,
+                      sourceId: nextSourceId,
+                      targetId: nextTargetId,
+                      waypoints: undefined,
+                    }
+                  : item
+              ),
+            });
+          }
+        }
+      }
+      setDraggingEdgeEnd(null);
+    }
+    if (draggingEdgeLabel) {
+      setDraggingEdgeLabel(null);
+    }
     if (marquee) {
       const mx1 = Math.min(marquee.startX, marquee.curX);
       const my1 = Math.min(marquee.startY, marquee.curY);
@@ -2199,19 +2960,11 @@ export function BpmnWorkbench({
       }
       setMarquee(null);
     }
-    if (draggingEdgeSeg) {
-      const draggedId = draggingEdgeSeg.edgeId;
-      const targetEdge = process.edges.find((ed) => ed.id === draggedId);
-      if (targetEdge?.waypoints && targetEdge.waypoints.length >= 2) {
-        const simplified = simplifyOrthogonalPoints(targetEdge.waypoints);
-        onChangeProcess({
-          ...process,
-          edges: process.edges.map((ed) =>
-            ed.id === draggedId ? { ...ed, waypoints: simplified } : ed
-          ),
-        });
-      }
-      setDraggingEdgeSeg(null);
+    if (pendingEdgeLineJoint) {
+      setPendingEdgeLineJoint(null);
+    }
+    if (draggingEdgeJoint) {
+      setDraggingEdgeJoint(null);
     }
     if (dragging) {
       setDragging(null);
@@ -2721,6 +3474,15 @@ export function BpmnWorkbench({
           <div
             ref={scrollContainerRef}
             className="flex-1 relative canvas-dot-grid overflow-auto"
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              setCanvasViewport({
+                scrollLeft: el.scrollLeft,
+                scrollTop: el.scrollTop,
+                clientWidth: el.clientWidth,
+                clientHeight: el.clientHeight,
+              });
+            }}
             onDragOver={handleCanvasDragOver}
             onDragLeave={(e) => {
               if (
@@ -2763,13 +3525,7 @@ export function BpmnWorkbench({
                 ref={svgRef}
                 width={canvasWidth}
                 height={canvasHeight}
-                className={`block ${
-                  draggingEdgeSeg
-                    ? draggingEdgeSeg.orientation === 'horizontal'
-                      ? 'cursor-ns-resize'
-                      : 'cursor-ew-resize'
-                    : ''
-                }`}
+                className={`block ${draggingEdgeJoint ? 'cursor-move' : ''}`}
                 onMouseDown={(e) => {
                   didDragRef.current = false;
                   if (e.target === svgRef.current && !isConnectMode) {
@@ -2868,10 +3624,12 @@ export function BpmnWorkbench({
                     if (isConnectMode) return;
                     const rect = svgRef.current?.getBoundingClientRect();
                     if (!rect) return;
+                    const { assocStartRoutes } = snapshotBpmnRoutes(new Set([pool.id]));
                     setDraggingPool({
                       poolId: pool.id,
                       offsetX: e.clientX - rect.left - pool.x,
                       offsetY: e.clientY - rect.top - pool.y,
+                      assocStartRoutes,
                     });
                   };
                   const resizeHandles: {
@@ -3237,6 +3995,12 @@ export function BpmnWorkbench({
                               groupPoolStart[p.id] = { x: p.x, y: p.y, lanes };
                             }
                           }
+                          const touchedIds = new Set<string>([
+                            ...Object.keys(groupNodeStart),
+                            ...Object.keys(groupAnnStart),
+                            ...Object.keys(groupPoolStart),
+                          ]);
+                          const { edgeStartRoutes, assocStartRoutes } = snapshotBpmnRoutes(touchedIds);
                           setDragging({
                             nodeId: node.id,
                             offsetX: e.clientX - rect.left - node.x,
@@ -3248,6 +4012,8 @@ export function BpmnWorkbench({
                             groupNodeStart,
                             groupAnnStart,
                             groupPoolStart,
+                            edgeStartRoutes,
+                            assocStartRoutes,
                           });
                         }}
                         className="cursor-pointer"
@@ -3326,6 +4092,9 @@ export function BpmnWorkbench({
                                 e.stopPropagation();
                                 const rect = svgRef.current?.getBoundingClientRect();
                                 if (!rect) return;
+                                const { edgeStartRoutes, assocStartRoutes } = snapshotBpmnRoutes(
+                                  new Set([node.id])
+                                );
                                 setResizingBox({
                                   targetKind: 'node',
                                   id: node.id,
@@ -3336,6 +4105,8 @@ export function BpmnWorkbench({
                                   origY: node.y,
                                   origW: box.w,
                                   origH: box.h,
+                                  edgeStartRoutes,
+                                  assocStartRoutes,
                                 });
                               }}
                             />
@@ -3348,88 +4119,10 @@ export function BpmnWorkbench({
 
                 {/* Layer 4: Message Flows, Data Associations & Text Associations */}
                 {visibleAssociations.map((assoc) => {
-                  const getShapeInfo = (
-                    refId: string
-                  ): { shape: PerimeterShape; center: DiagramPoint; isTextAnn?: boolean } | null => {
-                    const n = visibleNodes.find((item) => item.id === refId);
-                    if (n) {
-                      const b = getNodeBox(n);
-                      const kind = getBpmnShapeKind(n.type);
-                      return {
-                        shape: {
-                          x: n.x,
-                          y: n.y,
-                          w: b.w,
-                          h: b.h,
-                          shape: kind,
-                          cornerRadius: kind === 'rect' ? (n.type === 'subProcess' ? 10 : 8) : undefined,
-                        },
-                        center: { x: n.x + b.w / 2, y: n.y + b.h / 2 },
-                      };
-                    }
-                    const p = visiblePools.find((item) => item.id === refId);
-                    if (p) {
-                      return {
-                        shape: { x: p.x, y: p.y, w: p.width, h: p.height, shape: 'rect', cornerRadius: 4 },
-                        center: { x: p.x + p.width / 2, y: p.y + p.height / 2 },
-                      };
-                    }
-                    const a = visibleTextAnnotations.find((item) => item.id === refId);
-                    if (a) {
-                      return {
-                        shape: { x: a.x, y: a.y, w: a.width, h: a.height, shape: 'rect', cornerRadius: 0 },
-                        center: { x: a.x + a.width / 2, y: a.y + a.height / 2 },
-                        isTextAnn: true,
-                      };
-                    }
-                    return null;
-                  };
-
-                  const srcInfo = getShapeInfo(assoc.sourceId);
-                  const tgtInfo = getShapeInfo(assoc.targetId);
-
-                  let pts = assoc.waypoints && assoc.waypoints.length >= 2 ? assoc.waypoints.map((p) => ({ ...p })) : null;
-                  if (!pts) {
-                    if (!srcInfo || !tgtInfo) return null;
-                    const p2Target = srcInfo.isTextAnn
-                      ? {
-                          x: srcInfo.center.x < tgtInfo.center.x ? srcInfo.shape.x + srcInfo.shape.w : srcInfo.shape.x,
-                          y: srcInfo.center.y,
-                        }
-                      : srcInfo.center;
-                    const p1Target = tgtInfo.isTextAnn
-                      ? {
-                          x: tgtInfo.center.x < srcInfo.center.x ? tgtInfo.shape.x + tgtInfo.shape.w : tgtInfo.shape.x,
-                          y: tgtInfo.center.y,
-                        }
-                      : tgtInfo.center;
-
-                    const p1 = srcInfo.isTextAnn
-                      ? p2Target
-                      : intersectRayWithShapePerimeter(srcInfo.shape, p1Target);
-                    const p2 = tgtInfo.isTextAnn
-                      ? p1Target
-                      : intersectRayWithShapePerimeter(tgtInfo.shape, p2Target);
-                    pts = [p1, p2];
-                  } else if (srcInfo && tgtInfo && pts.length >= 2) {
-                    const first = pts[0];
-                    const last = pts[pts.length - 1];
-                    if (
-                      !srcInfo.isTextAnn &&
-                      Math.hypot(first.x - srcInfo.center.x, first.y - srcInfo.center.y) <= 2
-                    ) {
-                      pts[0] = intersectRayWithShapePerimeter(srcInfo.shape, pts[1]);
-                    }
-                    if (
-                      !tgtInfo.isTextAnn &&
-                      Math.hypot(last.x - tgtInfo.center.x, last.y - tgtInfo.center.y) <= 2
-                    ) {
-                      pts[pts.length - 1] = intersectRayWithShapePerimeter(
-                        tgtInfo.shape,
-                        pts[pts.length - 2]
-                      );
-                    }
-                  }
+                  const pts = computeAssociationPoints(assoc);
+                  if (!pts || pts.length < 2) return null;
+                  const srcInfo = getAssocShapeInfo(assoc.sourceId);
+                  const tgtInfo = getAssocShapeInfo(assoc.targetId);
 
                   const pathD = pts
                     .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
@@ -3440,6 +4133,26 @@ export function BpmnWorkbench({
                     assoc.kind === 'dataInputAssociation' ||
                     assoc.kind === 'dataOutputAssociation';
                   const mid = polylineMidpoint(pts);
+                  const firstPt = pts[0];
+                  const lastPt = pts[pts.length - 1];
+
+                  const startAssocEndDrag = (
+                    e: React.MouseEvent,
+                    end: 'source' | 'target'
+                  ) => {
+                    e.stopPropagation();
+                    if (!svgRef.current) return;
+                    const rect = svgRef.current.getBoundingClientRect();
+                    didDragRef.current = false;
+                    setDraggingEdgeEnd({
+                      kind: 'association',
+                      id: assoc.id,
+                      end,
+                      anchorPt: end === 'source' ? { ...lastPt } : { ...firstPt },
+                      curX: e.clientX - rect.left,
+                      curY: e.clientY - rect.top,
+                    });
+                  };
 
                   return (
                     <g
@@ -3450,7 +4163,6 @@ export function BpmnWorkbench({
                       }}
                       className="cursor-pointer"
                     >
-                      <path d={pathD} stroke="transparent" strokeWidth={12} fill="none" />
                       <path
                         d={pathD}
                         fill="none"
@@ -3466,6 +4178,40 @@ export function BpmnWorkbench({
                             : undefined
                         }
                       />
+                      {pts.slice(0, -1).map((segStart, segIdx) => {
+                        const segEnd = pts[segIdx + 1];
+                        return (
+                          <line
+                            key={`${assoc.id}_hit_${segIdx}`}
+                            x1={segStart.x}
+                            y1={segStart.y}
+                            x2={segEnd.x}
+                            y2={segEnd.y}
+                            stroke="transparent"
+                            strokeWidth={12}
+                            className="cursor-crosshair"
+                            onMouseDown={(e) => {
+                              if (e.button !== 0 || isConnectMode) return;
+                              e.stopPropagation();
+                              if (!svgRef.current || !srcInfo || !tgtInfo) return;
+                              const rect = svgRef.current.getBoundingClientRect();
+                              didDragRef.current = false;
+                              setPendingEdgeLineJoint({
+                                kind: 'association',
+                                id: assoc.id,
+                                segIndex: segIdx,
+                                startX: e.clientX - rect.left,
+                                startY: e.clientY - rect.top,
+                                basePts: pts.map((p) => ({ ...p })),
+                                srcShape: srcInfo.shape,
+                                tgtShape: tgtInfo.shape,
+                                srcIsAnn: srcInfo.isTextAnn,
+                                tgtIsAnn: tgtInfo.isTextAnn,
+                              });
+                            }}
+                          />
+                        );
+                      })}
                       {assoc.name && (
                         <g transform={`translate(${mid.x}, ${mid.y - 10})`}>
                           <rect
@@ -3481,6 +4227,78 @@ export function BpmnWorkbench({
                             {assoc.name.slice(0, 16)}
                           </text>
                         </g>
+                      )}
+                      {isSel && !isConnectMode && (
+                        <>
+                          {pts.slice(1, -1).map((jointPt, jOffset) => {
+                            const jointIdx = jOffset + 1;
+                            return (
+                              <circle
+                                key={`${assoc.id}_joint_${jointIdx}`}
+                                cx={jointPt.x}
+                                cy={jointPt.y}
+                                r={5.5}
+                                fill="#2563eb"
+                                stroke="#ffffff"
+                                strokeWidth={1.75}
+                                className="cursor-move"
+                                onClick={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  const remaining = pts.filter((_, idx) => idx !== jointIdx);
+                                  onChangeProcess({
+                                    ...process,
+                                    associations: (process.associations || []).map((a) =>
+                                      a.id === assoc.id
+                                        ? {
+                                            ...a,
+                                            waypoints:
+                                              remaining.length > 2 ? remaining : undefined,
+                                          }
+                                        : a
+                                    ),
+                                  });
+                                }}
+                                onMouseDown={(e) => {
+                                  if (e.button !== 0) return;
+                                  e.stopPropagation();
+                                  if (!srcInfo || !tgtInfo) return;
+                                  didDragRef.current = false;
+                                  setDraggingEdgeJoint({
+                                    kind: 'association',
+                                    id: assoc.id,
+                                    jointIndex: jointIdx,
+                                    basePts: pts.map((p) => ({ ...p })),
+                                    srcShape: srcInfo.shape,
+                                    tgtShape: tgtInfo.shape,
+                                    srcIsAnn: srcInfo.isTextAnn,
+                                    tgtIsAnn: tgtInfo.isTextAnn,
+                                  });
+                                }}
+                              />
+                            );
+                          })}
+                          <circle
+                            cx={firstPt.x}
+                            cy={firstPt.y}
+                            r={6}
+                            fill="#ffffff"
+                            stroke="#2563eb"
+                            strokeWidth={2}
+                            className="cursor-grab"
+                            onMouseDown={(e) => startAssocEndDrag(e, 'source')}
+                          />
+                          <circle
+                            cx={lastPt.x}
+                            cy={lastPt.y}
+                            r={6}
+                            fill="#ffffff"
+                            stroke="#2563eb"
+                            strokeWidth={2}
+                            className="cursor-grab"
+                            onMouseDown={(e) => startAssocEndDrag(e, 'target')}
+                          />
+                        </>
                       )}
                     </g>
                   );
@@ -3574,6 +4392,12 @@ export function BpmnWorkbench({
                               groupPoolStart[p.id] = { x: p.x, y: p.y, lanes };
                             }
                           }
+                          const touchedIds = new Set<string>([
+                            ...Object.keys(groupNodeStart),
+                            ...Object.keys(groupAnnStart),
+                            ...Object.keys(groupPoolStart),
+                          ]);
+                          const { edgeStartRoutes, assocStartRoutes } = snapshotBpmnRoutes(touchedIds);
                           setDragging({
                             nodeId: node.id,
                             offsetX: e.clientX - rect.left - node.x,
@@ -3585,6 +4409,8 @@ export function BpmnWorkbench({
                             groupNodeStart,
                             groupAnnStart,
                             groupPoolStart,
+                            edgeStartRoutes,
+                            assocStartRoutes,
                           });
                         }}
                         className="cursor-pointer"
@@ -4213,6 +5039,9 @@ export function BpmnWorkbench({
                                 e.stopPropagation();
                                 const rect = svgRef.current?.getBoundingClientRect();
                                 if (!rect) return;
+                                const { edgeStartRoutes, assocStartRoutes } = snapshotBpmnRoutes(
+                                  new Set([node.id])
+                                );
                                 setResizingBox({
                                   targetKind: 'node',
                                   id: node.id,
@@ -4223,6 +5052,8 @@ export function BpmnWorkbench({
                                   origY: node.y,
                                   origW: box.w,
                                   origH: box.h,
+                                  edgeStartRoutes,
+                                  assocStartRoutes,
                                 });
                               }}
                             />
@@ -4231,7 +5062,7 @@ export function BpmnWorkbench({
                     );
                   })}
 
-                {/* Layer 5b: Orthogonal Rounded Sequence Flows with Draggable Segments */}
+                {/* Layer 5b: Orthogonal Rounded Sequence Flows with Draggable Joints */}
                 {visibleEdges.map((edge) => {
                   const src = visibleNodes.find((n) => n.id === edge.sourceId);
                   const tgt = visibleNodes.find((n) => n.id === edge.targetId);
@@ -4255,14 +5086,45 @@ export function BpmnWorkbench({
                     isGateway: isGatewayType(tgt.type),
                     shape: getBpmnShapeKind(tgt.type),
                   };
+                  const srcShape: PerimeterShape = {
+                    x: srcRect.x,
+                    y: srcRect.y,
+                    w: srcRect.w,
+                    h: srcRect.h,
+                    shape: srcRect.shape || 'rect',
+                    cornerRadius:
+                      srcRect.shape === 'rect'
+                        ? src.type === 'subProcess'
+                          ? 10
+                          : 8
+                        : undefined,
+                  };
+                  const tgtShape: PerimeterShape = {
+                    x: tgtRect.x,
+                    y: tgtRect.y,
+                    w: tgtRect.w,
+                    h: tgtRect.h,
+                    shape: tgtRect.shape || 'rect',
+                    cornerRadius:
+                      tgtRect.shape === 'rect'
+                        ? tgt.type === 'subProcess'
+                          ? 10
+                          : 8
+                        : undefined,
+                  };
 
-                  const pts = getEdgeOrthogonalPoints(edge.waypoints, srcRect, tgtRect);
+                  const pts = getEdgeOrthogonalPoints(
+                    edge.waypoints,
+                    srcRect,
+                    tgtRect,
+                    buildEdgeObstacles(new Set([src.id, tgt.id]))
+                  );
                   if (pts.length < 2) return null;
 
                   const pathD = buildRoundedOrthogonalPath(pts, 10);
-                  const segments = getEdgeSegments(pts);
                   const startPt = pts[0];
                   const secondPt = pts[1];
+                  const endPt = pts[pts.length - 1];
 
                   const isSel = selectedElementId === edge.id;
                   const edgeErrors = (diagnosticsByTarget.get(edge.id) || []).filter(
@@ -4283,51 +5145,27 @@ export function BpmnWorkbench({
                     edge.name ||
                     (edge.isDefault ? 'Default' : edge.conditionExpression || '')
                   ).trim();
-                  const labelLayout = rawLabel ? computeEdgeLabelLayout(rawLabel, pts) : null;
+                  const labelLayout = rawLabel
+                    ? computeEdgeLabelLayout(rawLabel, pts, edge.labelT ?? 0.5)
+                    : null;
 
-                  const startSegDrag = (
+                  const startEdgeEndDrag = (
                     e: React.MouseEvent,
-                    segIdx: number,
-                    orientation: 'horizontal' | 'vertical'
+                    end: 'source' | 'target'
                   ) => {
                     e.stopPropagation();
                     if (!svgRef.current) return;
-                    didDragRef.current = false;
                     const rect = svgRef.current.getBoundingClientRect();
-                    const mouseX = e.clientX - rect.left;
-                    const mouseY = e.clientY - rect.top;
-                    const segStart = pts[segIdx];
-                    const offset =
-                      orientation === 'horizontal' ? mouseY - segStart.y : mouseX - segStart.x;
-                    onSelectElement(edge.id);
-                    setDraggingEdgeSeg({
-                      edgeId: edge.id,
-                      segIdx,
-                      orientation,
-                      offset,
-                      basePts: pts.map((p) => ({ ...p })),
-                      srcRect,
-                      tgtRect,
+                    didDragRef.current = false;
+                    setDraggingEdgeEnd({
+                      kind: 'edge',
+                      id: edge.id,
+                      end,
+                      anchorPt: end === 'source' ? { ...endPt } : { ...startPt },
+                      curX: e.clientX - rect.left,
+                      curY: e.clientY - rect.top,
                     });
                   };
-
-                  // Find segment nearest label midpoint so dragging the label also drags that segment
-                  const labelSeg =
-                    segments.find((s) => {
-                      const mid = findPolylineMidpointWithSegment(pts).point;
-                      if (s.orientation === 'horizontal') {
-                        return (
-                          Math.abs(s.p1.y - mid.y) <= 2 &&
-                          mid.x >= Math.min(s.p1.x, s.p2.x) - 2 &&
-                          mid.x <= Math.max(s.p1.x, s.p2.x) + 2
-                        );
-                      }
-                      return (
-                        Math.abs(s.p1.x - mid.x) <= 2 &&
-                        mid.y >= Math.min(s.p1.y, s.p2.y) - 2 &&
-                        mid.y <= Math.max(s.p1.y, s.p2.y) + 2
-                      );
-                    }) || segments[0];
 
                   return (
                     <g
@@ -4353,62 +5191,110 @@ export function BpmnWorkbench({
                         }
                       />
 
-                      {/* Interactive hit targets per orthogonal segment */}
-                      {segments.map((seg) => (
-                        <line
-                          key={`${edge.id}_seg_${seg.index}`}
-                          x1={seg.p1.x}
-                          y1={seg.p1.y}
-                          x2={seg.p2.x}
-                          y2={seg.p2.y}
-                          stroke="transparent"
-                          strokeWidth={14}
-                          className={
-                            seg.orientation === 'horizontal'
-                              ? 'cursor-ns-resize'
-                              : 'cursor-ew-resize'
-                          }
-                          onMouseDown={(e) => startSegDrag(e, seg.index, seg.orientation)}
-                        />
-                      ))}
+                      {/* Per-segment hit targets: drag on line creates a new movable joint */}
+                      {pts.slice(0, -1).map((segStart, segIdx) => {
+                        const segEnd = pts[segIdx + 1];
+                        return (
+                          <line
+                            key={`${edge.id}_seg_${segIdx}`}
+                            x1={segStart.x}
+                            y1={segStart.y}
+                            x2={segEnd.x}
+                            y2={segEnd.y}
+                            stroke="transparent"
+                            strokeWidth={14}
+                            className="cursor-crosshair"
+                            onMouseDown={(e) => {
+                              if (e.button !== 0 || isConnectMode) return;
+                              e.stopPropagation();
+                              if (!svgRef.current) return;
+                              const rect = svgRef.current.getBoundingClientRect();
+                              didDragRef.current = false;
+                              setPendingEdgeLineJoint({
+                                kind: 'edge',
+                                id: edge.id,
+                                segIndex: segIdx,
+                                startX: e.clientX - rect.left,
+                                startY: e.clientY - rect.top,
+                                basePts: pts.map((p) => ({ ...p })),
+                                srcShape,
+                                tgtShape,
+                              });
+                            }}
+                          />
+                        );
+                      })}
 
-                      {/* Drag grip indicators when sequence flow is selected */}
-                      {isSel &&
-                        segments
-                          .filter((seg) => seg.length >= 24)
-                          .map((seg) => {
-                            const mx = (seg.p1.x + seg.p2.x) / 2;
-                            const my = (seg.p1.y + seg.p2.y) / 2;
-                            return seg.orientation === 'horizontal' ? (
-                              <rect
-                                key={`${edge.id}_grip_${seg.index}`}
-                                x={mx - 8}
-                                y={my - 3}
-                                width={16}
-                                height={6}
-                                rx={3}
+                      {/* Movable Joint Dots + Reconnectable Start & End Handles */}
+                      {isSel && !isConnectMode && (
+                        <>
+                          {pts.slice(1, -1).map((jointPt, jOffset) => {
+                            const jointIdx = jOffset + 1;
+                            return (
+                              <circle
+                                key={`${edge.id}_joint_${jointIdx}`}
+                                cx={jointPt.x}
+                                cy={jointPt.y}
+                                r={5.5}
                                 fill="#2563eb"
                                 stroke="#ffffff"
-                                strokeWidth={1.2}
-                                className="cursor-ns-resize"
-                                onMouseDown={(e) => startSegDrag(e, seg.index, 'horizontal')}
-                              />
-                            ) : (
-                              <rect
-                                key={`${edge.id}_grip_${seg.index}`}
-                                x={mx - 3}
-                                y={my - 8}
-                                width={6}
-                                height={16}
-                                rx={3}
-                                fill="#2563eb"
-                                stroke="#ffffff"
-                                strokeWidth={1.2}
-                                className="cursor-ew-resize"
-                                onMouseDown={(e) => startSegDrag(e, seg.index, 'vertical')}
+                                strokeWidth={1.75}
+                                className="cursor-move"
+                                onClick={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  const remaining = pts.filter((_, idx) => idx !== jointIdx);
+                                  onChangeProcess({
+                                    ...process,
+                                    edges: process.edges.map((ed) =>
+                                      ed.id === edge.id
+                                        ? {
+                                            ...ed,
+                                            waypoints:
+                                              remaining.length > 2 ? remaining : undefined,
+                                          }
+                                        : ed
+                                    ),
+                                  });
+                                }}
+                                onMouseDown={(e) => {
+                                  if (e.button !== 0) return;
+                                  e.stopPropagation();
+                                  didDragRef.current = false;
+                                  setDraggingEdgeJoint({
+                                    kind: 'edge',
+                                    id: edge.id,
+                                    jointIndex: jointIdx,
+                                    basePts: pts.map((p) => ({ ...p })),
+                                    srcShape,
+                                    tgtShape,
+                                  });
+                                }}
                               />
                             );
                           })}
+                          <circle
+                            cx={startPt.x}
+                            cy={startPt.y}
+                            r={6}
+                            fill="#ffffff"
+                            stroke="#2563eb"
+                            strokeWidth={2}
+                            className="cursor-grab"
+                            onMouseDown={(e) => startEdgeEndDrag(e, 'source')}
+                          />
+                          <circle
+                            cx={endPt.x}
+                            cy={endPt.y}
+                            r={6}
+                            fill="#ffffff"
+                            stroke="#2563eb"
+                            strokeWidth={2}
+                            className="cursor-grab"
+                            onMouseDown={(e) => startEdgeEndDrag(e, 'target')}
+                          />
+                        </>
+                      )}
 
                       {edge.isDefault && (
                         <line
@@ -4424,17 +5310,15 @@ export function BpmnWorkbench({
                       {labelLayout && (
                         <g
                           transform={`translate(${labelLayout.x}, ${labelLayout.y})`}
-                          className={
-                            labelSeg
-                              ? labelSeg.orientation === 'horizontal'
-                                ? 'cursor-ns-resize'
-                                : 'cursor-ew-resize'
-                              : 'cursor-pointer'
-                          }
+                          className="cursor-grab active:cursor-grabbing"
                           onMouseDown={(e) => {
-                            if (labelSeg) {
-                              startSegDrag(e, labelSeg.index, labelSeg.orientation);
-                            }
+                            e.stopPropagation();
+                            didDragRef.current = false;
+                            onSelectElement(edge.id);
+                            setDraggingEdgeLabel({
+                              edgeId: edge.id,
+                              pts: pts.map((p) => ({ ...p })),
+                            });
                           }}
                         >
                           <rect
@@ -4511,6 +5395,11 @@ export function BpmnWorkbench({
                         for (const a of process.textAnnotations || []) {
                           if (groupIds.has(a.id)) groupAnnStart[a.id] = { x: a.x, y: a.y };
                         }
+                        const touchedIds = new Set<string>([
+                          ...Object.keys(groupNodeStart),
+                          ...Object.keys(groupAnnStart),
+                        ]);
+                        const { edgeStartRoutes, assocStartRoutes } = snapshotBpmnRoutes(touchedIds);
                         setDraggingAnnotation({
                           kind: 'textAnnotation',
                           id: ann.id,
@@ -4522,6 +5411,8 @@ export function BpmnWorkbench({
                           baseY: ann.y,
                           groupNodeStart,
                           groupAnnStart,
+                          edgeStartRoutes,
+                          assocStartRoutes,
                         });
                       }}
                       onClick={(e) => {
@@ -4591,6 +5482,7 @@ export function BpmnWorkbench({
                               e.stopPropagation();
                               const rect = svgRef.current?.getBoundingClientRect();
                               if (!rect) return;
+                              const { assocStartRoutes } = snapshotBpmnRoutes(new Set([ann.id]));
                               setResizingBox({
                                 targetKind: 'textAnnotation',
                                 id: ann.id,
@@ -4601,6 +5493,7 @@ export function BpmnWorkbench({
                                 origY: ann.y,
                                 origW: ann.width,
                                 origH: ann.height,
+                                assocStartRoutes,
                               });
                             }}
                           />
@@ -4609,92 +5502,47 @@ export function BpmnWorkbench({
                   );
                 })}
 
-                {/* Visual Text Annotations on BPMN Canvas */}
-                {visibleNodes
-                  .filter((n) => Boolean(n.annotation && n.annotation.trim()))
-                  .map((node) => {
-                    const box = getNodeBox(node);
-                    const ax =
-                      node.annotationOffsetX !== undefined
-                        ? Math.max(12, node.x + node.annotationOffsetX)
-                        : node.x + box.w + 26;
-                    const ay =
-                      node.annotationOffsetY !== undefined
-                        ? Math.max(12, node.y + node.annotationOffsetY)
-                        : Math.max(12, node.y - 44);
-                    const nodeCenterX = node.x + box.w / 2;
-                    const nodeCenterY = node.y + box.h / 2;
-                    const lineTargetX = ax + 80 < nodeCenterX ? ax + 160 : ax;
-                    const lineTargetY = ay + 17;
-                    const nodeShapeKind = getBpmnShapeKind(node.type);
-                    const nodeBorderPt = intersectRayWithShapePerimeter(
-                      {
-                        x: node.x,
-                        y: node.y,
-                        w: box.w,
-                        h: box.h,
-                        shape: nodeShapeKind,
-                        cornerRadius:
-                          nodeShapeKind === 'rect'
-                            ? node.type === 'subProcess'
-                              ? 10
-                              : 8
-                            : undefined,
-                      },
-                      { x: lineTargetX, y: lineTargetY }
-                    );
-                    return (
-                      <g
-                        key={`ann_${node.id}`}
-                        onMouseDown={(e) => {
-                          if (isConnectMode) return;
-                          const rect = svgRef.current?.getBoundingClientRect();
-                          if (!rect) return;
-                          setDraggingAnnotation({
-                            kind: 'nodeAnnotation',
-                            nodeId: node.id,
-                            offsetX: e.clientX - rect.left - ax,
-                            offsetY: e.clientY - rect.top - ay,
-                          });
-                        }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (didDragRef.current) return;
-                          onSelectElement(node.id);
-                          focusNodeAnnotationField();
-                        }}
-                        className="cursor-move"
-                      >
-                        <line
-                          x1={nodeBorderPt.x}
-                          y1={nodeBorderPt.y}
-                          x2={lineTargetX}
-                          y2={lineTargetY}
-                          stroke="#64748b"
-                          strokeWidth={1.25}
-                          strokeDasharray="3 3"
-                        />
-                        <path
-                          d={`M ${ax + 8} ${ay} L ${ax} ${ay} L ${ax} ${ay + 34} L ${ax + 8} ${ay + 34}`}
-                          fill="none"
-                          stroke="#475569"
-                          strokeWidth={1.5}
-                        />
+                {draggingEdgeEnd && (() => {
+                  const hoverTarget = findBpmnDropTargetForEnd(
+                    draggingEdgeEnd.curX,
+                    draggingEdgeEnd.curY,
+                    draggingEdgeEnd.kind
+                  );
+                  return (
+                    <g pointerEvents="none">
+                      {hoverTarget && (
                         <rect
-                          x={ax + 1}
-                          y={ay}
-                          width={160}
-                          height={34}
-                          fill="#fffbeb"
-                          fillOpacity={0.92}
+                          x={hoverTarget.x - 4}
+                          y={hoverTarget.y - 4}
+                          width={hoverTarget.w + 8}
+                          height={hoverTarget.h + 8}
+                          rx={8}
+                          fill="none"
+                          stroke="#2563eb"
+                          strokeWidth={2}
+                          strokeDasharray="4 2"
                         />
-                        <text x={ax + 8} y={ay + 21} className="text-[11px] fill-slate-800">
-                          {(node.annotation || '').slice(0, 24)}
-                          {(node.annotation || '').length > 24 ? '…' : ''}
-                        </text>
-                      </g>
-                    );
-                  })}
+                      )}
+                      <line
+                        x1={draggingEdgeEnd.anchorPt.x}
+                        y1={draggingEdgeEnd.anchorPt.y}
+                        x2={draggingEdgeEnd.curX}
+                        y2={draggingEdgeEnd.curY}
+                        stroke="#2563eb"
+                        strokeWidth={2}
+                        strokeDasharray="5 3"
+                      />
+                      <circle
+                        cx={draggingEdgeEnd.curX}
+                        cy={draggingEdgeEnd.curY}
+                        r={5}
+                        fill="#2563eb"
+                        stroke="#ffffff"
+                        strokeWidth={1.5}
+                      />
+                    </g>
+                  );
+                })()}
 
                 {marquee && (
                   <rect
@@ -4712,12 +5560,23 @@ export function BpmnWorkbench({
                 )}
               </svg>
 
-              {/* Floating Context Menu next to Selected Symbol */}
-              {selectedNode &&
+              {/* Floating Context Menu next to Selected Symbol (hidden while dragging) */}
+              {!dragging &&
+                !draggingPool &&
+                !draggingAnnotation &&
+                !resizingBox &&
+                !draggingEdgeJoint &&
+                !draggingEdgeLabel &&
+                !draggingEdgeEnd &&
+                !marquee &&
+                selectedNode &&
                 (() => {
                   const box = getNodeBox(selectedNode);
-                  const menuLeft = selectedNode.x + box.w + 10;
-                  const menuTop = Math.max(8, selectedNode.y);
+                  const { left: menuLeft, top: menuTop } = clampPopupToViewport(
+                    { x: selectedNode.x, y: selectedNode.y, w: box.w, h: box.h },
+                    { w: 158, h: 38 },
+                    canvasViewport
+                  );
                   const isConnectingFromHere =
                     isConnectMode && connectSourceId === selectedNode.id;
                   const calledProc =
@@ -4728,7 +5587,7 @@ export function BpmnWorkbench({
                     <div
                       style={{ left: menuLeft, top: menuTop }}
                       onClick={(e) => e.stopPropagation()}
-                      className="absolute z-20 flex flex-col gap-1.5"
+                      className="absolute z-50 flex flex-col gap-1.5"
                     >
                       <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1">
                         {selectedNode.type === 'subProcess' && onChangeActiveSubProcessId && (
@@ -4781,14 +5640,18 @@ export function BpmnWorkbench({
                         </button>
                         <button
                           type="button"
-                          title="Edit annotation in properties panel"
-                          aria-label="Edit annotation in properties panel"
-                          onClick={focusNodeAnnotationField}
-                          className={`p-1.5 rounded transition-colors cursor-pointer ${
-                            selectedNode.annotation
-                              ? 'bg-amber-50 text-amber-700 hover:bg-amber-100'
-                              : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-                          }`}
+                          title="Add standalone text annotation linked to this symbol"
+                          aria-label="Add standalone text annotation"
+                          onClick={() =>
+                            addTextAnnotationAttachedTo({
+                              id: selectedNode.id,
+                              x: selectedNode.x,
+                              y: selectedNode.y,
+                              w: box.w,
+                              h: box.h,
+                            })
+                          }
+                          className="p-1.5 rounded text-slate-700 hover:bg-amber-50 hover:text-amber-700 transition-colors cursor-pointer"
                         >
                           <MessageSquarePlus className="w-3.5 h-3.5" />
                         </button>
@@ -4816,7 +5679,15 @@ export function BpmnWorkbench({
                 })()}
 
               {/* Floating Mini Menu next to Selected Connection */}
-              {selectedEdge &&
+              {!dragging &&
+                !draggingPool &&
+                !draggingAnnotation &&
+                !resizingBox &&
+                !draggingEdgeJoint &&
+                !draggingEdgeLabel &&
+                !draggingEdgeEnd &&
+                !marquee &&
+                selectedEdge &&
                 (() => {
                   const src = visibleNodes.find((n) => n.id === selectedEdge.sourceId);
                   const tgt = visibleNodes.find((n) => n.id === selectedEdge.targetId);
@@ -4840,7 +5711,8 @@ export function BpmnWorkbench({
                       h: tBox.h,
                       isGateway: isGatewayType(tgt.type),
                       shape: getBpmnShapeKind(tgt.type),
-                    }
+                    },
+                    buildEdgeObstacles(new Set([src.id, tgt.id]))
                   );
                   const mid = findPolylineMidpointWithSegment(pts).point;
                   const rawLabel = (
@@ -4849,16 +5721,27 @@ export function BpmnWorkbench({
                       ? 'Default'
                       : selectedEdge.conditionExpression || '')
                   ).trim();
-                  const labelLayout = rawLabel ? computeEdgeLabelLayout(rawLabel, pts) : null;
-                  const menuX = labelLayout
-                    ? labelLayout.x + labelLayout.boxW / 2 + 10
-                    : mid.x + 12;
-                  const menuY = Math.max(8, (labelLayout ? labelLayout.y : mid.y) - 16);
+                  const labelLayout = rawLabel
+                    ? computeEdgeLabelLayout(rawLabel, pts, selectedEdge.labelT ?? 0.5)
+                    : null;
+                  const anchorBox = labelLayout
+                    ? {
+                        x: labelLayout.x - labelLayout.boxW / 2,
+                        y: labelLayout.y - labelLayout.boxH / 2,
+                        w: labelLayout.boxW,
+                        h: labelLayout.boxH,
+                      }
+                    : { x: mid.x - 4, y: mid.y - 16, w: 8, h: 32 };
+                  const { left: menuX, top: menuY } = clampPopupToViewport(
+                    anchorBox,
+                    { w: 40, h: 36 },
+                    canvasViewport
+                  );
                   return (
                     <div
                       style={{ left: menuX, top: menuY }}
                       onClick={(e) => e.stopPropagation()}
-                      className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                      className="absolute z-50 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
                     >
                       <button
                         type="button"
@@ -4873,95 +5756,184 @@ export function BpmnWorkbench({
                   );
                 })()}
 
+              {/* Floating Mini Menu next to Selected Association */}
+              {!dragging &&
+                !draggingPool &&
+                !draggingAnnotation &&
+                !resizingBox &&
+                !draggingEdgeJoint &&
+                !draggingEdgeLabel &&
+                !draggingEdgeEnd &&
+                !marquee &&
+                selectedAssociation &&
+                (() => {
+                  const pts = computeAssociationPoints(selectedAssociation);
+                  if (!pts || pts.length < 2) return null;
+                  const mid = polylineMidpoint(pts);
+                  const { left: menuX, top: menuY } = clampPopupToViewport(
+                    { x: mid.x - 4, y: mid.y - 16, w: 8, h: 32 },
+                    { w: 40, h: 36 },
+                    canvasViewport
+                  );
+                  return (
+                    <div
+                      style={{ left: menuX, top: menuY }}
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute z-50 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                    >
+                      <button
+                        type="button"
+                        title="Delete association"
+                        aria-label="Delete association"
+                        onClick={deleteSelected}
+                        className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })()}
+
               {/* Floating Mini Menu next to Selected Pool */}
-              {selectedPool && (
-                <div
-                  style={{
-                    left: selectedPool.x + selectedPool.width + 10,
-                    top: Math.max(8, selectedPool.y),
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
-                >
-                  <button
-                    type="button"
-                    title="Add swimlane to pool"
-                    aria-label="Add swimlane to pool"
-                    onClick={() => addLaneToPool(selectedPool)}
-                    className="px-2 py-1 rounded text-[11px] font-medium text-slate-700 hover:bg-slate-100 hover:text-blue-700 transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>Lane</span>
-                  </button>
-                  <ObjectColorPickerButton
-                    value={selectedPool.backgroundColor}
-                    onChange={(color: ObjectBackgroundColor) =>
-                      updatePool(selectedPool.id, (p) => ({
-                        ...p,
-                        backgroundColor: color,
-                      }))
-                    }
-                  />
-                  <button
-                    type="button"
-                    title="Delete pool"
-                    aria-label="Delete pool"
-                    onClick={deleteSelected}
-                    className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
+              {!dragging &&
+                !draggingPool &&
+                !draggingAnnotation &&
+                !resizingBox &&
+                !draggingEdgeJoint &&
+                !draggingEdgeLabel &&
+                !draggingEdgeEnd &&
+                !marquee &&
+                selectedPool &&
+                (() => {
+                  const { left, top } = clampPopupToViewport(
+                    {
+                      x: selectedPool.x,
+                      y: selectedPool.y,
+                      w: selectedPool.width,
+                      h: selectedPool.height,
+                    },
+                    { w: 146, h: 38 },
+                    canvasViewport
+                  );
+                  return (
+                    <div
+                      style={{ left, top }}
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute z-50 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                    >
+                      <button
+                        type="button"
+                        title="Add swimlane to pool"
+                        aria-label="Add swimlane to pool"
+                        onClick={() => addLaneToPool(selectedPool)}
+                        className="px-2 py-1 rounded text-[11px] font-medium text-slate-700 hover:bg-slate-100 hover:text-blue-700 transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Lane</span>
+                      </button>
+                      <ObjectColorPickerButton
+                        value={selectedPool.backgroundColor}
+                        onChange={(color: ObjectBackgroundColor) =>
+                          updatePool(selectedPool.id, (p) => ({
+                            ...p,
+                            backgroundColor: color,
+                          }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        title="Delete pool"
+                        aria-label="Delete pool"
+                        onClick={deleteSelected}
+                        className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })()}
 
               {/* Floating Mini Menu next to Selected Lane */}
-              {selectedLaneInfo && (
-                <div
-                  style={{
-                    left: selectedLaneInfo.lane.x + selectedLaneInfo.lane.width + 10,
-                    top: Math.max(8, selectedLaneInfo.lane.y),
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
-                >
-                  <ObjectColorPickerButton
-                    value={selectedLaneInfo.lane.backgroundColor}
-                    onChange={(color: ObjectBackgroundColor) =>
-                      updatePool(selectedLaneInfo.pool.id, (p) => ({
-                        ...p,
-                        lanes: p.lanes.map((l) =>
-                          l.id === selectedLaneInfo.lane.id
-                            ? { ...l, backgroundColor: color }
-                            : l
-                        ),
-                      }))
-                    }
-                  />
-                  <button
-                    type="button"
-                    title="Delete lane"
-                    aria-label="Delete lane"
-                    onClick={deleteSelected}
-                    className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
+              {!dragging &&
+                !draggingPool &&
+                !draggingAnnotation &&
+                !resizingBox &&
+                !draggingEdgeJoint &&
+                !draggingEdgeLabel &&
+                !draggingEdgeEnd &&
+                !marquee &&
+                selectedLaneInfo &&
+                (() => {
+                  const { left, top } = clampPopupToViewport(
+                    {
+                      x: selectedLaneInfo.lane.x,
+                      y: selectedLaneInfo.lane.y,
+                      w: selectedLaneInfo.lane.width,
+                      h: selectedLaneInfo.lane.height,
+                    },
+                    { w: 74, h: 38 },
+                    canvasViewport
+                  );
+                  return (
+                    <div
+                      style={{ left, top }}
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute z-50 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                    >
+                      <ObjectColorPickerButton
+                        value={selectedLaneInfo.lane.backgroundColor}
+                        onChange={(color: ObjectBackgroundColor) =>
+                          updatePool(selectedLaneInfo.pool.id, (p) => ({
+                            ...p,
+                            lanes: p.lanes.map((l) =>
+                              l.id === selectedLaneInfo.lane.id
+                                ? { ...l, backgroundColor: color }
+                                : l
+                            ),
+                          }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        title="Delete lane"
+                        aria-label="Delete lane"
+                        onClick={deleteSelected}
+                        className="p-1.5 rounded text-slate-700 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })()}
 
               {/* Floating Mini Menu next to Selected Text Annotation */}
-              {selectedTextAnnotation &&
+              {!dragging &&
+                !draggingPool &&
+                !draggingAnnotation &&
+                !resizingBox &&
+                !draggingEdgeJoint &&
+                !draggingEdgeLabel &&
+                !draggingEdgeEnd &&
+                !marquee &&
+                selectedTextAnnotation &&
                 (() => {
                   const isConnectingFromAnn =
                     isConnectMode && connectSourceId === selectedTextAnnotation.id;
+                  const { left, top } = clampPopupToViewport(
+                    {
+                      x: selectedTextAnnotation.x,
+                      y: selectedTextAnnotation.y,
+                      w: selectedTextAnnotation.width,
+                      h: selectedTextAnnotation.height,
+                    },
+                    { w: 108, h: 38 },
+                    canvasViewport
+                  );
                   return (
                     <div
-                      style={{
-                        left: selectedTextAnnotation.x + selectedTextAnnotation.width + 10,
-                        top: Math.max(8, selectedTextAnnotation.y),
-                      }}
+                      style={{ left, top }}
                       onClick={(e) => e.stopPropagation()}
-                      className="absolute z-20 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
+                      className="absolute z-50 flex items-center gap-1 bg-white border border-slate-200 rounded-md shadow-md p-1"
                     >
                       <button
                         type="button"
@@ -5166,23 +6138,6 @@ export function BpmnWorkbench({
                       <Wand2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Annotation
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={activeSubProcessNode.annotation || ''}
-                    onChange={(e) =>
-                      updateNode(activeSubProcessNode.id, (n) => ({
-                        ...n,
-                        annotation: e.target.value,
-                      }))
-                    }
-                    placeholder="Add workflow note for this sub-process..."
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
                 </div>
                 <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                   <input
@@ -5454,58 +6409,116 @@ export function BpmnWorkbench({
                   </div>
                 )}
 
-                {isEventType(selectedNode.type) && (
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Event Type
-                    </label>
-                    <select
-                      value={selectedNode.type}
-                      onChange={(e) => {
-                        const nextType = e.target.value as BpmnEventNodeType;
-                        const defBox = defaultBpmnNodeSize(nextType);
-                        updateNode(selectedNode.id, (n) => {
-                          const allowedDefs =
-                            ALLOWED_EVENT_DEFINITIONS_BY_TYPE[nextType];
-                          const currentDef = n.eventDefinition || 'none';
-                          const nextDef = allowedDefs.includes(currentDef)
-                            ? currentDef
-                            : getDefaultEventDefinitionForType(nextType);
-                          return {
-                            ...n,
-                            type: nextType,
-                            width: defBox.w,
-                            height: defBox.h,
-                            eventDefinition: nextDef,
-                            cancelActivity:
-                              nextType === 'boundaryEvent'
-                                ? n.cancelActivity ?? true
-                                : nextType === 'startEvent' &&
-                                  nextDef !== 'none' &&
-                                  n.cancelActivity === false
-                                ? false
-                                : undefined,
-                            attachedToNodeId:
-                              nextType === 'boundaryEvent'
-                                ? n.attachedToNodeId
-                                : undefined,
-                            attachedToElementId:
-                              nextType === 'boundaryEvent'
-                                ? n.attachedToElementId
-                                : undefined,
-                          };
-                        });
-                      }}
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
-                    >
-                      {EVENT_TYPE_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
+                {isEventType(selectedNode.type) && (() => {
+                  const selectedEventVariantKey: EventVariantChoiceKey =
+                    selectedNode.type === 'startEvent'
+                      ? selectedNode.cancelActivity === false
+                        ? 'startEvent_nonInterrupting'
+                        : 'startEvent_interrupting'
+                      : selectedNode.type === 'boundaryEvent'
+                      ? selectedNode.cancelActivity === false
+                        ? 'boundaryEvent_nonInterrupting'
+                        : 'boundaryEvent_interrupting'
+                      : (selectedNode.type as EventVariantChoiceKey);
+                  const activeOpt =
+                    EVENT_TYPE_OPTIONS.find((o) => o.key === selectedEventVariantKey) ||
+                    EVENT_TYPE_OPTIONS[0];
+                  return (
+                    <div ref={eventMenuContainerRef} className="relative">
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Event Type
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenEventDropdown((prev) => (prev === 'type' ? null : 'type'))
+                        }
+                        className="w-full px-2.5 py-1.5 text-left text-xs border border-slate-200 rounded-md bg-white hover:border-slate-300 flex items-center justify-between gap-2 cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-slate-900 truncate">
+                            {activeOpt.label}
+                          </div>
+                          <div className="text-[10px] text-slate-500 truncate">
+                            {activeOpt.description}
+                          </div>
+                        </div>
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      </button>
+                      {openEventDropdown === 'type' && (
+                        <div className="absolute z-40 mt-1 left-0 right-0 max-h-72 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg p-1 space-y-0.5">
+                          {EVENT_TYPE_OPTIONS.map((opt) => {
+                            const isCurrent = opt.key === selectedEventVariantKey;
+                            return (
+                              <button
+                                key={opt.key}
+                                type="button"
+                                onClick={() => {
+                                  const nextType = opt.nodeType;
+                                  const defBox = defaultBpmnNodeSize(nextType);
+                                  updateNode(selectedNode.id, (n) => {
+                                    const allowedDefs =
+                                      ALLOWED_EVENT_DEFINITIONS_BY_TYPE[nextType];
+                                    const currentDef = n.eventDefinition || 'none';
+                                    let nextDef = allowedDefs.includes(currentDef)
+                                      ? currentDef
+                                      : getDefaultEventDefinitionForType(nextType);
+                                    if (
+                                      opt.nonInterrupting &&
+                                      nextType === 'startEvent' &&
+                                      nextDef === 'none'
+                                    ) {
+                                      nextDef = 'timer';
+                                    }
+                                    return {
+                                      ...n,
+                                      type: nextType,
+                                      width: defBox.w,
+                                      height: defBox.h,
+                                      eventDefinition: nextDef,
+                                      cancelActivity:
+                                        nextType === 'boundaryEvent'
+                                          ? !opt.nonInterrupting
+                                          : nextType === 'startEvent'
+                                          ? opt.nonInterrupting
+                                            ? false
+                                            : undefined
+                                          : undefined,
+                                      attachedToNodeId:
+                                        nextType === 'boundaryEvent'
+                                          ? n.attachedToNodeId
+                                          : undefined,
+                                      attachedToElementId:
+                                        nextType === 'boundaryEvent'
+                                          ? n.attachedToElementId
+                                          : undefined,
+                                    };
+                                  });
+                                  setOpenEventDropdown(null);
+                                }}
+                                className={`w-full text-left px-2 py-1.5 rounded text-xs transition-colors cursor-pointer ${
+                                  isCurrent
+                                    ? 'bg-blue-50 text-blue-900'
+                                    : 'hover:bg-slate-50 text-slate-800'
+                                }`}
+                              >
+                                <div className="font-medium flex items-center justify-between gap-1.5">
+                                  <span>{opt.label}</span>
+                                  {isCurrent && (
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                  )}
+                                </div>
+                                <p className="text-[10px] text-slate-500 leading-snug mt-0.5">
+                                  {opt.description}
+                                </p>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {!isEventType(selectedNode.type) &&
                   !isGatewayType(selectedNode.type) &&
@@ -5653,43 +6666,9 @@ export function BpmnWorkbench({
                     </button>
                   </div>
                 </div>
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="block text-[11px] font-medium text-slate-700">
-                      Annotation
-                    </label>
-                    {selectedNode.annotation && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateNode(selectedNode.id, (n) => ({
-                            ...n,
-                            annotation: undefined,
-                          }))
-                        }
-                        className="text-[10px] text-slate-400 hover:text-red-600 cursor-pointer"
-                      >
-                        Clear
-                      </button>
-                    )}
-                  </div>
-                  <textarea
-                    ref={nodeAnnotationInputRef}
-                    rows={2}
-                    value={selectedNode.annotation || ''}
-                    onChange={(e) =>
-                      updateNode(selectedNode.id, (n) => ({
-                        ...n,
-                        annotation: e.target.value,
-                      }))
-                    }
-                    placeholder="Add workflow note displayed next to element..."
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                </div>
               </div>
 
-              {/* Business Rule Task / Expression Task Binding & Aligned DRD Properties */}
+              {/* Business Rule Task / Expression Task Binding & Linked DMN/Expression Object Properties */}
               {(selectedNode.type === 'businessRuleTask' ||
                 selectedNode.type === 'expressionTask') &&
                 (() => {
@@ -5698,13 +6677,28 @@ export function BpmnWorkbench({
                       d.decisionKey === selectedNode.decisionRef ||
                       d.id === selectedNode.decisionRef
                   );
-                  const isExpr = selectedNode.type === 'expressionTask';
+                  const isExpr =
+                    linkedDec?.decisionKind === 'literalExpression' ||
+                    selectedNode.type === 'expressionTask';
+                  const updateLinkedDecision = (
+                    fn: (d: typeof linkedDec & {}) => typeof linkedDec & {}
+                  ) => {
+                    if (!linkedDec) return;
+                    onChangeDmnModel({
+                      ...dmnModel,
+                      decisions: dmnModel.decisions.map((d) =>
+                        d.id === linkedDec.id ? fn(d) : d
+                      ),
+                    });
+                  };
 
                   return (
                     <div className="pt-3 border-t border-slate-200 space-y-3">
                       <div className="flex items-center justify-between">
                         <p className="text-xs font-semibold text-slate-900">
-                          {isExpr ? 'Expression Binding & Execution' : 'DMN Binding & Execution'}
+                          {isExpr
+                            ? 'Linked FEEL Expression Properties'
+                            : 'Linked DMN Decision Properties'}
                         </p>
                         {linkedDec && (
                           <button
@@ -5751,89 +6745,184 @@ export function BpmnWorkbench({
                         />
                       </div>
 
-                      {linkedDec && (
-                        linkedDec.decisionKind === 'literalExpression' ? (
-                          <div className="p-2.5 bg-violet-50/60 border border-violet-200 rounded-md space-y-1">
-                            <p className="text-[10px] font-semibold text-violet-700">
-                              Language: FEEL
-                            </p>
-                            <p className="text-[11px] font-mono text-slate-800 truncate">
-                              {linkedDec.expressionText || '(empty expression)'}
-                            </p>
-                          </div>
-                        ) : (
+                      {linkedDec ? (
+                        <>
                           <div>
                             <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                              Hit Policy (synced with DRD)
+                              Description (stored on {isExpr ? 'Expression' : 'DMN'})
                             </label>
-                            <select
-                              value={linkedDec.hitPolicy}
+                            <textarea
+                              rows={2}
+                              value={linkedDec.description || ''}
                               onChange={(e) =>
-                                onChangeDmnModel({
-                                  ...dmnModel,
-                                  decisions: dmnModel.decisions.map((d) =>
-                                    d.id === linkedDec.id
-                                      ? { ...d, hitPolicy: e.target.value as DmnHitPolicy }
-                                      : d
-                                  ),
-                                })
+                                updateLinkedDecision((d) => ({
+                                  ...d,
+                                  description: e.target.value,
+                                }))
                               }
-                              className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
-                            >
-                              {HIT_POLICIES.map((hp) => (
-                                <option key={hp} value={hp}>
-                                  {hp}
-                                </option>
-                              ))}
-                            </select>
+                              placeholder="Describe decision logic or scope..."
+                              className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                            />
                           </div>
-                        )
-                      )}
 
-                      {linkedDec && (
-                        <p className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
-                          Inputs &amp; outputs.
+                          {linkedDec.decisionKind === 'literalExpression' ? (
+                            <div className="p-2.5 bg-violet-50/60 border border-violet-200 rounded-md space-y-1">
+                              <p className="text-[10px] font-semibold text-violet-700">
+                                Language: FEEL
+                              </p>
+                              <p className="text-[11px] font-mono text-slate-800 truncate">
+                                {linkedDec.expressionText || '(empty expression)'}
+                              </p>
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                                  Hit Policy
+                                </label>
+                                <select
+                                  value={linkedDec.hitPolicy}
+                                  onChange={(e) =>
+                                    updateLinkedDecision((d) => ({
+                                      ...d,
+                                      hitPolicy: e.target.value as DmnHitPolicy,
+                                    }))
+                                  }
+                                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                                >
+                                  {HIT_POLICIES.map((hp) => (
+                                    <option key={hp} value={hp}>
+                                      {hp}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              {linkedDec.hitPolicy === 'COLLECT' && (
+                                <div>
+                                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                                    Aggregator
+                                  </label>
+                                  <select
+                                    value={linkedDec.aggregation || 'NONE'}
+                                    onChange={(e) =>
+                                      updateLinkedDecision((d) => ({
+                                        ...d,
+                                        aggregation: e.target.value as DmnCollectAggregator,
+                                      }))
+                                    }
+                                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                                  >
+                                    <option value="NONE">NONE (List)</option>
+                                    <option value="SUM">SUM (+)</option>
+                                    <option value="COUNT">COUNT (#)</option>
+                                    <option value="MIN">MIN (&lt;)</option>
+                                    <option value="MAX">MAX (&gt;)</option>
+                                  </select>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                                {linkedDec.outputs.length <= 1
+                                  ? 'Output Variable'
+                                  : 'Result Object Variable'}
+                              </label>
+                              {linkedDec.outputs.length <= 1 ? (
+                                <div
+                                  title="Derived from Output Parameter below"
+                                  className="w-full px-2 py-1.5 text-xs font-mono text-emerald-800 bg-emerald-50/70 border border-emerald-200 rounded-md truncate"
+                                >
+                                  {linkedDec.outputs[0]?.schemaPath ||
+                                    linkedDec.outputs[0]?.name ||
+                                    '(unbound)'}
+                                </div>
+                              ) : (
+                                <input
+                                  type="text"
+                                  value={linkedDec.resultVariable || ''}
+                                  onChange={(e) =>
+                                    updateLinkedDecision((d) => ({
+                                      ...d,
+                                      resultVariable: e.target.value,
+                                    }))
+                                  }
+                                  placeholder={`${linkedDec.decisionKey}Result`}
+                                  className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                                />
+                              )}
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                                mapDecisionResult
+                              </label>
+                              <select
+                                value={
+                                  linkedDec.mapDecisionResult ||
+                                  (linkedDec.outputs.length <= 1 ? 'singleEntry' : 'singleResult')
+                                }
+                                onChange={(e) =>
+                                  updateLinkedDecision((d) => ({
+                                    ...d,
+                                    mapDecisionResult: e.target.value as CamundaMapDecisionResult,
+                                  }))
+                                }
+                                className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                              >
+                                <option value="singleEntry">singleEntry</option>
+                                <option value="singleResult">singleResult</option>
+                                <option value="collectEntries">collectEntries</option>
+                                <option value="resultList">resultList</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          {engineProfile !== 'camunda8' && (
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                                  historyTimeToLive
+                                </label>
+                                <input
+                                  type="text"
+                                  value={linkedDec.historyTimeToLive || ''}
+                                  onChange={(e) =>
+                                    updateLinkedDecision((d) => ({
+                                      ...d,
+                                      historyTimeToLive: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="P180D"
+                                  className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                                  versionTag
+                                </label>
+                                <input
+                                  type="text"
+                                  value={linkedDec.versionTag || ''}
+                                  onChange={(e) =>
+                                    updateLinkedDecision((d) => ({
+                                      ...d,
+                                      versionTag: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="v1.0.0"
+                                  className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2.5 py-2">
+                          Select a DMN table or FEEL Expression above so this BPMN task displays its properties.
                         </p>
                       )}
-
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                            resultVariable
-                          </label>
-                          <input
-                            type="text"
-                            value={selectedNode.resultVariable || ''}
-                            onChange={(e) =>
-                              updateNode(selectedNode.id, (n) => ({
-                                ...n,
-                                resultVariable: e.target.value,
-                              }))
-                            }
-                            className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                            mapDecisionResult
-                          </label>
-                          <select
-                            value={selectedNode.mapDecisionResult || 'singleResult'}
-                            onChange={(e) =>
-                              updateNode(selectedNode.id, (n) => ({
-                                ...n,
-                                mapDecisionResult: e.target.value as CamundaMapDecisionResult,
-                              }))
-                            }
-                            className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
-                          >
-                            <option value="singleEntry">singleEntry</option>
-                            <option value="singleResult">singleResult</option>
-                            <option value="collectEntries">collectEntries</option>
-                            <option value="resultList">resultList</option>
-                          </select>
-                        </div>
-                      </div>
                     </div>
                   );
                 })()}
@@ -6115,37 +7204,116 @@ export function BpmnWorkbench({
                     ? 'e.g. ${amount > 1000}'
                     : 'e.g. Link_Step2';
 
+                const currentTriggerDef = allowedDefs.includes(
+                  selectedNode.eventDefinition || 'none'
+                )
+                  ? selectedNode.eventDefinition || 'none'
+                  : getDefaultEventDefinitionForType(evType);
+                const currentTriggerOpt =
+                  allowedOptions.find((o) => o.value === currentTriggerDef) ||
+                  allowedOptions[0];
+
                 return (
                   <div className="pt-3 border-t border-slate-200 space-y-2.5">
-                    <div>
+                    <div className="relative">
                       <label className="block text-[11px] font-medium text-slate-700 mb-1">
                         Event Trigger Definition
                       </label>
-                      <select
-                        value={
-                          allowedDefs.includes(selectedNode.eventDefinition || 'none')
-                            ? selectedNode.eventDefinition || 'none'
-                            : getDefaultEventDefinitionForType(evType)
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenEventDropdown((prev) => (prev === 'def' ? null : 'def'))
                         }
-                        onChange={(e) => {
-                          const nextDef = e.target.value as BpmnEventDefinition;
-                          updateNode(selectedNode.id, (n) => ({
-                            ...n,
-                            eventDefinition: nextDef,
-                            cancelActivity:
-                              n.type === 'startEvent' && nextDef === 'none'
-                                ? undefined
-                                : n.cancelActivity,
-                          }));
-                        }}
-                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+                        className="w-full px-2.5 py-1.5 text-left text-xs border border-slate-200 rounded-md bg-white hover:border-slate-300 flex items-center justify-between gap-2 cursor-pointer"
                       >
-                        {allowedOptions.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
+                        <div className="min-w-0 flex items-center gap-2">
+                          <svg width={22} height={22} viewBox="0 0 24 24" className="shrink-0">
+                            <circle
+                              cx={12}
+                              cy={12}
+                              r={10.5}
+                              fill="#ffffff"
+                              stroke="#334155"
+                              strokeWidth={1.3}
+                            />
+                            {renderEventInnerGlyph(
+                              currentTriggerDef,
+                              selectedNode.type === 'endEvent' ||
+                                selectedNode.type === 'intermediateThrowEvent',
+                              12,
+                              12
+                            )}
+                          </svg>
+                          <div className="min-w-0">
+                            <div className="font-medium text-slate-900 truncate">
+                              {currentTriggerOpt?.label}
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate">
+                              {currentTriggerOpt?.description}
+                            </div>
+                          </div>
+                        </div>
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      </button>
+                      {openEventDropdown === 'def' && (
+                        <div className="mt-1 max-h-72 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg p-1 space-y-0.5">
+                          {allowedOptions.map((opt) => {
+                            const isCurrent = opt.value === currentTriggerDef;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() => {
+                                  const nextDef = opt.value;
+                                  updateNode(selectedNode.id, (n) => ({
+                                    ...n,
+                                    eventDefinition: nextDef,
+                                    cancelActivity:
+                                      n.type === 'startEvent' && nextDef === 'none'
+                                        ? undefined
+                                        : n.cancelActivity,
+                                  }));
+                                  setOpenEventDropdown(null);
+                                }}
+                                className={`w-full text-left px-2 py-1.5 rounded text-xs transition-colors flex items-start gap-2 cursor-pointer ${
+                                  isCurrent
+                                    ? 'bg-blue-50 text-blue-900'
+                                    : 'hover:bg-slate-50 text-slate-800'
+                                }`}
+                              >
+                                <svg width={22} height={22} viewBox="0 0 24 24" className="shrink-0 mt-0.5">
+                                  <circle
+                                    cx={12}
+                                    cy={12}
+                                    r={10.5}
+                                    fill="#ffffff"
+                                    stroke="#334155"
+                                    strokeWidth={1.3}
+                                  />
+                                  {renderEventInnerGlyph(
+                                    opt.value,
+                                    selectedNode.type === 'endEvent' ||
+                                      selectedNode.type === 'intermediateThrowEvent',
+                                    12,
+                                    12
+                                  )}
+                                </svg>
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-medium flex items-center justify-between gap-1.5">
+                                    <span>{opt.label}</span>
+                                    {isCurrent && (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                    )}
+                                  </div>
+                                  <p className="text-[10px] text-slate-500 leading-snug mt-0.5">
+                                    {opt.description}
+                                  </p>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                     {selectedNode.type === 'startEvent' &&
                       selectedNode.eventDefinition &&
@@ -6257,10 +7425,242 @@ export function BpmnWorkbench({
                 onJumpToProcess={onJumpToProcess}
               />
 
-              {/* Input / Output Variable Mappings */}
+              {/* Input & Output Parameters on Linked DMN / Expression Object */}
               {(selectedNode.type === 'businessRuleTask' ||
-                selectedNode.type === 'expressionTask' ||
-                selectedNode.type === 'serviceTask' ||
+                selectedNode.type === 'expressionTask') &&
+                (() => {
+                  const linkedDec = dmnModel.decisions.find(
+                    (d) =>
+                      d.decisionKey === selectedNode.decisionRef ||
+                      d.id === selectedNode.decisionRef
+                  );
+                  if (!linkedDec) return null;
+                  const updateLinkedDecision = (
+                    fn: (
+                      d: NonNullable<typeof linkedDec>
+                    ) => NonNullable<typeof linkedDec>
+                  ) => {
+                    onChangeDmnModel({
+                      ...dmnModel,
+                      decisions: dmnModel.decisions.map((d) =>
+                        d.id === linkedDec.id ? fn(d) : d
+                      ),
+                    });
+                  };
+                  return (
+                    <div className="pt-3 border-t border-slate-200 space-y-4">
+                      <div>
+                        <div className="flex items-center justify-between mb-2">
+                          <span className="text-xs font-semibold text-slate-800">
+                            DMN Input Parameters ({linkedDec.inputs.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateLinkedDecision((d) => ({
+                                ...d,
+                                inputs: [
+                                  ...d.inputs,
+                                  createEmptyInputColumn(d.inputs.length + 1),
+                                ],
+                              }))
+                            }
+                            className="text-[11px] font-medium text-blue-600 hover:underline flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" /> Add
+                          </button>
+                        </div>
+                        <div className="space-y-2">
+                          {linkedDec.inputs.map((inp) => (
+                            <div
+                              key={inp.id}
+                              className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <input
+                                  type="text"
+                                  value={inp.inputVariable}
+                                  onChange={(e) =>
+                                    updateLinkedDecision((d) => ({
+                                      ...d,
+                                      inputs: d.inputs.map((c) =>
+                                        c.id === inp.id
+                                          ? { ...c, inputVariable: e.target.value }
+                                          : c
+                                      ),
+                                    }))
+                                  }
+                                  className="flex-1 px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
+                                  placeholder="inputVar"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateLinkedDecision((d) => ({
+                                      ...d,
+                                      inputs: d.inputs.filter((c) => c.id !== inp.id),
+                                    }))
+                                  }
+                                  className="text-slate-400 hover:text-red-600 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                              <VariablePicker
+                                value={inp.schemaPath}
+                                variables={schemaVariables}
+                                databaseSources={databaseSources}
+                                decisions={dmnModel.decisions}
+                                suggestedItems={nodeSuggestionContext?.inputPickerItems}
+                                suggestedGroupTitle="Related Schema Inputs"
+                                onSelect={(path, v) =>
+                                  updateLinkedDecision((d) => ({
+                                    ...d,
+                                    inputs: d.inputs.map((c) =>
+                                      c.id === inp.id
+                                        ? {
+                                            ...c,
+                                            schemaPath: path,
+                                            inputVariable:
+                                              path.split('.').pop() || c.inputVariable,
+                                            label: v?.friendlyName || c.label,
+                                            typeRef: v?.camundaType || c.typeRef,
+                                          }
+                                        : c
+                                    ),
+                                  }))
+                                }
+                                onCreateVariable={(newVar) => {
+                                  onCreateVariable(newVar);
+                                  updateLinkedDecision((d) => ({
+                                    ...d,
+                                    inputs: d.inputs.map((c) =>
+                                      c.id === inp.id
+                                        ? {
+                                            ...c,
+                                            schemaPath: newVar.path,
+                                            inputVariable:
+                                              newVar.path.split('.').pop() || c.inputVariable,
+                                            label: newVar.friendlyName || c.label,
+                                          }
+                                        : c
+                                    ),
+                                  }))
+                                }}
+                                compact
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-2">
+                          <span className="text-xs font-semibold text-slate-800">
+                            DMN Output Parameters ({linkedDec.outputs.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateLinkedDecision((d) => ({
+                                ...d,
+                                outputs: [
+                                  ...d.outputs,
+                                  createEmptyOutputColumn(d.outputs.length + 1),
+                                ],
+                              }))
+                            }
+                            className="text-[11px] font-medium text-emerald-700 hover:underline flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" /> Add
+                          </button>
+                        </div>
+                        <div className="space-y-2">
+                          {linkedDec.outputs.map((out) => (
+                            <div
+                              key={out.id}
+                              className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <input
+                                  type="text"
+                                  value={out.name}
+                                  onChange={(e) =>
+                                    updateLinkedDecision((d) => ({
+                                      ...d,
+                                      outputs: d.outputs.map((c) =>
+                                        c.id === out.id ? { ...c, name: e.target.value } : c
+                                      ),
+                                    }))
+                                  }
+                                  className="flex-1 px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
+                                  placeholder="outputName"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={linkedDec.outputs.length <= 1}
+                                  onClick={() =>
+                                    updateLinkedDecision((d) => ({
+                                      ...d,
+                                      outputs: d.outputs.filter((c) => c.id !== out.id),
+                                    }))
+                                  }
+                                  className="text-slate-400 hover:text-red-600 disabled:opacity-35 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                              <VariablePicker
+                                value={out.schemaPath}
+                                variables={schemaVariables}
+                                databaseSources={databaseSources}
+                                decisions={dmnModel.decisions}
+                                suggestedItems={nodeSuggestionContext?.outputPickerItems}
+                                suggestedGroupTitle="Expected Schema Outputs"
+                                onSelect={(path, v) =>
+                                  updateLinkedDecision((d) => ({
+                                    ...d,
+                                    outputs: d.outputs.map((c) =>
+                                      c.id === out.id
+                                        ? {
+                                            ...c,
+                                            schemaPath: path,
+                                            name: path.split('.').pop() || c.name,
+                                            label: v?.friendlyName || c.label,
+                                            typeRef: v?.camundaType || c.typeRef,
+                                          }
+                                        : c
+                                    ),
+                                  }))
+                                }
+                                onCreateVariable={(newVar) => {
+                                  onCreateVariable(newVar);
+                                  updateLinkedDecision((d) => ({
+                                    ...d,
+                                    outputs: d.outputs.map((c) =>
+                                      c.id === out.id
+                                        ? {
+                                            ...c,
+                                            schemaPath: newVar.path,
+                                            name: newVar.path.split('.').pop() || c.name,
+                                            label: newVar.friendlyName || c.label,
+                                          }
+                                        : c
+                                    ),
+                                  }))
+                                }}
+                                compact
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+              {/* Input / Output Variable Mappings (for non-DMN BPMN tasks) */}
+              {(selectedNode.type === 'serviceTask' ||
                 selectedNode.type === 'sendTask' ||
                 selectedNode.type === 'receiveTask' ||
                 selectedNode.type === 'scriptTask' ||

@@ -34,9 +34,13 @@ import { mergeConsistencyRules } from './consistencyRules';
 import { ensureDecisionMinimumStructure } from './dmnDefaults';
 import { normalizeBooleanKeywords, normalizeDmnBooleanCell } from './juel';
 import {
+  computeEdgeLabelLayout,
   getBpmnShapeKind,
+  getEdgeOrthogonalPoints,
   intersectRayWithShapePerimeter,
+  NodeRect,
   PerimeterShape,
+  projectPointToPolylineT,
 } from './orthogonalRouting';
 import { addVariableToSchema, deriveDatabaseTableData, flattenSchemaVariables, jsonSchemaToProcessSchema } from './schemaSync';
 
@@ -863,23 +867,63 @@ export function exportBpmnXml(
     lines.push('      </bpmndi:BPMNShape>');
   }
 
+  const toNodeRect = (n: BpmnNode): NodeRect => {
+    const sz = getEffectiveBpmnBox(n);
+    return {
+      x: n.x,
+      y: n.y,
+      w: sz.w,
+      h: sz.h,
+      isGateway:
+        n.type === 'exclusiveGateway' ||
+        n.type === 'parallelGateway' ||
+        n.type === 'inclusiveGateway' ||
+        n.type === 'eventBasedGateway' ||
+        n.type === 'complexGateway',
+      shape: getBpmnShapeKind(n.type),
+    };
+  };
+
   for (const edge of process.edges) {
     const src = nodeById.get(edge.sourceId);
     const tgt = nodeById.get(edge.targetId);
     if (!src || !tgt) continue;
     if (collapsedDescendantIds.has(src.id) || collapsedDescendantIds.has(tgt.id)) continue;
+    const obstacles = process.nodes
+      .filter(
+        (n) =>
+          !collapsedDescendantIds.has(n.id) &&
+          n.id !== src.id &&
+          n.id !== tgt.id &&
+          n.type !== 'subProcess' &&
+          n.parentSubProcessId === src.parentSubProcessId
+      )
+      .map(toNodeRect);
+    const routedPts = getEdgeOrthogonalPoints(
+      edge.waypoints,
+      toNodeRect(src),
+      toNodeRect(tgt),
+      obstacles
+    );
     lines.push(
       `      <bpmndi:BPMNEdge id="${escapeXml(edge.elementId)}_di" bpmnElement="${escapeXml(edge.elementId)}">`
     );
-    if (edge.waypoints && edge.waypoints.length >= 2) {
-      for (const wp of edge.waypoints) {
-        lines.push(`        <di:waypoint x="${Math.round(wp.x)}" y="${Math.round(wp.y)}" />`);
+    for (const wp of routedPts) {
+      lines.push(`        <di:waypoint x="${Math.round(wp.x)}" y="${Math.round(wp.y)}" />`);
+    }
+    const rawLabel = (
+      edge.name ||
+      (edge.isDefault ? 'Default' : edge.conditionExpression || '')
+    ).trim();
+    if (rawLabel && routedPts.length >= 2) {
+      const labelLayout = computeEdgeLabelLayout(rawLabel, routedPts, edge.labelT ?? 0.5);
+      if (labelLayout) {
+        lines.push('        <bpmndi:BPMNLabel>');
+        lines.push(
+          `          <dc:Bounds x="${Math.round(labelLayout.x - labelLayout.boxW / 2)}" y="${Math.round(labelLayout.y - labelLayout.boxH / 2)}" width="${Math.round(labelLayout.boxW)}" height="${Math.round(labelLayout.boxH)}" />`
+        );
+        lines.push('        </bpmndi:BPMNLabel>');
       }
-    } else {
-      const sSz = getEffectiveBpmnBox(src);
-      const tSz = getEffectiveBpmnBox(tgt);
-      lines.push(`        <di:waypoint x="${Math.round(src.x + sSz.w)}" y="${Math.round(src.y + sSz.h / 2)}" />`);
-      lines.push(`        <di:waypoint x="${Math.round(tgt.x)}" y="${Math.round(tgt.y + tSz.h / 2)}" />`);
     }
     lines.push('      </bpmndi:BPMNEdge>');
   }
@@ -979,16 +1023,32 @@ export function exportBpmnXml(
       const src = nodeById.get(se.sourceId);
       const tgt = nodeById.get(se.targetId);
       if (!src || !tgt) continue;
+      const subObstacles = subNodes
+        .filter((n) => n.id !== src.id && n.id !== tgt.id && n.type !== 'subProcess')
+        .map(toNodeRect);
+      const routedPts = getEdgeOrthogonalPoints(
+        se.waypoints,
+        toNodeRect(src),
+        toNodeRect(tgt),
+        subObstacles
+      );
       lines.push(`      <bpmndi:BPMNEdge id="${escapeXml(se.elementId)}_di" bpmnElement="${escapeXml(se.elementId)}">`);
-      if (se.waypoints && se.waypoints.length >= 2) {
-        for (const wp of se.waypoints) {
-          lines.push(`        <di:waypoint x="${Math.round(wp.x)}" y="${Math.round(wp.y)}" />`);
+      for (const wp of routedPts) {
+        lines.push(`        <di:waypoint x="${Math.round(wp.x)}" y="${Math.round(wp.y)}" />`);
+      }
+      const rawLabel = (
+        se.name ||
+        (se.isDefault ? 'Default' : se.conditionExpression || '')
+      ).trim();
+      if (rawLabel && routedPts.length >= 2) {
+        const labelLayout = computeEdgeLabelLayout(rawLabel, routedPts, se.labelT ?? 0.5);
+        if (labelLayout) {
+          lines.push('        <bpmndi:BPMNLabel>');
+          lines.push(
+            `          <dc:Bounds x="${Math.round(labelLayout.x - labelLayout.boxW / 2)}" y="${Math.round(labelLayout.y - labelLayout.boxH / 2)}" width="${Math.round(labelLayout.boxW)}" height="${Math.round(labelLayout.boxH)}" />`
+          );
+          lines.push('        </bpmndi:BPMNLabel>');
         }
-      } else {
-        const sSz = getEffectiveBpmnBox(src);
-        const tSz = getEffectiveBpmnBox(tgt);
-        lines.push(`        <di:waypoint x="${Math.round(src.x + sSz.w)}" y="${Math.round(src.y + sSz.h / 2)}" />`);
-        lines.push(`        <di:waypoint x="${Math.round(tgt.x)}" y="${Math.round(tgt.y + tSz.h / 2)}" />`);
       }
       lines.push('      </bpmndi:BPMNEdge>');
     }
@@ -2498,11 +2558,13 @@ export function importCamundaFiles(
       planeElementRef: string | null;
       shapeBounds: Map<string, BpmnShapeBox>;
       edgeWaypoints: Map<string, { x: number; y: number }[]>;
+      edgeLabelCenters: Map<string, { x: number; y: number }>;
     }
 
     const collectDiFromContainer = (container: Element | Document): Omit<ParsedBpmnDiagramDi, 'planeElementRef'> => {
       const sb = new Map<string, BpmnShapeBox>();
       const ew = new Map<string, { x: number; y: number }[]>();
+      const elc = new Map<string, { x: number; y: number }>();
       for (const shape of getElementsByLocalName(container, 'BPMNShape')) {
         const elRef = shape.getAttribute('bpmnElement');
         const b = getShapeOwnBounds(shape);
@@ -2527,8 +2589,21 @@ export function importCamundaFiles(
         if (elRef && wps.length >= 2) {
           ew.set(elRef, wps);
         }
+        if (elRef) {
+          const labelEl = getDirectChildElements(bEdge, 'BPMNLabel')[0];
+          const labelBounds = labelEl ? getDirectChildElements(labelEl, 'Bounds')[0] : undefined;
+          if (labelBounds) {
+            const lx = parseFiniteAttr(labelBounds.getAttribute('x'), NaN);
+            const ly = parseFiniteAttr(labelBounds.getAttribute('y'), NaN);
+            const lw = parseFiniteAttr(labelBounds.getAttribute('width'), 0);
+            const lh = parseFiniteAttr(labelBounds.getAttribute('height'), 0);
+            if (Number.isFinite(lx) && Number.isFinite(ly)) {
+              elc.set(elRef, { x: lx + lw / 2, y: ly + lh / 2 });
+            }
+          }
+        }
       }
-      return { shapeBounds: sb, edgeWaypoints: ew };
+      return { shapeBounds: sb, edgeWaypoints: ew, edgeLabelCenters: elc };
     };
 
     const bpmnDiagrams = getElementsByLocalName(doc, 'BPMNDiagram');
@@ -3129,6 +3204,24 @@ export function importCamundaFiles(
           }
         }
 
+        const importedWaypoints = sfDi.edgeWaypoints.get(elementId) || edgeWaypoints.get(elementId);
+        const labelCenter = sfDi.edgeLabelCenters.get(elementId);
+        const srcNode = nodeByIdLocal.get(sourceId);
+        const tgtNode = nodeByIdLocal.get(targetId);
+        let importedLabelT: number | undefined;
+        if (labelCenter && srcNode && tgtNode) {
+          const sBox = getEffectiveBpmnBox(srcNode);
+          const tBox = getEffectiveBpmnBox(tgtNode);
+          const routedPts = getEdgeOrthogonalPoints(
+            importedWaypoints,
+            { x: srcNode.x, y: srcNode.y, w: sBox.w, h: sBox.h, shape: getBpmnShapeKind(srcNode.type) },
+            { x: tgtNode.x, y: tgtNode.y, w: tBox.w, h: tBox.h, shape: getBpmnShapeKind(tgtNode.type) }
+          );
+          if (routedPts.length >= 2) {
+            importedLabelT = projectPointToPolylineT(routedPts, labelCenter);
+          }
+        }
+
         edges.push({
           id: `be_${Math.random().toString(36).slice(2, 8)}`,
           elementId,
@@ -3137,7 +3230,8 @@ export function importCamundaFiles(
           targetId,
           conditionExpression,
           isDefault: defaultEdgeIds.has(elementId),
-          waypoints: sfDi.edgeWaypoints.get(elementId) || edgeWaypoints.get(elementId),
+          waypoints: importedWaypoints,
+          ...(importedLabelT !== undefined ? { labelT: importedLabelT } : {}),
         });
       }
 

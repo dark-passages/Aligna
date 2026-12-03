@@ -16,6 +16,36 @@ import {
 
 export type ImportConflictPolicy = 'overwrite' | 'skip' | 'keepBoth';
 
+export type DuplicateIdStrategy =
+  | 'overwrite'
+  | 'rename_existing'
+  | 'rename_new'
+  | 'skip';
+
+export type ImportConflictCategory =
+  | 'process'
+  | 'decision'
+  | 'inputData'
+  | 'knowledgeSource'
+  | 'bkm'
+  | 'decisionService';
+
+export interface ImportConflict {
+  conflictKey: string;
+  category: ImportConflictCategory;
+  categoryLabel: string;
+  id: string;
+  existingName: string;
+  incomingName: string;
+  suggestedExistingId: string;
+  suggestedNewId: string;
+}
+
+export interface ImportConflictResolution {
+  strategy: DuplicateIdStrategy;
+  newId?: string;
+}
+
 export interface WorkspaceMergeResult {
   project: WorkspaceProject;
   summary: ImportedFilesSummary & {
@@ -121,10 +151,121 @@ function mergeSchemaFields(
   return result;
 }
 
+export function detectImportConflicts(
+  current: WorkspaceProject,
+  files: UploadedModelFile[]
+): ImportConflict[] {
+  if (files.length === 0) return [];
+  const hasBpmn = files.some((f) => f.name.toLowerCase().endsWith('.bpmn'));
+  const hasDmn = files.some((f) => f.name.toLowerCase().endsWith('.dmn'));
+  const { project: parsed } = importCamundaFiles(files, current.name);
+
+  const conflicts: ImportConflict[] = [];
+  const seenConflictKeys = new Set<string>();
+
+  if (hasBpmn) {
+    const existingByKey = new Map(current.processes.map((p) => [p.processKey, p]));
+    const allUsed = new Set([
+      ...current.processes.map((p) => p.processKey),
+      ...parsed.processes.map((p) => p.processKey),
+    ]);
+    for (const inc of parsed.processes) {
+      const existing = existingByKey.get(inc.processKey);
+      if (!existing) continue;
+      const conflictKey = `process::${inc.processKey}`;
+      if (seenConflictKeys.has(conflictKey)) continue;
+      seenConflictKeys.add(conflictKey);
+      conflicts.push({
+        conflictKey,
+        category: 'process',
+        categoryLabel: 'BPMN Process',
+        id: inc.processKey,
+        existingName: existing.name || existing.processKey,
+        incomingName: inc.name || inc.processKey,
+        suggestedExistingId: makeUniqueKey(`${inc.processKey}_old`, new Set(allUsed)),
+        suggestedNewId: makeUniqueKey(inc.processKey, new Set(allUsed)),
+      });
+    }
+  }
+
+  if (hasDmn) {
+    const pushDmnConflicts = <T extends { name: string }>(
+      category: Exclude<ImportConflictCategory, 'process'>,
+      categoryLabel: string,
+      existingItems: T[],
+      incomingItems: T[],
+      getKey: (item: T) => string
+    ) => {
+      const existingByKey = new Map(existingItems.map((item) => [getKey(item), item]));
+      const allUsed = new Set([
+        ...existingItems.map(getKey),
+        ...incomingItems.map(getKey),
+      ]);
+      for (const inc of incomingItems) {
+        const key = getKey(inc);
+        const existing = existingByKey.get(key);
+        if (!existing) continue;
+        const conflictKey = `${category}::${key}`;
+        if (seenConflictKeys.has(conflictKey)) continue;
+        seenConflictKeys.add(conflictKey);
+        conflicts.push({
+          conflictKey,
+          category,
+          categoryLabel,
+          id: key,
+          existingName: existing.name || key,
+          incomingName: inc.name || key,
+          suggestedExistingId: makeUniqueKey(`${key}_old`, new Set(allUsed)),
+          suggestedNewId: makeUniqueKey(key, new Set(allUsed)),
+        });
+      }
+    };
+
+    pushDmnConflicts(
+      'decision',
+      'DMN Decision / Expression',
+      current.dmnModel.decisions,
+      parsed.dmnModel.decisions,
+      (d) => d.decisionKey
+    );
+    pushDmnConflicts(
+      'inputData',
+      'DRD Input Data',
+      current.dmnModel.inputData,
+      parsed.dmnModel.inputData,
+      (i) => i.key
+    );
+    pushDmnConflicts(
+      'knowledgeSource',
+      'DRD Knowledge Source',
+      current.dmnModel.knowledgeSources,
+      parsed.dmnModel.knowledgeSources,
+      (k) => k.key
+    );
+    pushDmnConflicts(
+      'bkm',
+      'Business Knowledge Model',
+      current.dmnModel.businessKnowledgeModels || [],
+      parsed.dmnModel.businessKnowledgeModels || [],
+      (b) => b.key
+    );
+    pushDmnConflicts(
+      'decisionService',
+      'Decision Service',
+      current.dmnModel.decisionServices || [],
+      parsed.dmnModel.decisionServices || [],
+      (s) => s.key
+    );
+  }
+
+  return conflicts;
+}
+
 export function mergeImportedFilesIntoProject(
   current: WorkspaceProject,
   files: UploadedModelFile[],
-  policy: ImportConflictPolicy = 'overwrite'
+  policy: ImportConflictPolicy = 'overwrite',
+  resolutions?: Record<string, ImportConflictResolution>
 ): WorkspaceMergeResult {
   const hasBpmn = files.some((f) => f.name.toLowerCase().endsWith('.bpmn'));
   const hasDmn = files.some((f) => f.name.toLowerCase().endsWith('.dmn'));
@@ -174,35 +315,67 @@ export function mergeImportedFilesIntoProject(
 
   // 2. Merge BPMN Processes (only if .bpmn files were actually uploaded)
   const nextProcesses = [...current.processes];
+  const incomingProcessIndices = new Set<number>();
+  const renamedExistingProcessKeys = new Map<string, string>();
+  const renamedIncomingProcessKeys = new Map<string, string>();
   let nextActiveProcessId = current.activeProcessId;
   if (hasBpmn) {
     const procIdxByKey = new Map(nextProcesses.map((p, i) => [p.processKey, i]));
-    const usedProcKeys = new Set(nextProcesses.map((p) => p.processKey));
+    const usedProcKeys = new Set([
+      ...nextProcesses.map((p) => p.processKey),
+      ...parsed.processes.map((p) => p.processKey),
+    ]);
 
     for (const incProc of parsed.processes) {
       const existingIdx = procIdxByKey.get(incProc.processKey);
+      const res = resolutions?.[`process::${incProc.processKey}`];
+      const strategy =
+        res?.strategy ||
+        (policy === 'overwrite' ? 'overwrite' : policy === 'keepBoth' ? 'rename_new' : 'skip');
+
       if (existingIdx === undefined) {
         usedProcKeys.add(incProc.processKey);
-        procIdxByKey.set(incProc.processKey, nextProcesses.length);
+        const targetIdx = nextProcesses.length;
+        procIdxByKey.set(incProc.processKey, targetIdx);
+        incomingProcessIndices.add(targetIdx);
         nextProcesses.push(incProc);
         processesAdded += 1;
         nextActiveProcessId = incProc.id;
-      } else if (policy === 'overwrite') {
+      } else if (strategy === 'overwrite') {
         const preservedId = nextProcesses[existingIdx].id;
+        incomingProcessIndices.add(existingIdx);
         nextProcesses[existingIdx] = {
           ...incProc,
           id: preservedId,
         };
         processesUpdated += 1;
         nextActiveProcessId = preservedId;
-      } else if (policy === 'keepBoth') {
-        const uniqueKey = makeUniqueKey(incProc.processKey, usedProcKeys);
+      } else if (strategy === 'rename_existing') {
+        const requestedExisting = (res?.newId || '').trim() || `${incProc.processKey}_old`;
+        const renamedExistingKey = makeUniqueKey(requestedExisting, usedProcKeys);
+        renamedExistingProcessKeys.set(incProc.processKey, renamedExistingKey);
+        nextProcesses[existingIdx] = {
+          ...nextProcesses[existingIdx],
+          processKey: renamedExistingKey,
+        };
+        procIdxByKey.set(renamedExistingKey, existingIdx);
+        const newIdx = nextProcesses.length;
+        procIdxByKey.set(incProc.processKey, newIdx);
+        incomingProcessIndices.add(newIdx);
+        nextProcesses.push(incProc);
+        processesAdded += 1;
+        nextActiveProcessId = incProc.id;
+      } else if (strategy === 'rename_new') {
+        const requestedNew = (res?.newId || '').trim() || incProc.processKey;
+        const uniqueKey = makeUniqueKey(requestedNew, usedProcKeys);
+        renamedIncomingProcessKeys.set(incProc.processKey, uniqueKey);
         const cloned = {
           ...incProc,
           id: `proc_${Math.random().toString(36).slice(2, 8)}`,
           processKey: uniqueKey,
           name: `${incProc.name}`,
         };
+        incomingProcessIndices.add(nextProcesses.length);
         nextProcesses.push(cloned);
         processesAdded += 1;
         nextActiveProcessId = cloned.id;
@@ -214,6 +387,7 @@ export function mergeImportedFilesIntoProject(
 
   // 3. Merge DMN & DRD Model (only if .dmn files were actually uploaded)
   const nodeIdMap = new Map<string, string>();
+  const skippedIncomingNodeIds = new Set<string>();
   const drdIdMap = new Map<string, string>();
   let nextDmnModel = current.dmnModel;
   let nextActiveDecisionId = current.activeDecisionId;
@@ -248,11 +422,21 @@ export function mergeImportedFilesIntoProject(
     // Merge Decisions
     const nextDecisions: DmnDecisionTable[] = [...current.dmnModel.decisions];
     const decIdxByKey = new Map(nextDecisions.map((d, i) => [d.decisionKey, i]));
-    const usedDecKeys = new Set(nextDecisions.map((d) => d.decisionKey));
+    const usedDecKeys = new Set([
+      ...nextDecisions.map((d) => d.decisionKey),
+      ...parsed.dmnModel.decisions.map((d) => d.decisionKey),
+    ]);
+    const renamedExistingDecisionKeys = new Map<string, string>();
+    const renamedIncomingDecisionKeys = new Map<string, string>();
 
     for (const incDec of parsed.dmnModel.decisions) {
       const idx = decIdxByKey.get(incDec.decisionKey);
       const mappedDrdId = resolveDrdId(incDec.drdId);
+      const res = resolutions?.[`decision::${incDec.decisionKey}`];
+      const strategy =
+        res?.strategy ||
+        (policy === 'overwrite' ? 'overwrite' : policy === 'keepBoth' ? 'rename_new' : 'skip');
+
       if (idx === undefined) {
         usedDecKeys.add(incDec.decisionKey);
         decIdxByKey.set(incDec.decisionKey, nextDecisions.length);
@@ -260,7 +444,7 @@ export function mergeImportedFilesIntoProject(
         nextDecisions.push({ ...incDec, drdId: mappedDrdId });
         decisionsAdded += 1;
         nextActiveDecisionId = incDec.id;
-      } else if (policy === 'overwrite') {
+      } else if (strategy === 'overwrite') {
         const preservedId = nextDecisions[idx].id;
         nodeIdMap.set(incDec.id, preservedId);
         nextDecisions[idx] = {
@@ -270,8 +454,25 @@ export function mergeImportedFilesIntoProject(
         };
         decisionsUpdated += 1;
         nextActiveDecisionId = preservedId;
-      } else if (policy === 'keepBoth') {
-        const uniqueKey = makeUniqueKey(incDec.decisionKey, usedDecKeys);
+      } else if (strategy === 'rename_existing') {
+        const requestedExisting = (res?.newId || '').trim() || `${incDec.decisionKey}_old`;
+        const renamedExistingKey = makeUniqueKey(requestedExisting, usedDecKeys);
+        renamedExistingDecisionKeys.set(incDec.decisionKey, renamedExistingKey);
+        nextDecisions[idx] = {
+          ...nextDecisions[idx],
+          decisionKey: renamedExistingKey,
+        };
+        decIdxByKey.set(renamedExistingKey, idx);
+        const newIdx = nextDecisions.length;
+        decIdxByKey.set(incDec.decisionKey, newIdx);
+        nodeIdMap.set(incDec.id, incDec.id);
+        nextDecisions.push({ ...incDec, drdId: mappedDrdId });
+        decisionsAdded += 1;
+        nextActiveDecisionId = incDec.id;
+      } else if (strategy === 'rename_new') {
+        const requestedNew = (res?.newId || '').trim() || incDec.decisionKey;
+        const uniqueKey = makeUniqueKey(requestedNew, usedDecKeys);
+        renamedIncomingDecisionKeys.set(incDec.decisionKey, uniqueKey);
         const newId = `dec_${Math.random().toString(36).slice(2, 8)}`;
         nodeIdMap.set(incDec.id, newId);
         nextDecisions.push({
@@ -285,22 +486,62 @@ export function mergeImportedFilesIntoProject(
         nextActiveDecisionId = newId;
       } else {
         nodeIdMap.set(incDec.id, nextDecisions[idx].id);
+        skippedIncomingNodeIds.add(incDec.id);
         skippedCount += 1;
+      }
+    }
+
+    // Remap BPMN decisionRef & calledElement references if existing or incoming keys were renamed
+    if (
+      renamedExistingDecisionKeys.size > 0 ||
+      renamedIncomingDecisionKeys.size > 0 ||
+      renamedExistingProcessKeys.size > 0 ||
+      renamedIncomingProcessKeys.size > 0
+    ) {
+      for (let i = 0; i < nextProcesses.length; i++) {
+        const isAddedFromIncoming = incomingProcessIndices.has(i);
+        const decMap = isAddedFromIncoming
+          ? renamedIncomingDecisionKeys
+          : renamedExistingDecisionKeys;
+        const procMap = isAddedFromIncoming
+          ? renamedIncomingProcessKeys
+          : renamedExistingProcessKeys;
+        if (decMap.size === 0 && procMap.size === 0) continue;
+        nextProcesses[i] = {
+          ...nextProcesses[i],
+          nodes: nextProcesses[i].nodes.map((n) => ({
+            ...n,
+            ...(n.decisionRef && decMap.has(n.decisionRef)
+              ? { decisionRef: decMap.get(n.decisionRef) }
+              : {}),
+            ...(n.calledElement && procMap.has(n.calledElement)
+              ? { calledElement: procMap.get(n.calledElement) }
+              : {}),
+          })),
+        };
       }
     }
 
     // Merge InputData
     const nextInputData: DmnInputData[] = [...current.dmnModel.inputData];
     const inpIdxByKey = new Map(nextInputData.map((i, idx) => [i.key, idx]));
-    const usedInpKeys = new Set(nextInputData.map((i) => i.key));
+    const usedInpKeys = new Set([
+      ...nextInputData.map((i) => i.key),
+      ...parsed.dmnModel.inputData.map((i) => i.key),
+    ]);
     for (const incInp of parsed.dmnModel.inputData) {
       const idx = inpIdxByKey.get(incInp.key);
       const mappedDrdId = resolveDrdId(incInp.drdId);
+      const res = resolutions?.[`inputData::${incInp.key}`];
+      const strategy =
+        res?.strategy ||
+        (policy === 'overwrite' ? 'overwrite' : policy === 'keepBoth' ? 'rename_new' : 'skip');
+
       if (idx === undefined) {
         usedInpKeys.add(incInp.key);
         nodeIdMap.set(incInp.id, incInp.id);
         nextInputData.push({ ...incInp, drdId: mappedDrdId });
-      } else if (policy === 'overwrite') {
+      } else if (strategy === 'overwrite') {
         const preservedId = nextInputData[idx].id;
         nodeIdMap.set(incInp.id, preservedId);
         nextInputData[idx] = {
@@ -308,28 +549,47 @@ export function mergeImportedFilesIntoProject(
           id: preservedId,
           drdId: mappedDrdId || nextInputData[idx].drdId,
         };
-      } else if (policy === 'keepBoth') {
-        const uniqueKey = makeUniqueKey(incInp.key, usedInpKeys);
+      } else if (strategy === 'rename_existing') {
+        const requestedExisting = (res?.newId || '').trim() || `${incInp.key}_old`;
+        const renamedExistingKey = makeUniqueKey(requestedExisting, usedInpKeys);
+        nextInputData[idx] = { ...nextInputData[idx], key: renamedExistingKey };
+        inpIdxByKey.set(renamedExistingKey, idx);
+        inpIdxByKey.set(incInp.key, nextInputData.length);
+        nodeIdMap.set(incInp.id, incInp.id);
+        nextInputData.push({ ...incInp, drdId: mappedDrdId });
+      } else if (strategy === 'rename_new') {
+        const requestedNew = (res?.newId || '').trim() || incInp.key;
+        const uniqueKey = makeUniqueKey(requestedNew, usedInpKeys);
         const newId = `inp_${Math.random().toString(36).slice(2, 8)}`;
         nodeIdMap.set(incInp.id, newId);
         nextInputData.push({ ...incInp, id: newId, key: uniqueKey, drdId: mappedDrdId });
       } else {
         nodeIdMap.set(incInp.id, nextInputData[idx].id);
+        skippedIncomingNodeIds.add(incInp.id);
+        skippedCount += 1;
       }
     }
 
     // Merge KnowledgeSources
     const nextKnowledgeSources: DmnKnowledgeSource[] = [...current.dmnModel.knowledgeSources];
     const ksIdxByKey = new Map(nextKnowledgeSources.map((k, idx) => [k.key, idx]));
-    const usedKsKeys = new Set(nextKnowledgeSources.map((k) => k.key));
+    const usedKsKeys = new Set([
+      ...nextKnowledgeSources.map((k) => k.key),
+      ...parsed.dmnModel.knowledgeSources.map((k) => k.key),
+    ]);
     for (const incKs of parsed.dmnModel.knowledgeSources) {
       const idx = ksIdxByKey.get(incKs.key);
       const mappedDrdId = resolveDrdId(incKs.drdId);
+      const res = resolutions?.[`knowledgeSource::${incKs.key}`];
+      const strategy =
+        res?.strategy ||
+        (policy === 'overwrite' ? 'overwrite' : policy === 'keepBoth' ? 'rename_new' : 'skip');
+
       if (idx === undefined) {
         usedKsKeys.add(incKs.key);
         nodeIdMap.set(incKs.id, incKs.id);
         nextKnowledgeSources.push({ ...incKs, drdId: mappedDrdId });
-      } else if (policy === 'overwrite') {
+      } else if (strategy === 'overwrite') {
         const preservedId = nextKnowledgeSources[idx].id;
         nodeIdMap.set(incKs.id, preservedId);
         nextKnowledgeSources[idx] = {
@@ -337,46 +597,109 @@ export function mergeImportedFilesIntoProject(
           id: preservedId,
           drdId: mappedDrdId || nextKnowledgeSources[idx].drdId,
         };
-      } else if (policy === 'keepBoth') {
-        const uniqueKey = makeUniqueKey(incKs.key, usedKsKeys);
+      } else if (strategy === 'rename_existing') {
+        const requestedExisting = (res?.newId || '').trim() || `${incKs.key}_old`;
+        const renamedExistingKey = makeUniqueKey(requestedExisting, usedKsKeys);
+        nextKnowledgeSources[idx] = { ...nextKnowledgeSources[idx], key: renamedExistingKey };
+        ksIdxByKey.set(renamedExistingKey, idx);
+        ksIdxByKey.set(incKs.key, nextKnowledgeSources.length);
+        nodeIdMap.set(incKs.id, incKs.id);
+        nextKnowledgeSources.push({ ...incKs, drdId: mappedDrdId });
+      } else if (strategy === 'rename_new') {
+        const requestedNew = (res?.newId || '').trim() || incKs.key;
+        const uniqueKey = makeUniqueKey(requestedNew, usedKsKeys);
         const newId = `ks_${Math.random().toString(36).slice(2, 8)}`;
         nodeIdMap.set(incKs.id, newId);
         nextKnowledgeSources.push({ ...incKs, id: newId, key: uniqueKey, drdId: mappedDrdId });
       } else {
         nodeIdMap.set(incKs.id, nextKnowledgeSources[idx].id);
+        skippedIncomingNodeIds.add(incKs.id);
+        skippedCount += 1;
       }
     }
 
     // Merge BKMs, DecisionServices, and TextAnnotations
     const nextBkms = [...(current.dmnModel.businessKnowledgeModels || [])];
     const bkmIdx = new Map(nextBkms.map((b, i) => [b.key, i]));
+    const usedBkmKeys = new Set([
+      ...nextBkms.map((b) => b.key),
+      ...(parsed.dmnModel.businessKnowledgeModels || []).map((b) => b.key),
+    ]);
     for (const inc of parsed.dmnModel.businessKnowledgeModels || []) {
       const idx = bkmIdx.get(inc.key);
       const drdId = resolveDrdId(inc.drdId);
+      const res = resolutions?.[`bkm::${inc.key}`];
+      const strategy =
+        res?.strategy ||
+        (policy === 'overwrite' ? 'overwrite' : policy === 'keepBoth' ? 'rename_new' : 'skip');
+
       if (idx === undefined) {
+        usedBkmKeys.add(inc.key);
         nodeIdMap.set(inc.id, inc.id);
         nextBkms.push({ ...inc, drdId });
-      } else if (policy === 'overwrite') {
+      } else if (strategy === 'overwrite') {
         nodeIdMap.set(inc.id, nextBkms[idx].id);
         nextBkms[idx] = { ...inc, id: nextBkms[idx].id, drdId: drdId || nextBkms[idx].drdId };
+      } else if (strategy === 'rename_existing') {
+        const requestedExisting = (res?.newId || '').trim() || `${inc.key}_old`;
+        const renamedExistingKey = makeUniqueKey(requestedExisting, usedBkmKeys);
+        nextBkms[idx] = { ...nextBkms[idx], key: renamedExistingKey };
+        bkmIdx.set(renamedExistingKey, idx);
+        bkmIdx.set(inc.key, nextBkms.length);
+        nodeIdMap.set(inc.id, inc.id);
+        nextBkms.push({ ...inc, drdId });
+      } else if (strategy === 'rename_new') {
+        const requestedNew = (res?.newId || '').trim() || inc.key;
+        const uniqueKey = makeUniqueKey(requestedNew, usedBkmKeys);
+        const newId = `bkm_${Math.random().toString(36).slice(2, 8)}`;
+        nodeIdMap.set(inc.id, newId);
+        nextBkms.push({ ...inc, id: newId, key: uniqueKey, drdId });
       } else {
         nodeIdMap.set(inc.id, nextBkms[idx].id);
+        skippedIncomingNodeIds.add(inc.id);
+        skippedCount += 1;
       }
     }
 
     const nextDs = [...(current.dmnModel.decisionServices || [])];
     const dsIdx = new Map(nextDs.map((s, i) => [s.key, i]));
+    const usedDsKeys = new Set([
+      ...nextDs.map((s) => s.key),
+      ...(parsed.dmnModel.decisionServices || []).map((s) => s.key),
+    ]);
     for (const inc of parsed.dmnModel.decisionServices || []) {
       const idx = dsIdx.get(inc.key);
       const drdId = resolveDrdId(inc.drdId);
+      const res = resolutions?.[`decisionService::${inc.key}`];
+      const strategy =
+        res?.strategy ||
+        (policy === 'overwrite' ? 'overwrite' : policy === 'keepBoth' ? 'rename_new' : 'skip');
+
       if (idx === undefined) {
+        usedDsKeys.add(inc.key);
         nodeIdMap.set(inc.id, inc.id);
         nextDs.push({ ...inc, drdId });
-      } else if (policy === 'overwrite') {
+      } else if (strategy === 'overwrite') {
         nodeIdMap.set(inc.id, nextDs[idx].id);
         nextDs[idx] = { ...inc, id: nextDs[idx].id, drdId: drdId || nextDs[idx].drdId };
+      } else if (strategy === 'rename_existing') {
+        const requestedExisting = (res?.newId || '').trim() || `${inc.key}_old`;
+        const renamedExistingKey = makeUniqueKey(requestedExisting, usedDsKeys);
+        nextDs[idx] = { ...nextDs[idx], key: renamedExistingKey };
+        dsIdx.set(renamedExistingKey, idx);
+        dsIdx.set(inc.key, nextDs.length);
+        nodeIdMap.set(inc.id, inc.id);
+        nextDs.push({ ...inc, drdId });
+      } else if (strategy === 'rename_new') {
+        const requestedNew = (res?.newId || '').trim() || inc.key;
+        const uniqueKey = makeUniqueKey(requestedNew, usedDsKeys);
+        const newId = `ds_${Math.random().toString(36).slice(2, 8)}`;
+        nodeIdMap.set(inc.id, newId);
+        nextDs.push({ ...inc, id: newId, key: uniqueKey, drdId });
       } else {
         nodeIdMap.set(inc.id, nextDs[idx].id);
+        skippedIncomingNodeIds.add(inc.id);
+        skippedCount += 1;
       }
     }
 
@@ -410,6 +733,7 @@ export function mergeImportedFilesIntoProject(
       nextRequirements.map((r) => `${r.kind}::${r.sourceId}::${r.targetDecisionId}`)
     );
     for (const r of parsed.dmnModel.requirements) {
+      if (skippedIncomingNodeIds.has(r.targetDecisionId)) continue;
       const src = nodeIdMap.get(r.sourceId) || r.sourceId;
       const tgt = nodeIdMap.get(r.targetDecisionId) || r.targetDecisionId;
       const tgtDrdId = resolveMergedNodeDrdId(tgt);
@@ -438,6 +762,12 @@ export function mergeImportedFilesIntoProject(
       nextAssociations.map((a) => `${a.sourceId}::${a.targetId}`)
     );
     for (const a of parsed.dmnModel.associations || []) {
+      if (
+        skippedIncomingNodeIds.has(a.sourceId) &&
+        skippedIncomingNodeIds.has(a.targetId)
+      ) {
+        continue;
+      }
       const src = nodeIdMap.get(a.sourceId) || a.sourceId;
       const tgt = nodeIdMap.get(a.targetId) || a.targetId;
       const tgtDrdId = resolveMergedNodeDrdId(tgt);

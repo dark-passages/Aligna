@@ -511,107 +511,598 @@ export function snapEndpointsToShapePerimeter(
   return simplifyOrthogonalPoints(next);
 }
 
+function segmentIntersectsRectInterior(
+  a: DiagramPoint,
+  b: DiagramPoint,
+  rect: NodeRect,
+  pad = 4
+): boolean {
+  const rx1 = rect.x - pad;
+  const ry1 = rect.y - pad;
+  const rx2 = rect.x + rect.w + pad;
+  const ry2 = rect.y + rect.h + pad;
+
+  const minX = Math.min(a.x, b.x);
+  const maxX = Math.max(a.x, b.x);
+  const minY = Math.min(a.y, b.y);
+  const maxY = Math.max(a.y, b.y);
+
+  if (Math.abs(a.y - b.y) <= 1.2) {
+    // Horizontal segment
+    const y = (a.y + b.y) / 2;
+    return y > ry1 && y < ry2 && maxX > rx1 && minX < rx2;
+  }
+  if (Math.abs(a.x - b.x) <= 1.2) {
+    // Vertical segment
+    const x = (a.x + b.x) / 2;
+    return x > rx1 && x < rx2 && maxY > ry1 && minY < ry2;
+  }
+  // Axis bounding fallback
+  return maxX > rx1 && minX < rx2 && maxY > ry1 && minY < ry2;
+}
+
+function polylineHitsObstacles(
+  pts: DiagramPoint[],
+  obstacles: NodeRect[],
+  src: NodeRect,
+  tgt: NodeRect
+): boolean {
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    // Skip zero-length
+    if (Math.hypot(b.x - a.x, b.y - a.y) < 0.5) continue;
+
+    // Middle interior segments cannot cross src or tgt interiors either
+    if (i > 0 && segmentIntersectsRectInterior(a, b, src, 2)) {
+      return true;
+    }
+    if (i < pts.length - 2 && segmentIntersectsRectInterior(a, b, tgt, 2)) {
+      return true;
+    }
+    // Check slightly trimmed segment against src/tgt even on terminal segments
+    if (pts.length >= 2) {
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len > 8) {
+        const ux = (b.x - a.x) / len;
+        const uy = (b.y - a.y) / len;
+        const innerA = i === 0 ? { x: a.x + ux * 3, y: a.y + uy * 3 } : a;
+        const innerB = i === pts.length - 2 ? { x: b.x - ux * 3, y: b.y - uy * 3 } : b;
+        if (segmentIntersectsRectInterior(innerA, innerB, src, -1)) return true;
+        if (segmentIntersectsRectInterior(innerA, innerB, tgt, -1)) return true;
+      }
+    }
+
+    for (const obs of obstacles) {
+      if (segmentIntersectsRectInterior(a, b, obs, 4)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function polylineTotalLength(pts: DiagramPoint[]): number {
+  let len = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    len += Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+  }
+  return len;
+}
+
+function dedupeSortedCoords(vals: number[], minGap = 6): number[] {
+  const sorted = [...vals]
+    .filter((v) => Number.isFinite(v))
+    .map((v) => Math.round(v))
+    .sort((a, b) => a - b);
+  const out: number[] = [];
+  for (const v of sorted) {
+    if (out.length === 0 || v - out[out.length - 1] >= minGap) {
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+function findObstacleAvoidingGridRoute(
+  src: NodeRect,
+  tgt: NodeRect,
+  obstacles: NodeRect[]
+): DiagramPoint[] | null {
+  const PAD = 18;
+  const sCx = Math.round(src.x + src.w / 2);
+  const sCy = Math.round(src.y + src.h / 2);
+  const tCx = Math.round(tgt.x + tgt.w / 2);
+  const tCy = Math.round(tgt.y + tgt.h / 2);
+
+  const relevantObs = obstacles.filter((o) => {
+    const minX = Math.min(src.x, tgt.x) - 180;
+    const maxX = Math.max(src.x + src.w, tgt.x + tgt.w) + 180;
+    const minY = Math.min(src.y, tgt.y) - 180;
+    const maxY = Math.max(src.y + src.h, tgt.y + tgt.h) + 180;
+    return o.x + o.w >= minX && o.x <= maxX && o.y + o.h >= minY && o.y <= maxY;
+  });
+
+  const rawXs: number[] = [
+    src.x - PAD,
+    src.x + src.w + PAD,
+    tgt.x - PAD,
+    tgt.x + tgt.w + PAD,
+    sCx,
+    tCx,
+    Math.round((sCx + tCx) / 2),
+  ];
+  const rawYs: number[] = [
+    src.y - PAD,
+    src.y + src.h + PAD,
+    tgt.y - PAD,
+    tgt.y + tgt.h + PAD,
+    sCy,
+    tCy,
+    Math.round((sCy + tCy) / 2),
+  ];
+
+  for (const o of relevantObs) {
+    rawXs.push(o.x - PAD, o.x + o.w + PAD);
+    rawYs.push(o.y - PAD, o.y + o.h + PAD);
+  }
+
+  const xs = dedupeSortedCoords(rawXs, 5);
+  const ys = dedupeSortedCoords(rawYs, 5);
+  if (xs.length < 2 || ys.length < 2 || xs.length * ys.length > 1600) {
+    return null;
+  }
+
+  const W = xs.length;
+  const H = ys.length;
+  const pointFree = (gx: number, gy: number): boolean => {
+    const x = xs[gx];
+    const y = ys[gy];
+    if (x > src.x - 2 && x < src.x + src.w + 2 && y > src.y - 2 && y < src.y + src.h + 2) {
+      return false;
+    }
+    if (x > tgt.x - 2 && x < tgt.x + tgt.w + 2 && y > tgt.y - 2 && y < tgt.y + tgt.h + 2) {
+      return false;
+    }
+    for (const o of relevantObs) {
+      if (x > o.x - 4 && x < o.x + o.w + 4 && y > o.y - 4 && y < o.y + o.h + 4) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const segFree = (ax: number, ay: number, bx: number, by: number): boolean => {
+    const a = { x: ax, y: ay };
+    const b = { x: bx, y: by };
+    if (segmentIntersectsRectInterior(a, b, src, 2)) return false;
+    if (segmentIntersectsRectInterior(a, b, tgt, 2)) return false;
+    for (const o of relevantObs) {
+      if (segmentIntersectsRectInterior(a, b, o, 4)) return false;
+    }
+    return true;
+  };
+
+  interface PortCandidate {
+    borderPt: DiagramPoint;
+    gx: number;
+    gy: number;
+    dir: number; // 0:R, 1:D, 2:L, 3:U
+  }
+
+  const nearestGx = (val: number) => {
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < W; i++) {
+      const d = Math.abs(xs[i] - val);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    return best;
+  };
+  const nearestGy = (val: number) => {
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < H; i++) {
+      const d = Math.abs(ys[i] - val);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    return best;
+  };
+
+  const buildPorts = (shape: NodeRect, outgoing: boolean): PortCandidate[] => {
+    const cx = Math.round(shape.x + shape.w / 2);
+    const cy = Math.round(shape.y + shape.h / 2);
+    const specs: {
+      side: 'left' | 'right' | 'top' | 'bottom';
+      coord: number;
+      outDir: number;
+      inDir: number;
+    }[] = [
+      { side: 'right', coord: cy, outDir: 0, inDir: 2 },
+      { side: 'bottom', coord: cx, outDir: 1, inDir: 3 },
+      { side: 'left', coord: cy, outDir: 2, inDir: 0 },
+      { side: 'top', coord: cx, outDir: 3, inDir: 1 },
+    ];
+    const ports: PortCandidate[] = [];
+    for (const sp of specs) {
+      const bp = intersectAxisRayWithShape(shape, sp.side, sp.coord);
+      let gx = nearestGx(
+        sp.side === 'right'
+          ? shape.x + shape.w + PAD
+          : sp.side === 'left'
+          ? shape.x - PAD
+          : bp.x
+      );
+      let gy = nearestGy(
+        sp.side === 'bottom'
+          ? shape.y + shape.h + PAD
+          : sp.side === 'top'
+          ? shape.y - PAD
+          : bp.y
+      );
+      const gridPt = { x: xs[gx], y: ys[gy] };
+      // Align grid coordinate onto port axis when clear
+      if (sp.side === 'left' || sp.side === 'right') {
+        const altGy = nearestGy(bp.y);
+        if (Math.abs(ys[altGy] - bp.y) <= 2) gy = altGy;
+      } else {
+        const altGx = nearestGx(bp.x);
+        if (Math.abs(xs[altGx] - bp.x) <= 2) gx = altGx;
+      }
+      if (!pointFree(gx, gy)) continue;
+      // Ensure stub doesn't cross any obstacle
+      let hitsObs = false;
+      for (const o of relevantObs) {
+        if (segmentIntersectsRectInterior(bp, gridPt, o, 3)) {
+          hitsObs = true;
+          break;
+        }
+      }
+      if (hitsObs) continue;
+      ports.push({
+        borderPt: bp,
+        gx,
+        gy,
+        dir: outgoing ? sp.outDir : sp.inDir,
+      });
+    }
+    return ports;
+  };
+
+  const srcPorts = buildPorts(src, true);
+  const tgtPorts = buildPorts(tgt, false);
+  if (srcPorts.length === 0 || tgtPorts.length === 0) return null;
+
+  const tgtMap = new Map<number, PortCandidate[]>();
+  for (const tp of tgtPorts) {
+    const key = tp.gy * W + tp.gx;
+    const arr = tgtMap.get(key) || [];
+    arr.push(tp);
+    tgtMap.set(key, arr);
+  }
+
+  // State index: ((gy * W + gx) * 4 + dir)
+  const totalStates = W * H * 4;
+  const dist = new Float64Array(totalStates).fill(Infinity);
+  const parent = new Int32Array(totalStates).fill(-1);
+  const portOrigin = new Int32Array(totalStates).fill(-1);
+  const visited = new Uint8Array(totalStates);
+
+  // Small binary min-heap
+  const heapIdx: number[] = [];
+  const heapCost: number[] = [];
+  const pushHeap = (idx: number, cost: number) => {
+    heapIdx.push(idx);
+    heapCost.push(cost);
+    let i = heapIdx.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heapCost[p] <= heapCost[i]) break;
+      [heapIdx[p], heapIdx[i]] = [heapIdx[i], heapIdx[p]];
+      [heapCost[p], heapCost[i]] = [heapCost[i], heapCost[p]];
+      i = p;
+    }
+  };
+  const popHeap = (): [number, number] | null => {
+    if (heapIdx.length === 0) return null;
+    const topIdx = heapIdx[0];
+    const topCost = heapCost[0];
+    const lastIdx = heapIdx.pop()!;
+    const lastCost = heapCost.pop()!;
+    if (heapIdx.length > 0) {
+      heapIdx[0] = lastIdx;
+      heapCost[0] = lastCost;
+      let i = 0;
+      const len = heapIdx.length;
+      while (true) {
+        const l = i * 2 + 1;
+        const r = i * 2 + 2;
+        let sm = i;
+        if (l < len && heapCost[l] < heapCost[sm]) sm = l;
+        if (r < len && heapCost[r] < heapCost[sm]) sm = r;
+        if (sm === i) break;
+        [heapIdx[i], heapIdx[sm]] = [heapIdx[sm], heapIdx[i]];
+        [heapCost[i], heapCost[sm]] = [heapCost[sm], heapCost[i]];
+        i = sm;
+      }
+    }
+    return [topIdx, topCost];
+  };
+
+  srcPorts.forEach((sp, pIdx) => {
+    const s = (sp.gy * W + sp.gx) * 4 + sp.dir;
+    const stubLen = Math.hypot(xs[sp.gx] - sp.borderPt.x, ys[sp.gy] - sp.borderPt.y);
+    dist[s] = stubLen;
+    portOrigin[s] = pIdx;
+    pushHeap(s, stubLen);
+  });
+
+  const dirs: [number, number][] = [
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+    [0, -1],
+  ];
+
+  let bestEndCost = Infinity;
+  let bestEndState = -1;
+  let bestTgtPort: PortCandidate | null = null;
+
+  while (true) {
+    const popped = popHeap();
+    if (!popped) break;
+    const [u, uCost] = popped;
+    if (visited[u]) continue;
+    visited[u] = 1;
+    if (uCost >= bestEndCost) break;
+
+    const dir = u % 4;
+    const cell = (u - dir) / 4;
+    const gx = cell % W;
+    const gy = (cell - gx) / W;
+
+    const tpList = tgtMap.get(cell);
+    if (tpList) {
+      for (const tp of tpList) {
+        const turnPenalty = tp.dir !== dir ? 10000 : 0;
+        const endStub = Math.hypot(tp.borderPt.x - xs[gx], tp.borderPt.y - ys[gy]);
+        const total = uCost + turnPenalty + endStub;
+        if (total < bestEndCost) {
+          bestEndCost = total;
+          bestEndState = u;
+          bestTgtPort = tp;
+        }
+      }
+    }
+
+    for (let nd = 0; nd < 4; nd++) {
+      // Disallow immediate 180 U-turn
+      if ((nd + 2) % 4 === dir) continue;
+      const ngx = gx + dirs[nd][0];
+      const ngy = gy + dirs[nd][1];
+      if (ngx < 0 || ngx >= W || ngy < 0 || ngy >= H) continue;
+      if (!pointFree(ngx, ngy)) continue;
+      if (!segFree(xs[gx], ys[gy], xs[ngx], ys[ngy])) continue;
+
+      const stepLen = Math.abs(xs[ngx] - xs[gx]) + Math.abs(ys[ngy] - ys[gy]);
+      const bendPenalty = nd !== dir ? 10000 : 0;
+      const v = (ngy * W + ngx) * 4 + nd;
+      const nextCost = uCost + bendPenalty + stepLen;
+      if (nextCost < dist[v]) {
+        dist[v] = nextCost;
+        parent[v] = u;
+        portOrigin[v] = portOrigin[u];
+        pushHeap(v, nextCost);
+      }
+    }
+  }
+
+  if (bestEndState === -1 || !bestTgtPort) return null;
+
+  const gridPath: DiagramPoint[] = [];
+  let cur = bestEndState;
+  let originIdx = portOrigin[bestEndState];
+  while (cur !== -1) {
+    const dir = cur % 4;
+    const cell = (cur - dir) / 4;
+    const gx = cell % W;
+    const gy = (cell - gx) / W;
+    gridPath.push({ x: xs[gx], y: ys[gy] });
+    if (parent[cur] === -1) {
+      originIdx = portOrigin[cur];
+    }
+    cur = parent[cur];
+  }
+  gridPath.reverse();
+  const srcPort = srcPorts[originIdx] || srcPorts[0];
+  const full = ensureOrthogonalPoints([
+    srcPort.borderPt,
+    ...gridPath,
+    bestTgtPort.borderPt,
+  ]);
+  return snapEndpointsToShapePerimeter(full, src, tgt);
+}
+
 /**
  * Compute default orthogonal (horizontal + vertical) waypoints between two BPMN shapes,
- * supporting Left-to-Right, Right-to-Left, Top-to-Bottom, Bottom-to-Top, and loop-backs.
+ * minimizing the number of segments/bends and avoiding obstacle task boxes.
  */
 export function computeDefaultOrthogonalWaypoints(
   src: NodeRect,
-  tgt: NodeRect
+  tgt: NodeRect,
+  obstacles: NodeRect[] = []
 ): DiagramPoint[] {
   const sCx = Math.round(src.x + src.w / 2);
   const sCy = Math.round(src.y + src.h / 2);
   const tCx = Math.round(tgt.x + tgt.w / 2);
   const tCy = Math.round(tgt.y + tgt.h / 2);
 
-  const dx = tCx - sCx;
-  const dy = tCy - sCy;
-
   const gapR = tgt.x - (src.x + src.w);
   const gapL = src.x - (tgt.x + tgt.w);
   const gapB = tgt.y - (src.y + src.h);
   const gapT = src.y - (tgt.y + tgt.h);
 
-  const srcIsGw = src.shape === 'diamond' || src.isGateway;
+  const srcKind: BpmnShapeKind = src.shape || (src.isGateway ? 'diamond' : 'rect');
+  const tgtKind: BpmnShapeKind = tgt.shape || (tgt.isGateway ? 'diamond' : 'rect');
+
+  const acceptIfClean = (pts: DiagramPoint[]): DiagramPoint[] | null => {
+    const clean = snapEndpointsToShapePerimeter(simplifyOrthogonalPoints(pts), src, tgt);
+    if (clean.length < 2) return null;
+    if (polylineHitsObstacles(clean, obstacles, src, tgt)) return null;
+    return clean;
+  };
+
+  // 1) Try 0-bend straight horizontal line if vertical bands overlap
+  if (gapR >= 4 || gapL >= 4) {
+    const mSrc = getEdgeSwitchMargin(src.h, srcKind);
+    const mTgt = getEdgeSwitchMargin(tgt.h, tgtKind);
+    const minY = Math.max(src.y + mSrc, tgt.y + mTgt);
+    const maxY = Math.min(src.y + src.h - mSrc, tgt.y + tgt.h - mTgt);
+    if (minY <= maxY) {
+      const avgY = Math.round(clamp((sCy + tCy) / 2, minY, maxY));
+      const candidateYs = Array.from(
+        new Set([
+          Math.round(clamp(sCy, minY, maxY)),
+          Math.round(clamp(tCy, minY, maxY)),
+          avgY,
+        ])
+      );
+      for (const y of candidateYs) {
+        const sSide = gapR >= 4 ? 'right' : 'left';
+        const tSide = gapR >= 4 ? 'left' : 'right';
+        const sPt = intersectAxisRayWithShape(src, sSide, y);
+        const tPt = intersectAxisRayWithShape(tgt, tSide, y);
+        if (Math.abs(sPt.y - tPt.y) <= 1.5) {
+          const hit = acceptIfClean([sPt, { x: tPt.x, y: sPt.y }]);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+
+  // 2) Try 0-bend straight vertical line if horizontal bands overlap
+  if (gapB >= 4 || gapT >= 4) {
+    const mSrc = getEdgeSwitchMargin(src.w, srcKind);
+    const mTgt = getEdgeSwitchMargin(tgt.w, tgtKind);
+    const minX = Math.max(src.x + mSrc, tgt.x + mTgt);
+    const maxX = Math.min(src.x + src.w - mSrc, tgt.x + tgt.w - mTgt);
+    if (minX <= maxX) {
+      const avgX = Math.round(clamp((sCx + tCx) / 2, minX, maxX));
+      const candidateXs = Array.from(
+        new Set([
+          Math.round(clamp(sCx, minX, maxX)),
+          Math.round(clamp(tCx, minX, maxX)),
+          avgX,
+        ])
+      );
+      for (const x of candidateXs) {
+        const sSide = gapB >= 4 ? 'bottom' : 'top';
+        const tSide = gapB >= 4 ? 'top' : 'bottom';
+        const sPt = intersectAxisRayWithShape(src, sSide, x);
+        const tPt = intersectAxisRayWithShape(tgt, tSide, x);
+        if (Math.abs(sPt.x - tPt.x) <= 1.5) {
+          const hit = acceptIfClean([sPt, { x: sPt.x, y: tPt.y }]);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+
+  // 3) Try 1-bend L-shape candidates whenever corner lies outside both node boxes
+  const lCandidates: DiagramPoint[][] = [];
+  const horizToVertCornerX = tCx;
+  const horizToVertCornerY = sCy;
+  const srcOutSide: 'left' | 'right' = horizToVertCornerX >= sCx ? 'right' : 'left';
+  const tgtInSideV: 'top' | 'bottom' = horizToVertCornerY <= tCy ? 'top' : 'bottom';
+  if (
+    (srcOutSide === 'right' ? horizToVertCornerX > src.x + src.w + 8 : horizToVertCornerX < src.x - 8) &&
+    (tgtInSideV === 'top' ? horizToVertCornerY < tgt.y - 8 : horizToVertCornerY > tgt.y + tgt.h + 8)
+  ) {
+    const sPt = intersectAxisRayWithShape(src, srcOutSide, sCy);
+    const tPt = intersectAxisRayWithShape(tgt, tgtInSideV, tCx);
+    lCandidates.push([sPt, { x: tPt.x, y: sPt.y }, tPt]);
+  }
+
+  const vertToHorizCornerX = sCx;
+  const vertToHorizCornerY = tCy;
+  const srcOutSideV: 'top' | 'bottom' = vertToHorizCornerY >= sCy ? 'bottom' : 'top';
+  const tgtInSideH: 'left' | 'right' = vertToHorizCornerX <= tCx ? 'left' : 'right';
+  if (
+    (srcOutSideV === 'bottom' ? vertToHorizCornerY > src.y + src.h + 8 : vertToHorizCornerY < src.y - 8) &&
+    (tgtInSideH === 'left' ? vertToHorizCornerX < tgt.x - 8 : vertToHorizCornerX > tgt.x + tgt.w + 8)
+  ) {
+    const sPt = intersectAxisRayWithShape(src, srcOutSideV, sCx);
+    const tPt = intersectAxisRayWithShape(tgt, tgtInSideH, tCy);
+    lCandidates.push([sPt, { x: sPt.x, y: tPt.y }, tPt]);
+  }
+
+  const validLCandidates = lCandidates
+    .map(acceptIfClean)
+    .filter((p): p is DiagramPoint[] => Boolean(p));
+  if (validLCandidates.length > 0) {
+    // Prefer gateway exit convention if source is a gateway, else shortest L-shape
+    validLCandidates.sort((a, b) => polylineTotalLength(a) - polylineTotalLength(b));
+    return validLCandidates[0];
+  }
+
+  // 4) Try 2-bend Z-shape candidates (L->R, R->L, T->B, B->T)
+  const dx = tCx - sCx;
+  const dy = tCy - sCy;
   const preferVertical =
     (gapR < 16 && gapL < 16 && (gapB >= 10 || gapT >= 10)) ||
     ((gapB >= 24 || gapT >= 24) && Math.abs(dy) > Math.abs(dx) * 1.25);
 
-  if (preferVertical) {
-    if (srcIsGw && (gapR >= 16 || gapL >= 16) && Math.abs(dy) >= 44) {
-      const startPt = intersectAxisRayWithShape(src, gapB >= 16 ? 'bottom' : 'top', sCx);
-      const endPt = intersectAxisRayWithShape(tgt, gapR >= 16 ? 'left' : 'right', tCy);
-      return simplifyOrthogonalPoints([
-        startPt,
-        { x: startPt.x, y: endPt.y },
-        endPt,
-      ]);
-    }
-
-    if (gapB >= 10) {
-      const startPt = intersectAxisRayWithShape(src, 'bottom', sCx);
-      const endPt = intersectAxisRayWithShape(tgt, 'top', tCx);
-      if (Math.abs(startPt.x - endPt.x) <= 2) {
-        return [startPt, { x: startPt.x, y: endPt.y }];
-      }
-      const midY = Math.round((startPt.y + endPt.y) / 2);
-      return simplifyOrthogonalPoints([
-        startPt,
-        { x: startPt.x, y: midY },
-        { x: endPt.x, y: midY },
-        endPt,
-      ]);
-    }
-
-    if (gapT >= 10) {
-      const startPt = intersectAxisRayWithShape(src, 'top', sCx);
-      const endPt = intersectAxisRayWithShape(tgt, 'bottom', tCx);
-      if (Math.abs(startPt.x - endPt.x) <= 2) {
-        return [startPt, { x: startPt.x, y: endPt.y }];
-      }
-      const midY = Math.round((startPt.y + endPt.y) / 2);
-      return simplifyOrthogonalPoints([
-        startPt,
-        { x: startPt.x, y: midY },
-        { x: endPt.x, y: midY },
-        endPt,
-      ]);
-    }
+  const zCandidates: DiagramPoint[][] = [];
+  if (gapB >= 10) {
+    const sPt = intersectAxisRayWithShape(src, 'bottom', sCx);
+    const tPt = intersectAxisRayWithShape(tgt, 'top', tCx);
+    const midY = Math.round((sPt.y + tPt.y) / 2);
+    zCandidates.push([sPt, { x: sPt.x, y: midY }, { x: tPt.x, y: midY }, tPt]);
   }
-
-  // Left-to-Right
+  if (gapT >= 10) {
+    const sPt = intersectAxisRayWithShape(src, 'top', sCx);
+    const tPt = intersectAxisRayWithShape(tgt, 'bottom', tCx);
+    const midY = Math.round((sPt.y + tPt.y) / 2);
+    zCandidates.push([sPt, { x: sPt.x, y: midY }, { x: tPt.x, y: midY }, tPt]);
+  }
   if (gapR >= 10) {
-    const startPt = intersectAxisRayWithShape(src, 'right', sCy);
-    const endPt = intersectAxisRayWithShape(tgt, 'left', tCy);
-    if (Math.abs(startPt.y - endPt.y) <= 2) {
-      return [startPt, { x: endPt.x, y: startPt.y }];
-    }
-    const midX = Math.round((startPt.x + endPt.x) / 2);
-    return simplifyOrthogonalPoints([
-      startPt,
-      { x: midX, y: startPt.y },
-      { x: midX, y: endPt.y },
-      endPt,
-    ]);
+    const sPt = intersectAxisRayWithShape(src, 'right', sCy);
+    const tPt = intersectAxisRayWithShape(tgt, 'left', tCy);
+    const midX = Math.round((sPt.x + tPt.x) / 2);
+    zCandidates.push([sPt, { x: midX, y: sPt.y }, { x: midX, y: tPt.y }, tPt]);
   }
-
-  // Right-to-Left
   if (gapL >= 10) {
-    const startPt = intersectAxisRayWithShape(src, 'left', sCy);
-    const endPt = intersectAxisRayWithShape(tgt, 'right', tCy);
-    if (Math.abs(startPt.y - endPt.y) <= 2) {
-      return [startPt, { x: endPt.x, y: startPt.y }];
-    }
-    const midX = Math.round((startPt.x + endPt.x) / 2);
-    return simplifyOrthogonalPoints([
-      startPt,
-      { x: midX, y: startPt.y },
-      { x: midX, y: endPt.y },
-      endPt,
-    ]);
+    const sPt = intersectAxisRayWithShape(src, 'left', sCy);
+    const tPt = intersectAxisRayWithShape(tgt, 'right', tCy);
+    const midX = Math.round((sPt.x + tPt.x) / 2);
+    zCandidates.push([sPt, { x: midX, y: sPt.y }, { x: midX, y: tPt.y }, tPt]);
   }
 
-  // Top/Bottom fallback when boxes partially overlap horizontally
+  // Reorder Z candidates matching preferVertical first
+  const orderedZ = preferVertical
+    ? zCandidates
+    : [
+        ...zCandidates.filter((c) => Math.abs(c[1].x - c[2].x) <= 1),
+        ...zCandidates.filter((c) => Math.abs(c[1].x - c[2].x) > 1),
+      ];
+  for (const cand of orderedZ) {
+    const hit = acceptIfClean(cand);
+    if (hit) return hit;
+  }
+
+  // 5) Obstacle-avoiding minimal-bend grid A* / Dijkstra
+  const routed = findObstacleAvoidingGridRoute(src, tgt, obstacles);
+  if (routed && routed.length >= 2) {
+    return routed;
+  }
+
+  // Fallback geometric route if grid fails (e.g. heavily overlapping boxes)
   if (gapB >= 2) {
     const startPt = intersectAxisRayWithShape(src, 'bottom', sCx);
     const endPt = intersectAxisRayWithShape(tgt, 'top', tCx);
@@ -635,7 +1126,6 @@ export function computeDefaultOrthogonalWaypoints(
     ]);
   }
 
-  // Overlapping / self-loop detour around top-right
   const startPt = intersectAxisRayWithShape(src, 'right', sCy);
   const endPt = intersectAxisRayWithShape(tgt, 'top', tCx);
   const outX = Math.round(Math.max(src.x + src.w, tgt.x + tgt.w) + 28);
@@ -649,16 +1139,276 @@ export function computeDefaultOrthogonalWaypoints(
   ]);
 }
 
+export function isOrthogonalPolyline(pts: DiagramPoint[], tol = 2): boolean {
+  if (pts.length < 2) return true;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const dx = Math.abs(pts[i + 1].x - pts[i].x);
+    const dy = Math.abs(pts[i + 1].y - pts[i].y);
+    if (dx > tol && dy > tol) return false;
+  }
+  return true;
+}
+
+export function movePolylineJoint(
+  basePts: DiagramPoint[],
+  jointIdx: number,
+  pos: DiagramPoint,
+  src: PerimeterShape,
+  tgt: PerimeterShape,
+  srcIsAnn = false,
+  tgtIsAnn = false
+): DiagramPoint[] {
+  if (jointIdx <= 0 || jointIdx >= basePts.length - 1) return basePts;
+  const next = basePts.map((p) => ({ ...p }));
+  next[jointIdx] = { x: roundCoord(pos.x), y: roundCoord(pos.y) };
+  if (jointIdx === 1) {
+    if (srcIsAnn) {
+      const cx = src.x + src.w / 2;
+      next[0] = {
+        x: roundCoord(cx < next[1].x ? src.x + src.w : src.x),
+        y: roundCoord(src.y + src.h / 2),
+      };
+    } else {
+      next[0] = intersectRayWithShapePerimeter(src, next[1]);
+    }
+  }
+  const lastIdx = next.length - 1;
+  if (jointIdx === lastIdx - 1) {
+    if (tgtIsAnn) {
+      const cx = tgt.x + tgt.w / 2;
+      next[lastIdx] = {
+        x: roundCoord(cx < next[lastIdx - 1].x ? tgt.x + tgt.w : tgt.x),
+        y: roundCoord(tgt.y + tgt.h / 2),
+      };
+    } else {
+      next[lastIdx] = intersectRayWithShapePerimeter(tgt, next[lastIdx - 1]);
+    }
+  }
+  return next;
+}
+
 export function getEdgeOrthogonalPoints(
   waypoints: DiagramPoint[] | undefined,
   src: NodeRect,
-  tgt: NodeRect
+  tgt: NodeRect,
+  obstacles: NodeRect[] = []
 ): DiagramPoint[] {
   if (waypoints && waypoints.length >= 2) {
-    const ortho = ensureOrthogonalPoints(waypoints);
-    return snapEndpointsToShapePerimeter(ortho, src, tgt);
+    if (isOrthogonalPolyline(waypoints)) {
+      const ortho = ensureOrthogonalPoints(waypoints);
+      return snapEndpointsToShapePerimeter(ortho, src, tgt);
+    }
+    const next = waypoints.map((p) => ({ x: roundCoord(p.x), y: roundCoord(p.y) }));
+    const n = next.length;
+    next[0] = intersectRayWithShapePerimeter(
+      src,
+      n === 2 ? { x: tgt.x + tgt.w / 2, y: tgt.y + tgt.h / 2 } : next[1]
+    );
+    next[n - 1] = intersectRayWithShapePerimeter(
+      tgt,
+      n === 2 ? { x: src.x + src.w / 2, y: src.y + src.h / 2 } : next[n - 2]
+    );
+    return next;
   }
-  return computeDefaultOrthogonalWaypoints(src, tgt);
+  return computeDefaultOrthogonalWaypoints(src, tgt, obstacles);
+}
+
+/**
+ * Rebase an existing polyline route when its source and/or target node moves or resizes,
+ * keeping all interior corners and line shape intact rather than resetting the route.
+ */
+export function rebaseOrthogonalWaypointsForMove(
+  basePts: DiagramPoint[],
+  srcRect: NodeRect,
+  tgtRect: NodeRect,
+  srcMoved: boolean,
+  tgtMoved: boolean,
+  srcDelta?: DiagramPoint,
+  tgtDelta?: DiagramPoint
+): DiagramPoint[] {
+  if (basePts.length < 2) {
+    return computeDefaultOrthogonalWaypoints(srcRect, tgtRect);
+  }
+
+  // Both endpoints moved by the exact same delta (e.g. multi-select drag): translate entire path
+  if (
+    srcMoved &&
+    tgtMoved &&
+    srcDelta &&
+    tgtDelta &&
+    Math.abs(srcDelta.x - tgtDelta.x) <= 0.5 &&
+    Math.abs(srcDelta.y - tgtDelta.y) <= 0.5
+  ) {
+    return basePts.map((p) => ({
+      x: roundCoord(p.x + srcDelta.x),
+      y: roundCoord(p.y + srcDelta.y),
+    }));
+  }
+
+  let pts = basePts.map((p) => ({ ...p }));
+
+  // Preserve custom angled polylines without forcing 90-degree bends
+  if (!isOrthogonalPolyline(pts)) {
+    if (srcMoved) {
+      pts[0] = intersectRayWithShapePerimeter(
+        srcRect,
+        pts.length === 2 ? { x: tgtRect.x + tgtRect.w / 2, y: tgtRect.y + tgtRect.h / 2 } : pts[1]
+      );
+    }
+    if (tgtMoved) {
+      const last = pts.length - 1;
+      pts[last] = intersectRayWithShapePerimeter(
+        tgtRect,
+        pts.length === 2 ? { x: srcRect.x + srcRect.w / 2, y: srcRect.y + srcRect.h / 2 } : pts[last - 1]
+      );
+    }
+    return pts;
+  }
+
+  // Handle single straight segment (2 points) moved at one end: preserve exit/entry direction
+  if (pts.length === 2) {
+    const p0 = pts[0];
+    const p1 = pts[1];
+    const isHoriz = Math.abs(p1.y - p0.y) <= Math.abs(p1.x - p0.x);
+
+    if (srcMoved && !tgtMoved) {
+      const sd = srcDelta || { x: 0, y: 0 };
+      if (isHoriz) {
+        const sSide = p1.x >= p0.x ? 'right' : 'left';
+        const desiredY = clamp(p0.y + sd.y, srcRect.y + 4, srcRect.y + srcRect.h - 4);
+        const newP0 = intersectAxisRayWithShape(srcRect, sSide, desiredY);
+        if (Math.abs(newP0.y - p1.y) <= 1.5) {
+          return simplifyOrthogonalPoints([newP0, { x: p1.x, y: newP0.y }]);
+        }
+        const midX = Math.round((newP0.x + p1.x) / 2);
+        return simplifyOrthogonalPoints([
+          newP0,
+          { x: midX, y: newP0.y },
+          { x: midX, y: p1.y },
+          p1,
+        ]);
+      } else {
+        const sSide = p1.y >= p0.y ? 'bottom' : 'top';
+        const desiredX = clamp(p0.x + sd.x, srcRect.x + 4, srcRect.x + srcRect.w - 4);
+        const newP0 = intersectAxisRayWithShape(srcRect, sSide, desiredX);
+        if (Math.abs(newP0.x - p1.x) <= 1.5) {
+          return simplifyOrthogonalPoints([newP0, { x: newP0.x, y: p1.y }]);
+        }
+        const midY = Math.round((newP0.y + p1.y) / 2);
+        return simplifyOrthogonalPoints([
+          newP0,
+          { x: newP0.x, y: midY },
+          { x: p1.x, y: midY },
+          p1,
+        ]);
+      }
+    }
+
+    if (tgtMoved && !srcMoved) {
+      const td = tgtDelta || { x: 0, y: 0 };
+      if (isHoriz) {
+        const tSide = p1.x >= p0.x ? 'left' : 'right';
+        const desiredY = clamp(p1.y + td.y, tgtRect.y + 4, tgtRect.y + tgtRect.h - 4);
+        const newP1 = intersectAxisRayWithShape(tgtRect, tSide, desiredY);
+        if (Math.abs(p0.y - newP1.y) <= 1.5) {
+          return simplifyOrthogonalPoints([{ x: p0.x, y: newP1.y }, newP1]);
+        }
+        const midX = Math.round((p0.x + newP1.x) / 2);
+        return simplifyOrthogonalPoints([
+          p0,
+          { x: midX, y: p0.y },
+          { x: midX, y: newP1.y },
+          newP1,
+        ]);
+      } else {
+        const tSide = p1.y >= p0.y ? 'top' : 'bottom';
+        const desiredX = clamp(p1.x + td.x, tgtRect.x + 4, tgtRect.x + tgtRect.w - 4);
+        const newP1 = intersectAxisRayWithShape(tgtRect, tSide, desiredX);
+        if (Math.abs(p0.x - newP1.x) <= 1.5) {
+          return simplifyOrthogonalPoints([{ x: newP1.x, y: p0.y }, newP1]);
+        }
+        const midY = Math.round((p0.y + newP1.y) / 2);
+        return simplifyOrthogonalPoints([
+          p0,
+          { x: p0.x, y: midY },
+          { x: newP1.x, y: midY },
+          newP1,
+        ]);
+      }
+    }
+  }
+
+  // Multi-point route (n >= 3): keep p1..p_{n-2} (corners) intact and adjust only connected terminal segment!
+  if (srcMoved) {
+    const p0 = pts[0];
+    const p1 = pts[1];
+    const sd = srcDelta || { x: 0, y: 0 };
+    const firstHoriz = Math.abs(p1.y - p0.y) <= Math.abs(p1.x - p0.x);
+    if (firstHoriz) {
+      const desiredY = clamp(p0.y + sd.y, srcRect.y + 4, srcRect.y + srcRect.h - 4);
+      const sSide: 'left' | 'right' =
+        p1.x >= srcRect.x + srcRect.w - 2
+          ? 'right'
+          : p1.x <= srcRect.x + 2
+          ? 'left'
+          : p1.x >= p0.x
+          ? 'right'
+          : 'left';
+      const newP0 = intersectAxisRayWithShape(srcRect, sSide, desiredY);
+      pts[0] = newP0;
+      pts[1] = { x: p1.x, y: newP0.y };
+    } else {
+      const desiredX = clamp(p0.x + sd.x, srcRect.x + 4, srcRect.x + srcRect.w - 4);
+      const sSide: 'top' | 'bottom' =
+        p1.y >= srcRect.y + srcRect.h - 2
+          ? 'bottom'
+          : p1.y <= srcRect.y + 2
+          ? 'top'
+          : p1.y >= p0.y
+          ? 'bottom'
+          : 'top';
+      const newP0 = intersectAxisRayWithShape(srcRect, sSide, desiredX);
+      pts[0] = newP0;
+      pts[1] = { x: newP0.x, y: p1.y };
+    }
+  }
+
+  if (tgtMoved) {
+    const n = pts.length;
+    const pPrev = pts[n - 2];
+    const pLast = pts[n - 1];
+    const td = tgtDelta || { x: 0, y: 0 };
+    const lastHoriz = Math.abs(pLast.y - pPrev.y) <= Math.abs(pLast.x - pPrev.x);
+    if (lastHoriz) {
+      const desiredY = clamp(pLast.y + td.y, tgtRect.y + 4, tgtRect.y + tgtRect.h - 4);
+      const tSide: 'left' | 'right' =
+        pPrev.x <= tgtRect.x + 2
+          ? 'left'
+          : pPrev.x >= tgtRect.x + tgtRect.w - 2
+          ? 'right'
+          : pLast.x >= pPrev.x
+          ? 'left'
+          : 'right';
+      const newPLast = intersectAxisRayWithShape(tgtRect, tSide, desiredY);
+      pts[n - 1] = newPLast;
+      pts[n - 2] = { x: pPrev.x, y: newPLast.y };
+    } else {
+      const desiredX = clamp(pLast.x + td.x, tgtRect.x + 4, tgtRect.x + tgtRect.w - 4);
+      const tSide: 'top' | 'bottom' =
+        pPrev.y <= tgtRect.y + 2
+          ? 'top'
+          : pPrev.y >= tgtRect.y + tgtRect.h - 2
+          ? 'bottom'
+          : pLast.y >= pPrev.y
+          ? 'top'
+          : 'bottom';
+      const newPLast = intersectAxisRayWithShape(tgtRect, tSide, desiredX);
+      pts[n - 1] = newPLast;
+      pts[n - 2] = { x: newPLast.x, y: pPrev.y };
+    }
+  }
+
+  return ensureOrthogonalPoints(pts);
 }
 
 export function getEdgeSegments(pts: DiagramPoint[]): OrthogonalSegment[] {
@@ -972,9 +1722,13 @@ export interface EdgeLabelLayout {
 }
 
 /**
- * Find the midpoint along a polyline along with the segment containing it.
+ * Find the point along a polyline at normalized distance fraction t in [0, 1],
+ * along with the containing segment's length and orientation.
  */
-export function findPolylineMidpointWithSegment(pts: DiagramPoint[]): {
+export function findPolylinePointAtT(
+  pts: DiagramPoint[],
+  t = 0.5
+): {
   point: DiagramPoint;
   segLength: number;
   segOrientation: 'horizontal' | 'vertical';
@@ -997,7 +1751,8 @@ export function findPolylineMidpointWithSegment(pts: DiagramPoint[]): {
     return { point: pts[0], segLength: 0, segOrientation: 'horizontal' };
   }
 
-  let target = total / 2;
+  const clampedT = clamp(Number.isFinite(t) ? t : 0.5, 0.04, 0.96);
+  let target = total * clampedT;
   for (let i = 0; i < segLens.length; i++) {
     if (target <= segLens[i] || i === segLens.length - 1) {
       const ratio = segLens[i] > 0 ? target / segLens[i] : 0;
@@ -1025,17 +1780,71 @@ export function findPolylineMidpointWithSegment(pts: DiagramPoint[]): {
 }
 
 /**
+ * Find the midpoint along a polyline along with the segment containing it.
+ */
+export function findPolylineMidpointWithSegment(pts: DiagramPoint[]): {
+  point: DiagramPoint;
+  segLength: number;
+  segOrientation: 'horizontal' | 'vertical';
+} {
+  return findPolylinePointAtT(pts, 0.5);
+}
+
+/**
+ * Project an arbitrary point onto the closest location along a polyline
+ * and return its normalized arc-length fraction in [0.06, 0.94].
+ */
+export function projectPointToPolylineT(
+  pts: DiagramPoint[],
+  pt: DiagramPoint
+): number {
+  if (pts.length < 2) return 0.5;
+  let total = 0;
+  const segLens: number[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+    segLens.push(len);
+    total += len;
+  }
+  if (total <= 1e-6) return 0.5;
+
+  let bestDistSq = Infinity;
+  let bestArcDist = total * 0.5;
+  let cum = 0;
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    const u = lenSq > 1e-6 ? clamp(((pt.x - a.x) * dx + (pt.y - a.y) * dy) / lenSq, 0, 1) : 0;
+    const px = a.x + dx * u;
+    const py = a.y + dy * u;
+    const distSq = (pt.x - px) * (pt.x - px) + (pt.y - py) * (pt.y - py);
+    if (distSq < bestDistSq) {
+      bestDistSq = distSq;
+      bestArcDist = cum + segLens[i] * u;
+    }
+    cum += segLens[i];
+  }
+
+  return clamp(Math.round((bestArcDist / total) * 1000) / 1000, 0.06, 0.94);
+}
+
+/**
  * Computes multi-line wrapping (narrower on short lines) and exact fitted box
  * dimensions so 100% of the label text is always visible.
  */
 export function computeEdgeLabelLayout(
   rawText: string,
-  pts: DiagramPoint[]
+  pts: DiagramPoint[],
+  labelT = 0.5
 ): EdgeLabelLayout | null {
   const clean = (rawText || '').trim();
   if (!clean || pts.length < 2) return null;
 
-  const { point, segLength, segOrientation } = findPolylineMidpointWithSegment(pts);
+  const { point, segLength, segOrientation } = findPolylinePointAtT(pts, labelT);
   const directDist = Math.hypot(
     pts[pts.length - 1].x - pts[0].x,
     pts[pts.length - 1].y - pts[0].y
@@ -1071,5 +1880,46 @@ export function computeEdgeLabelLayout(
     boxH,
     lineHeight,
     firstLineY,
+  };
+}
+
+export interface CanvasViewportBox {
+  scrollLeft: number;
+  scrollTop: number;
+  clientWidth: number;
+  clientHeight: number;
+}
+
+/**
+ * Keep a floating popup menu strictly inside the visible canvas scroll viewport
+ * and flip horizontally if placing it to the right would clip.
+ */
+export function clampPopupToViewport(
+  targetBox: { x: number; y: number; w: number; h: number },
+  menuSize: { w: number; h: number },
+  viewport: CanvasViewportBox | null
+): { left: number; top: number } {
+  let preferredLeft = targetBox.x + targetBox.w + 10;
+  let preferredTop = Math.max(8, targetBox.y);
+
+  if (!viewport || viewport.clientWidth <= 0 || viewport.clientHeight <= 0) {
+    return { left: Math.max(8, preferredLeft), top: preferredTop };
+  }
+
+  const visLeft = viewport.scrollLeft + 8;
+  const visRight = Math.max(visLeft, viewport.scrollLeft + viewport.clientWidth - menuSize.w - 8);
+  const visTop = viewport.scrollTop + 8;
+  const visBottom = Math.max(visTop, viewport.scrollTop + viewport.clientHeight - menuSize.h - 8);
+
+  if (preferredLeft > visRight) {
+    const flippedLeft = targetBox.x - menuSize.w - 10;
+    if (flippedLeft >= visLeft) {
+      preferredLeft = flippedLeft;
+    }
+  }
+
+  return {
+    left: Math.round(clamp(preferredLeft, visLeft, visRight)),
+    top: Math.round(clamp(preferredTop, visTop, visBottom)),
   };
 }

@@ -24,6 +24,7 @@ import {
   Square,
   SquarePlus,
   StickyNote,
+  Trash2,
   Workflow,
   X,
 } from 'lucide-react';
@@ -67,7 +68,9 @@ interface WorkspaceSidebarProps {
   onSelectSubProcess: (processId: string, subProcessId: string) => void;
   onAddDecision: (kind?: DmnDecisionKind, drdId?: string) => void;
   onAddDrd?: () => void;
+  onDeleteDrd?: (drdId: string) => void;
   onAddProcess: () => void;
+  onDeleteProcess?: (processId: string) => void;
   onAddBpmnObject: (kind: 'node' | 'pool' | 'textAnnotation', nodeType?: BpmnNodeType) => void;
   onAddDrdObject: (kind: DrdAddCommand['kind']) => void;
   onOpenDiagnosticsDrawer: () => void;
@@ -106,13 +109,15 @@ export function WorkspaceSidebar({
   onSelectSubProcess,
   onAddDecision,
   onAddDrd,
+  onDeleteDrd,
   onAddProcess,
+  onDeleteProcess,
   onAddBpmnObject,
   onAddDrdObject,
   onOpenDiagnosticsDrawer,
 }: WorkspaceSidebarProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [collapsedDrds, setCollapsedDrds] = useState<Record<string, boolean>>({});
+  const [expandedDrds, setExpandedDrds] = useState<Record<string, boolean>>({});
   const [processesCollapsed, setProcessesCollapsed] = useState(false);
   const [showAllProcesses, setShowAllProcesses] = useState(false);
   const { width, isDragging, startResize, resetWidth } = useResizablePanel({
@@ -426,19 +431,41 @@ export function WorkspaceSidebar({
       <div className="flex-1 min-h-0 flex flex-col divide-y divide-slate-200">
         {/* DMN Tables & FEEL Expressions Grouped by Collapsible DRD */}
         <div className="flex-1 min-h-0 flex flex-col">
-          <div className="px-3.5 py-2 flex items-center justify-between shrink-0 bg-white border-b border-slate-100">
-            <p className="text-[11px] font-semibold text-slate-500">
+          <div className="px-3.5 py-2 flex items-center justify-between gap-1 shrink-0 bg-white border-b border-slate-100">
+            <p className="text-[11px] font-semibold text-slate-500 truncate">
               DMN &amp; DRDs ({project.dmnModel.decisions.length})
             </p>
-            <button
-              type="button"
-              onClick={() => onAddDrd?.()}
-              className="p-1 text-slate-500 hover:text-blue-600 rounded cursor-pointer"
-              title="Add DRD"
-              aria-label="Add DRD"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const next: Record<string, boolean> = {};
+                  for (const g of drds) next[g.id] = true;
+                  setExpandedDrds(next);
+                }}
+                className="px-1.5 py-0.5 text-[10px] font-medium text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded cursor-pointer"
+                title="Open all DRD groups"
+              >
+                Open all
+              </button>
+              <button
+                type="button"
+                onClick={() => setExpandedDrds({})}
+                className="px-1.5 py-0.5 text-[10px] font-medium text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded cursor-pointer"
+                title="Close all DRD groups"
+              >
+                Close all
+              </button>
+              <button
+                type="button"
+                onClick={() => onAddDrd?.()}
+                className="p-1 text-slate-500 hover:text-blue-600 rounded cursor-pointer"
+                title="Add DRD"
+                aria-label="Add DRD"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto px-2.5 py-1.5 space-y-1">
@@ -448,8 +475,9 @@ export function WorkspaceSidebar({
               </p>
             ) : (
               drdGroups.map(({ drd, items }) => {
-                const isExpanded = isSearching || !collapsedDrds[drd.id];
+                const isExpanded = isSearching || Boolean(expandedDrds[drd.id]);
                 const isActiveDrd = activeMode === 'dmn' && activeDrdId === drd.id;
+                const canDeleteDrd = drds.length > 1;
                 return (
                   <div key={drd.id} className="space-y-0.5">
                     <div
@@ -463,7 +491,7 @@ export function WorkspaceSidebar({
                         <button
                           type="button"
                           onClick={() =>
-                            setCollapsedDrds((prev) => ({
+                            setExpandedDrds((prev) => ({
                               ...prev,
                               [drd.id]: !prev[drd.id],
                             }))
@@ -499,9 +527,9 @@ export function WorkspaceSidebar({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            setCollapsedDrds((prev) => ({
+                            setExpandedDrds((prev) => ({
                               ...prev,
-                              [drd.id]: false,
+                              [drd.id]: true,
                             }));
                             onAddDecision('decisionTable', drd.id);
                           }}
@@ -515,9 +543,9 @@ export function WorkspaceSidebar({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            setCollapsedDrds((prev) => ({
+                            setExpandedDrds((prev) => ({
                               ...prev,
-                              [drd.id]: false,
+                              [drd.id]: true,
                             }));
                             onAddDecision('literalExpression', drd.id);
                           }}
@@ -527,6 +555,25 @@ export function WorkspaceSidebar({
                         >
                           +{'{}'}
                         </button>
+                        {onDeleteDrd && (
+                          <button
+                            type="button"
+                            disabled={!canDeleteDrd}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteDrd(drd.id);
+                            }}
+                            className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-30 disabled:cursor-not-allowed rounded cursor-pointer"
+                            title={
+                              canDeleteDrd
+                                ? `Delete DRD "${drd.name}"`
+                                : 'At least one DRD diagram is required'
+                            }
+                            aria-label={`Delete DRD ${drd.name}`}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -693,39 +740,63 @@ export function WorkspaceSidebar({
                       );
                     });
                   };
+                  const canDeleteProcess = project.processes.length > 1;
                   return (
                     <div key={proc.id} className="space-y-0.5">
-                      <button
-                        type="button"
-                        draggable
-                        onDragStart={(e) =>
-                          startModelerDrag(e, {
-                            kind: 'existingProcess',
-                            processId: proc.id,
-                            processKey: proc.processKey,
-                            name: proc.name,
-                          })
-                        }
-                        onDragEnd={clearModelerDrag}
-                        title="Click to open, or drag onto BPMN canvas to link as a Call Activity"
-                        onClick={() => {
-                          onSelectProcess(proc.id);
-                          onSelectMode('bpmn');
-                        }}
-                        className={`w-full px-2.5 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 transition-colors cursor-grab active:cursor-grabbing ${
+                      <div
+                        className={`w-full pl-2.5 pr-1 py-1 rounded-md text-xs flex items-center justify-between gap-1 transition-colors ${
                           isSelected
                             ? 'bg-blue-50 text-blue-700 font-medium'
                             : 'text-slate-700 hover:bg-slate-50'
                         }`}
                       >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <Workflow className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate">{proc.name}</span>
-                        </span>
-                        <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
-                          {rootNodesCount}
-                        </span>
-                      </button>
+                        <button
+                          type="button"
+                          draggable
+                          onDragStart={(e) =>
+                            startModelerDrag(e, {
+                              kind: 'existingProcess',
+                              processId: proc.id,
+                              processKey: proc.processKey,
+                              name: proc.name,
+                            })
+                          }
+                          onDragEnd={clearModelerDrag}
+                          title="Click to open, or drag onto BPMN canvas to link as a Call Activity"
+                          onClick={() => {
+                            onSelectProcess(proc.id);
+                            onSelectMode('bpmn');
+                          }}
+                          className="flex-1 min-w-0 py-0.5 flex items-center justify-between gap-2 text-left cursor-grab active:cursor-grabbing"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <Workflow className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">{proc.name}</span>
+                          </span>
+                          <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                            {rootNodesCount}
+                          </span>
+                        </button>
+                        {onDeleteProcess && (
+                          <button
+                            type="button"
+                            disabled={!canDeleteProcess}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteProcess(proc.id);
+                            }}
+                            className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-30 disabled:cursor-not-allowed rounded cursor-pointer shrink-0"
+                            title={
+                              canDeleteProcess
+                                ? `Delete BPMN diagram "${proc.name}"`
+                                : 'At least one BPMN diagram is required'
+                            }
+                            aria-label={`Delete BPMN diagram ${proc.name}`}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
                       {renderSubTree(undefined, 0)}
                     </div>
                   );

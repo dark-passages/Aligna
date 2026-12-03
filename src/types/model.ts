@@ -484,6 +484,8 @@ export interface BpmnEdge {
   conditionExpression?: string;
   isDefault?: boolean;
   waypoints?: DiagramPoint[];
+  /** Normalized position [0.06..0.94] along the polyline for the edge label */
+  labelT?: number;
 }
 
 export interface BpmnLane {
@@ -529,6 +531,7 @@ export interface BpmnAssociation {
   elementId: string;
   kind: 'association' | 'dataInputAssociation' | 'dataOutputAssociation' | 'messageFlow';
   name?: string;
+  parentSubProcessId?: string;
   sourceId: string;
   targetId: string;
   waypoints?: DiagramPoint[];

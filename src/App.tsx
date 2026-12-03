@@ -38,6 +38,7 @@ import {
   createEmptyOutputColumn,
   ensureDecisionMinimumStructure,
   ensureDmnDrds,
+  migrateInlineAnnotationsToObjects,
 } from './engine/dmnDefaults';
 import {
   generatePrefixedId,
@@ -46,6 +47,7 @@ import {
 } from './engine/idGenerator';
 import {
   ImportConflictPolicy,
+  ImportConflictResolution,
   mergeImportedFilesIntoProject,
 } from './engine/mergeImport';
 import {
@@ -148,7 +150,7 @@ export default function App() {
     let cancelled = false;
     loadSavedProjectsFromDb().then((projects) => {
       if (cancelled) return;
-      setSavedProjects(projects);
+      setSavedProjects(projects.map((p) => migrateInlineAnnotationsToObjects(p)));
       setLoadingSaved(false);
       refreshStorageEstimate();
     });
@@ -365,14 +367,15 @@ export default function App() {
 
   const handleOpenProject = useCallback(
     (project: WorkspaceProject, summary?: ImportedFilesSummary) => {
-      setActiveProject(project);
+      const normalized = migrateInlineAnnotationsToObjects(project);
+      setActiveProject(normalized);
       setUndoStack([]);
       setRedoStack([]);
       lastEditTimeRef.current = 0;
       setSelectedBpmnElementId(null);
       setActiveSubProcessId(null);
       setImportBanner(summary || null);
-      setActiveMode(project.processes.length > 0 ? 'bpmn' : 'dmn');
+      setActiveMode(normalized.processes.length > 0 ? 'bpmn' : 'dmn');
     },
     []
   );
@@ -537,6 +540,97 @@ export default function App() {
     setActiveMode('dmn');
   };
 
+  const handleDeleteDrd = (drdId: string) => {
+    commitProjectUpdate((prev) => {
+      const { drds, activeDrdId } = ensureDmnDrds(prev.dmnModel);
+      if (drds.length <= 1) return prev;
+      const firstDrdId = drds[0]?.id || 'drd_main';
+      const remainingDrds = drds.filter((g) => g.id !== drdId);
+      if (remainingDrds.length === 0) return prev;
+      const fallbackDrdId = remainingDrds[0].id;
+      const isTargetDrd = (itemDrdId?: string) => (itemDrdId || firstDrdId) === drdId;
+
+      const removedNodeIds = new Set<string>();
+      const nextDecisions = prev.dmnModel.decisions.filter((d) => {
+        if (isTargetDrd(d.drdId)) {
+          removedNodeIds.add(d.id);
+          return false;
+        }
+        return true;
+      });
+      const nextInputs = prev.dmnModel.inputData.filter((i) => {
+        if (isTargetDrd(i.drdId)) {
+          removedNodeIds.add(i.id);
+          return false;
+        }
+        return true;
+      });
+      const nextKnowledgeSources = prev.dmnModel.knowledgeSources.filter((k) => {
+        if (isTargetDrd(k.drdId)) {
+          removedNodeIds.add(k.id);
+          return false;
+        }
+        return true;
+      });
+      const nextBkms = (prev.dmnModel.businessKnowledgeModels || []).filter((b) => {
+        if (isTargetDrd(b.drdId)) {
+          removedNodeIds.add(b.id);
+          return false;
+        }
+        return true;
+      });
+      const nextDs = (prev.dmnModel.decisionServices || []).filter((s) => {
+        if (isTargetDrd(s.drdId)) {
+          removedNodeIds.add(s.id);
+          return false;
+        }
+        return true;
+      });
+      const nextAnns = (prev.dmnModel.textAnnotations || []).filter((a) => {
+        if (isTargetDrd(a.drdId)) {
+          removedNodeIds.add(a.id);
+          return false;
+        }
+        return true;
+      });
+      const nextRequirements = prev.dmnModel.requirements.filter(
+        (r) =>
+          !isTargetDrd(r.drdId) &&
+          !removedNodeIds.has(r.sourceId) &&
+          !removedNodeIds.has(r.targetDecisionId)
+      );
+      const nextAssociations = (prev.dmnModel.associations || []).filter(
+        (a) =>
+          !isTargetDrd(a.drdId) &&
+          !removedNodeIds.has(a.sourceId) &&
+          !removedNodeIds.has(a.targetId)
+      );
+
+      const nextActiveDrdId = activeDrdId === drdId ? fallbackDrdId : activeDrdId;
+      const nextActiveDecisionId = nextDecisions.some((d) => d.id === prev.activeDecisionId)
+        ? prev.activeDecisionId
+        : nextDecisions[0]?.id || '';
+
+      return {
+        ...prev,
+        activeDecisionId: nextActiveDecisionId,
+        dmnModel: {
+          ...prev.dmnModel,
+          drds: remainingDrds,
+          activeDrdId: nextActiveDrdId,
+          decisions: nextDecisions,
+          inputData: nextInputs,
+          knowledgeSources: nextKnowledgeSources,
+          businessKnowledgeModels: nextBkms.length > 0 ? nextBkms : undefined,
+          decisionServices: nextDs.length > 0 ? nextDs : undefined,
+          textAnnotations: nextAnns.length > 0 ? nextAnns : undefined,
+          requirements: nextRequirements,
+          associations: nextAssociations.length > 0 ? nextAssociations : undefined,
+        },
+      };
+    });
+  };
+
   const handleAddProcess = () => {
     commitProjectUpdate((prev) => {
       const idx = prev.processes.length + 1;
@@ -586,6 +680,25 @@ export default function App() {
     setActiveSubProcessId(null);
     setSelectedBpmnElementId(null);
     setActiveMode('bpmn');
+  };
+
+  const handleDeleteProcess = (processId: string) => {
+    commitProjectUpdate((prev) => {
+      if (prev.processes.length <= 1) return prev;
+      const remaining = prev.processes.filter((p) => p.id !== processId);
+      if (remaining.length === 0) return prev;
+      const nextActiveId =
+        prev.activeProcessId === processId ? remaining[0].id : prev.activeProcessId;
+      return {
+        ...prev,
+        activeProcessId: nextActiveId,
+        processes: remaining,
+      };
+    });
+    if (activeProject?.activeProcessId === processId) {
+      setActiveSubProcessId(null);
+      setSelectedBpmnElementId(null);
+    }
   };
 
   const handleJumpToDiagnostic = (d: ValidationDiagnostic) => {
@@ -1398,7 +1511,9 @@ export default function App() {
           }}
           onAddDecision={handleAddDecision}
           onAddDrd={handleAddDrd}
+          onDeleteDrd={handleDeleteDrd}
           onAddProcess={handleAddProcess}
+          onDeleteProcess={handleDeleteProcess}
           onAddBpmnObject={(kind, nodeType?: BpmnNodeType) => {
             setActiveMode('bpmn');
             addCommandSeqRef.current += 1;
@@ -1590,11 +1705,12 @@ export default function App() {
 
           {importOpen && (
             <ImportIntoWorkspaceModal
-              projectName={activeProject.name}
+              project={activeProject}
               onClose={() => setImportOpen(false)}
               onImport={(
                 files: UploadedModelFile[],
-                conflictPolicy: ImportConflictPolicy
+                conflictPolicy: ImportConflictPolicy,
+                resolutions?: Record<string, ImportConflictResolution>
               ) => {
                 setImportOpen(false);
                 runImportWithLogoAnimation(() => {
@@ -1603,9 +1719,12 @@ export default function App() {
                   const merged = mergeImportedFilesIntoProject(
                     currentProj,
                     files,
-                    conflictPolicy
+                    conflictPolicy,
+                    resolutions
                   );
-                  commitProjectUpdate(() => merged.project);
+                  commitProjectUpdate(() =>
+                    migrateInlineAnnotationsToObjects(merged.project)
+                  );
                   setImportBanner(merged.summary);
                 });
               }}

@@ -84,52 +84,52 @@ export function autoMapBusinessRuleTask(
     direction: 'input',
     autoMapped: true,
   }));
-  const autoInputPaths = new Set(autoInputs.map((m) => m.schemaPath));
-  const customInputs = node.inputMappings.filter(
-    (m) => !m.autoMapped && !autoInputPaths.has(m.schemaPath)
-  );
-  const inputMappings = [...autoInputs, ...customInputs];
 
+  const isCollect = decision.hitPolicy === 'COLLECT' || decision.hitPolicy === 'RULE ORDER';
   const mapDecisionResult =
-    decision.hitPolicy === 'COLLECT' || decision.hitPolicy === 'RULE ORDER'
+    decision.mapDecisionResult ||
+    (isCollect
       ? 'resultList'
-      : decision.outputs.length === 1
+      : decision.outputs.length <= 1
       ? 'singleEntry'
-      : 'singleResult';
+      : 'singleResult');
 
   const primaryOut = decision.outputs[0];
+  const singleOutputVar =
+    decision.outputs.length <= 1
+      ? (primaryOut?.schemaPath || primaryOut?.name || '').trim()
+      : '';
   const resultVariable =
-    node.resultVariable ||
-    (decision.outputs.length === 1 && primaryOut?.schemaPath
-      ? primaryOut.schemaPath
-      : `${decision.decisionKey}Result`);
+    singleOutputVar ||
+    decision.resultVariable?.trim() ||
+    `${decision.decisionKey}Result`;
 
   const autoOutputs: VariableMapping[] = decision.outputs
-    .filter((o) => Boolean(o.schemaPath))
-    .map((out, idx) => ({
-      id: `map_out_${idx}_${out.schemaPath}`,
-      localName: out.name || out.schemaPath,
-      schemaPath: out.schemaPath,
-      expression:
-        decision.outputs.length === 1
-          ? `\${${resultVariable}}`
-          : `\${${resultVariable}.${out.name}}`,
-      direction: 'output',
-      autoMapped: true,
-    }));
-  const autoOutputPaths = new Set(autoOutputs.map((m) => m.schemaPath));
-  const customOutputs = node.outputMappings.filter(
-    (m) => !m.autoMapped && !autoOutputPaths.has(m.schemaPath)
-  );
-  const outputMappings = [...autoOutputs, ...customOutputs];
+    .filter((o) => Boolean(o.schemaPath || o.name))
+    .map((out, idx) => {
+      const targetPath = out.schemaPath || out.name;
+      const outKey = out.name || out.schemaPath;
+      return {
+        id: `map_out_${idx}_${targetPath}`,
+        localName: outKey,
+        schemaPath: targetPath,
+        expression:
+          decision.outputs.length <= 1
+            ? `\${${resultVariable}}`
+            : `\${${resultVariable}.${outKey}}`,
+        direction: 'output',
+        autoMapped: true,
+      };
+    });
 
   return {
     ...node,
+    name: decision.name || node.name,
     decisionRef: decision.decisionKey,
     resultVariable,
     mapDecisionResult,
-    inputMappings,
-    outputMappings,
+    inputMappings: autoInputs,
+    outputMappings: autoOutputs,
   };
 }
 
@@ -170,7 +170,8 @@ export function syncAllBpmnDecisionTasksWithDmn(
       const synced = autoMapBusinessRuleTask(node, dmnModel);
       if (
         synced === node ||
-        (synced.decisionRef === node.decisionRef &&
+        (synced.name === node.name &&
+          synced.decisionRef === node.decisionRef &&
           synced.resultVariable === node.resultVariable &&
           synced.mapDecisionResult === node.mapDecisionResult &&
           mappingsEqual(synced.inputMappings, node.inputMappings) &&
