@@ -453,6 +453,11 @@ export default function App() {
       if (!req.oldValue.trim() || req.oldValue === req.newValue) return;
       const matches = findReferences(activeProject, req.kind, req.oldValue);
       if (matches.length === 0) {
+        if (req.kind === 'decisionKey') {
+          commitProjectUpdate((prev) =>
+            replaceReferences(prev, 'decisionKey', req.oldValue, req.newValue)
+          );
+        }
         req.onCommit?.(false);
         return;
       }
@@ -468,6 +473,24 @@ export default function App() {
             commitProjectUpdate((prev) =>
               replaceReferences(prev, req.kind, req.oldValue, req.newValue)
             );
+          } else if (req.kind === 'decisionKey') {
+            commitProjectUpdate((prev) => {
+              const targetDec = prev.dmnModel.decisions.find(
+                (d) => d.decisionKey === req.newValue || d.decisionKey === req.oldValue
+              );
+              if (!targetDec) return prev;
+              const synced = syncDecisionOutputObject(prev.schema, targetDec);
+              return {
+                ...prev,
+                schema: synced.schema,
+                dmnModel: {
+                  ...prev.dmnModel,
+                  decisions: prev.dmnModel.decisions.map((d) =>
+                    d.id === targetDec.id ? synced.decision : d
+                  ),
+                },
+              };
+            });
           }
           req.onCommit?.(updateAllRefs);
         },
@@ -1362,6 +1385,8 @@ export default function App() {
     void flushPendingSave();
     setUndoStack([]);
     setRedoStack([]);
+    setPendingBpmnAddCommand(null);
+    setPendingDrdAddCommand(null);
     setActiveSubProcessId(null);
     setActiveProject(null);
   };
@@ -1451,12 +1476,20 @@ export default function App() {
           schemaSubTab={schemaSubTab}
           activeSubProcessId={activeSubProcessId}
           diagnostics={diagnostics}
-          onSelectMode={setActiveMode}
+          onSelectMode={(mode) => {
+            setPendingBpmnAddCommand(null);
+            setPendingDrdAddCommand(null);
+            setActiveMode(mode);
+          }}
           onSelectSchemaTab={(tab) => {
+            setPendingBpmnAddCommand(null);
+            setPendingDrdAddCommand(null);
             setSchemaSubTab(tab);
             setActiveMode('schema');
           }}
           onSelectDecision={(decId) => {
+            setPendingBpmnAddCommand(null);
+            setPendingDrdAddCommand(null);
             dmnViewSeqRef.current += 1;
             setDmnViewRequest({
               id: dmnViewSeqRef.current,
@@ -1477,6 +1510,8 @@ export default function App() {
             setActiveMode('dmn');
           }}
           onSelectDrd={(drdId) => {
+            setPendingBpmnAddCommand(null);
+            setPendingDrdAddCommand(null);
             dmnViewSeqRef.current += 1;
             setDmnViewRequest({
               id: dmnViewSeqRef.current,
@@ -1499,11 +1534,15 @@ export default function App() {
             setActiveMode('dmn');
           }}
           onSelectProcess={(procId) => {
+            setPendingBpmnAddCommand(null);
+            setPendingDrdAddCommand(null);
             setActiveSubProcessId(null);
             setSelectedBpmnElementId(null);
             commitProjectUpdate((prev) => ({ ...prev, activeProcessId: procId }), false);
           }}
           onSelectSubProcess={(procId, subId) => {
+            setPendingBpmnAddCommand(null);
+            setPendingDrdAddCommand(null);
             commitProjectUpdate((prev) => ({ ...prev, activeProcessId: procId }), false);
             setActiveSubProcessId(subId);
             setSelectedBpmnElementId(null);
@@ -1539,6 +1578,8 @@ export default function App() {
             <SchemaWorkbench
               schema={activeProject.schema}
               databaseSources={activeProject.databaseSources}
+              dmnModel={activeProject.dmnModel}
+              processes={activeProject.processes}
               activeSubTab={schemaSubTab}
               onChangeSubTab={setSchemaSubTab}
               onChangeSchema={(nextSchema) =>
@@ -1548,6 +1589,25 @@ export default function App() {
                 commitProjectUpdate((prev) => ({ ...prev, databaseSources: nextDbs }))
               }
               onRenameVariableFriendlyName={handleSyncLinkedVariableFriendlyName}
+              onRenameLinkedDecision={handleRenameLinkedDecision}
+              onOpenDecision={(decId) => {
+                dmnViewSeqRef.current += 1;
+                setDmnViewRequest({
+                  id: dmnViewSeqRef.current,
+                  mode: 'table',
+                  decisionId: decId,
+                });
+                commitProjectUpdate((prev) => ({ ...prev, activeDecisionId: decId }), false);
+                setActiveMode('dmn');
+              }}
+              onOpenProcess={(procId, subId, elementId) => {
+                setPendingBpmnAddCommand(null);
+                setPendingDrdAddCommand(null);
+                commitProjectUpdate((prev) => ({ ...prev, activeProcessId: procId }), false);
+                setActiveSubProcessId(subId || null);
+                setSelectedBpmnElementId(elementId || null);
+                setActiveMode('bpmn');
+              }}
               onRequestReferenceCheck={handleRequestReferenceCheck}
             />
           )}
@@ -1563,6 +1623,7 @@ export default function App() {
               databaseSources={activeProject.databaseSources}
               diagnostics={diagnostics}
               pendingAddCommand={pendingDrdAddCommand}
+              onConsumeAddCommand={() => setPendingDrdAddCommand(null)}
               preferredViewRequest={dmnViewRequest}
               onChangeDmnModel={(nextDmn) =>
                 commitProjectUpdate((prev) => ({ ...prev, dmnModel: nextDmn }))
@@ -1580,6 +1641,8 @@ export default function App() {
                 commitProjectUpdate((prev) => ({ ...prev, activeDecisionId: decId }), false)
               }
               onOpenBpmnDrawing={(procId, subId, elementId) => {
+                setPendingBpmnAddCommand(null);
+                setPendingDrdAddCommand(null);
                 commitProjectUpdate((prev) => ({ ...prev, activeProcessId: procId }), false);
                 setActiveSubProcessId(subId || null);
                 setSelectedBpmnElementId(elementId || null);
@@ -1604,6 +1667,7 @@ export default function App() {
               selectedElementId={selectedBpmnElementId}
               activeSubProcessId={activeSubProcessId}
               pendingAddCommand={pendingBpmnAddCommand}
+              onConsumeAddCommand={() => setPendingBpmnAddCommand(null)}
               onSelectElement={setSelectedBpmnElementId}
               onFixDiagnostic={handleFixDiagnostic}
               onChangeActiveSubProcessId={(subId) => {

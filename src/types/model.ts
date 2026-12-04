@@ -45,6 +45,7 @@ export type DatabaseColumnType = 'string' | 'integer' | 'double' | 'boolean' | '
 export interface DatabaseColumn {
   id: string;
   name: string;
+  friendlyName?: string;
   type: DatabaseColumnType;
   sampleValue?: string | number | boolean;
 }

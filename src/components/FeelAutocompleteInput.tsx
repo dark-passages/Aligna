@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { FEEL_REFERENCE_ENTRIES } from '../engine/feelReference';
 import { FlattenedSchemaVariable } from '../types/model';
 
@@ -53,7 +54,9 @@ export function FeelAutocompleteInput({
   const [open, setOpen] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [forceOpen, setForceOpen] = useState(false);
+  const [popoverCoords, setPopoverCoords] = useState<{ left: number; top: number } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
 
   const tokenContext = useMemo(() => {
     const before = value.slice(0, cursorPos);
@@ -200,9 +203,52 @@ export function FeelAutocompleteInput({
     }
   }, [suggestions.length, forceOpen, tokenContext.query, tokenContext.dotPrefix]);
 
+  useLayoutEffect(() => {
+    if (!open || suggestions.length === 0) {
+      setPopoverCoords(null);
+      return;
+    }
+
+    const updatePosition = () => {
+      const anchor = containerRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const pop = popoverRef.current;
+      const popW = pop?.offsetWidth || Math.min(320, window.innerWidth - 16);
+      const popH = pop?.offsetHeight || 256;
+      const margin = 8;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+
+      const left = Math.max(margin, Math.min(rect.left, vw - popW - margin));
+      let top = rect.bottom + 4;
+      if (top + popH > vh - margin) {
+        const above = rect.top - popH - 4;
+        top = above >= margin ? above : Math.max(margin, vh - popH - margin);
+      }
+      top = Math.max(margin, Math.min(top, vh - popH - margin));
+      setPopoverCoords({ left: Math.round(left), top: Math.round(top) });
+    };
+
+    updatePosition();
+    const raf = requestAnimationFrame(updatePosition);
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [open, suggestions.length]);
+
   useEffect(() => {
     const onDocDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(target) &&
+        (!popoverRef.current || !popoverRef.current.contains(target))
+      ) {
         setOpen(false);
         setForceOpen(false);
       }
@@ -332,47 +378,56 @@ export function FeelAutocompleteInput({
         />
       )}
 
-      {open && suggestions.length > 0 && (
-        <div
-          className="absolute left-0 top-full mt-1 z-50 w-80 max-w-[90vw] bg-white border border-slate-200 rounded-md shadow-lg overflow-hidden"
-          role="listbox"
-        >
-          <div className="px-2.5 py-1 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-[10px] text-slate-500">
-            <span>FEEL Suggestions</span>
-            <span>Tab / Enter to insert</span>
-          </div>
-          <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
-            {suggestions.map((item, idx) => (
-              <button
-                key={item.id}
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applyCompletion(item);
-                }}
-                onMouseEnter={() => setSelectedIdx(idx)}
-                className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-xs cursor-pointer ${
-                  idx === selectedIdx ? 'bg-blue-50/90' : 'hover:bg-slate-50'
-                }`}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-mono font-semibold text-slate-900 truncate">
-                      {item.label}
-                    </span>
-                  </div>
-                  <p className="text-[10px] text-slate-500 truncate">{item.detail}</p>
-                </div>
-                <span
-                  className={`text-[9px] font-semibold uppercase px-1.5 py-0.5 rounded shrink-0 ${badgeColors[item.kind]}`}
+      {open &&
+        suggestions.length > 0 &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            style={{
+              left: `${popoverCoords?.left ?? -9999}px`,
+              top: `${popoverCoords?.top ?? -9999}px`,
+              visibility: popoverCoords ? 'visible' : 'hidden',
+            }}
+            className="fixed z-[150] w-80 max-w-[calc(100vw-16px)] bg-white border border-slate-200 rounded-md shadow-lg overflow-hidden"
+            role="listbox"
+          >
+            <div className="px-2.5 py-1 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-[10px] text-slate-500">
+              <span>FEEL Suggestions</span>
+              <span>Tab / Enter to insert</span>
+            </div>
+            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+              {suggestions.map((item, idx) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyCompletion(item);
+                  }}
+                  onMouseEnter={() => setSelectedIdx(idx)}
+                  className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-xs cursor-pointer ${
+                    idx === selectedIdx ? 'bg-blue-50/90' : 'hover:bg-slate-50'
+                  }`}
                 >
-                  {item.kind}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono font-semibold text-slate-900 truncate">
+                        {item.label}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 truncate">{item.detail}</p>
+                  </div>
+                  <span
+                    className={`text-[9px] font-semibold uppercase px-1.5 py-0.5 rounded shrink-0 ${badgeColors[item.kind]}`}
+                  >
+                    {item.kind}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

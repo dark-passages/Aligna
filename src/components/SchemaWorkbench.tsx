@@ -1,16 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   Database,
   Layers,
   Lock,
   Plus,
+  Search,
   Sparkles,
   Trash2,
   Wand2,
+  Workflow,
   X,
 } from 'lucide-react';
 import { generateMeaningfulId, generateSnakeId } from '../engine/idGenerator';
@@ -26,15 +31,19 @@ import {
 import { sortByAlpha } from '../engine/sortUtils';
 import { useResizablePanel } from '../hooks/useResizablePanel';
 import { PanelResizeHandle } from './PanelResizeHandle';
+import { DmnTableIcon, ExpressionBracesIcon } from './TaskIcons';
 import {
+  BpmnNode,
+  BpmnProcess,
   DatabaseColumn,
   DatabaseColumnType,
   DatabaseSampleRow,
   DatabaseSource,
+  DmnDecisionTable,
+  DmnModel,
   ProcessSchema,
   SchemaField,
   SchemaFieldType,
-  VariableSourceKind,
 } from '../types/model';
 
 export interface RenameReferenceRequest {
@@ -49,6 +58,8 @@ export interface RenameReferenceRequest {
 interface SchemaWorkbenchProps {
   schema: ProcessSchema;
   databaseSources: DatabaseSource[];
+  dmnModel?: DmnModel;
+  processes?: BpmnProcess[];
   activeSubTab?: 'variables' | 'databases';
   onChangeSubTab?: (tab: 'variables' | 'databases') => void;
   onChangeSchema: (next: ProcessSchema) => void;
@@ -57,6 +68,13 @@ interface SchemaWorkbenchProps {
     schemaPath: string,
     nextFriendlyName: string,
     nextSchema?: ProcessSchema
+  ) => void;
+  onRenameLinkedDecision?: (decisionIdOrKey: string, nextName: string) => void;
+  onOpenDecision?: (decisionId: string) => void;
+  onOpenProcess?: (
+    processId: string,
+    subProcessId?: string | null,
+    elementId?: string | null
   ) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
 }
@@ -87,11 +105,16 @@ function makeId(prefix: string): string {
 export function SchemaWorkbench({
   schema,
   databaseSources,
+  dmnModel,
+  processes = [],
   activeSubTab,
   onChangeSubTab,
   onChangeSchema,
   onChangeDatabaseSources,
   onRenameVariableFriendlyName,
+  onRenameLinkedDecision,
+  onOpenDecision,
+  onOpenProcess,
   onRequestReferenceCheck,
 }: SchemaWorkbenchProps) {
   const [internalSubTab, setInternalSubTab] = useState<'variables' | 'databases'>('variables');
@@ -100,7 +123,7 @@ export function SchemaWorkbench({
     setInternalSubTab(tab);
     onChangeSubTab?.(tab);
   };
-  const [sourceFilter, setSourceFilter] = useState<'all' | VariableSourceKind>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [jsonText, setJsonText] = useState(() => schemaToJsonSchema(schema));
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -144,6 +167,37 @@ export function SchemaWorkbench({
     await navigator.clipboard.writeText(jsonText);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
+  };
+
+  const isFieldExpandable = (field: SchemaField): boolean =>
+    field.type === 'object' ||
+    (field.type === 'array' &&
+      (field.itemType === 'object' || Boolean(field.children && field.children.length > 0)));
+
+  const collectExpandableIds = (fields: SchemaField[]): string[] => {
+    const ids: string[] = [];
+    for (const f of fields) {
+      if (isFieldExpandable(f)) {
+        ids.push(f.id);
+      }
+      if (f.children && f.children.length > 0) {
+        ids.push(...collectExpandableIds(f.children));
+      }
+    }
+    return ids;
+  };
+
+  const expandableIds = collectExpandableIds(schema.fields);
+  const allCollapsed =
+    expandableIds.length > 0 && expandableIds.every((id) => collapsedIds.has(id));
+  const allExpanded = expandableIds.length > 0 && collapsedIds.size === 0;
+
+  const handleOpenAll = () => {
+    setCollapsedIds(new Set());
+  };
+
+  const handleCloseAll = () => {
+    setCollapsedIds(new Set(expandableIds));
   };
 
   const toggleCollapse = (id: string) => {
@@ -244,6 +298,7 @@ export function SchemaWorkbench({
     const emptyCol: DatabaseColumn = {
       id: makeId('dbc'),
       name: '',
+      friendlyName: '',
       type: 'string',
     };
     const emptyRow: DatabaseSampleRow = {
@@ -287,26 +342,232 @@ export function SchemaWorkbench({
     );
   };
 
+  const resolveLinkedDecision = (
+    field: SchemaField,
+    fullPath: string
+  ): DmnDecisionTable | undefined => {
+    const decisions = dmnModel?.decisions || [];
+    if (decisions.length === 0) return undefined;
+    if (field.sourceRef) {
+      const byRef = decisions.find(
+        (d) => d.id === field.sourceRef || d.decisionKey === field.sourceRef
+      );
+      if (byRef) return byRef;
+    }
+    const cleanPath = fullPath.trim();
+    if (cleanPath) {
+      const byOutput = decisions.find(
+        (d) =>
+          d.resultVariable === cleanPath ||
+          d.outputs.some(
+            (o) =>
+              o.schemaPath === cleanPath ||
+              (o.schemaPath && o.schemaPath.startsWith(`${cleanPath}.`))
+          )
+      );
+      if (byOutput) return byOutput;
+    }
+    return decisions.find((d) => d.decisionKey === field.name);
+  };
+
+  const resolveLinkedProcessTarget = (
+    field: SchemaField,
+    fullPath: string
+  ):
+    | {
+        process: BpmnProcess;
+        subProcessId?: string;
+        node?: BpmnNode;
+      }
+    | undefined => {
+    if (processes.length === 0) return undefined;
+    const cleanPath = fullPath.trim();
+    const pathMatchesVar = (candidate: string | undefined): boolean => {
+      if (!candidate || !cleanPath) return false;
+      const trimmed = candidate.trim();
+      return trimmed === cleanPath || trimmed.startsWith(`${cleanPath}.`);
+    };
+    const escapedPath = cleanPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const exprPattern = cleanPath
+      ? new RegExp(`(^|[^A-Za-z0-9_])${escapedPath}(?:\\.|[^A-Za-z0-9_]|$)`)
+      : null;
+    const exprReferencesVar = (expr: string | undefined): boolean =>
+      Boolean(expr && exprPattern && exprPattern.test(expr));
+
+    const findBestNodeInProcess = (
+      proc: BpmnProcess
+    ): { subProcessId?: string; node?: BpmnNode } | undefined => {
+      // Priority 1: Node introducing/producing the variable (formFields, outputMappings, resultVariable)
+      const producer = proc.nodes.find(
+        (n) =>
+          n.formFields?.some((ff) => pathMatchesVar(ff.schemaPath)) ||
+          n.outputMappings?.some((m) => pathMatchesVar(m.schemaPath)) ||
+          pathMatchesVar(n.resultVariable)
+      );
+      if (producer) {
+        return {
+          subProcessId: producer.parentSubProcessId || (producer.type === 'subProcess' ? producer.id : undefined),
+          node: producer,
+        };
+      }
+
+      // Priority 2: Node reading the variable via inputMappings
+      const reader = proc.nodes.find((n) =>
+        n.inputMappings?.some(
+          (m) => pathMatchesVar(m.schemaPath) || exprReferencesVar(m.expression)
+        )
+      );
+      if (reader) {
+        return {
+          subProcessId: reader.parentSubProcessId || (reader.type === 'subProcess' ? reader.id : undefined),
+          node: reader,
+        };
+      }
+
+      // Priority 3: Edge condition referencing the variable
+      const edge = proc.edges.find((e) => exprReferencesVar(e.conditionExpression));
+      if (edge) {
+        const sourceNode = proc.nodes.find((n) => n.id === edge.sourceId);
+        return {
+          subProcessId: sourceNode?.parentSubProcessId,
+          node: sourceNode,
+        };
+      }
+      return undefined;
+    };
+
+    // 1. Explicit sourceRef match to process or node
+    if (field.sourceRef) {
+      const explicitProc = processes.find(
+        (p) => p.id === field.sourceRef || p.processKey === field.sourceRef
+      );
+      if (explicitProc) {
+        const best = findBestNodeInProcess(explicitProc);
+        return { process: explicitProc, ...best };
+      }
+      for (const proc of processes) {
+        const directNode = proc.nodes.find((n) => n.id === field.sourceRef);
+        if (directNode) {
+          return {
+            process: proc,
+            subProcessId:
+              directNode.parentSubProcessId ||
+              (directNode.type === 'subProcess' ? directNode.id : undefined),
+            node: directNode,
+          };
+        }
+      }
+    }
+
+    // 2. Dynamic reference scan across all processes
+    for (const proc of processes) {
+      const best = findBestNodeInProcess(proc);
+      if (best) return { process: proc, ...best };
+    }
+
+    // 3. Fallback to root workspace process
+    return { process: processes[0] };
+  };
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const fieldMatchesDirectly = (
+    field: SchemaField,
+    fullPath: string,
+    query: string,
+    depth: number
+  ): boolean => {
+    if (!query) return true;
+    const parts: string[] = [
+      field.friendlyName || '',
+      field.name || '',
+      fullPath,
+      field.type || '',
+      field.description || '',
+      ...(field.enumValues || []),
+    ];
+    if (depth === 0) {
+      if (isGeneratedOutputObject(field) || field.sourceKind === 'dmnOutput') {
+        const dec = resolveLinkedDecision(field, fullPath);
+        if (dec) {
+          parts.push(dec.name || '', dec.decisionKey || '');
+        }
+      } else if (field.sourceKind === 'database') {
+        const db = databaseSources.find((d) => d.id === field.sourceRef);
+        if (db) {
+          parts.push(db.name || '', db.tableName || '');
+        }
+      } else {
+        const procTarget = resolveLinkedProcessTarget(field, fullPath);
+        if (procTarget) {
+          parts.push(
+            procTarget.process.name || '',
+            procTarget.process.processKey || '',
+            procTarget.node?.name || ''
+          );
+        }
+      }
+    }
+    return parts.some((p) => p.toLowerCase().includes(query));
+  };
+
+  const hasMatchingDescendant = (
+    field: SchemaField,
+    fullPath: string,
+    query: string,
+    depth: number
+  ): boolean => {
+    if (!query || !field.children || field.children.length === 0) return false;
+    return field.children.some((child) => {
+      const childPath = fullPath ? `${fullPath}.${child.name}` : child.name;
+      return (
+        fieldMatchesDirectly(child, childPath, query, depth + 1) ||
+        hasMatchingDescendant(child, childPath, query, depth + 1)
+      );
+    });
+  };
+
   const renderVariablesTable = (
     fields: SchemaField[],
     parentPath: string,
-    depth: number
+    depth: number,
+    parentMatchedDirectly = false
   ): React.ReactNode => {
     const visibleFields =
-      depth === 0 && sourceFilter !== 'all'
-        ? fields.filter((f) => f.sourceKind === sourceFilter)
+      normalizedQuery && !parentMatchedDirectly
+        ? fields.filter((f) => {
+            const fp = parentPath ? `${parentPath}.${f.name}` : f.name;
+            return (
+              fieldMatchesDirectly(f, fp, normalizedQuery, depth) ||
+              hasMatchingDescendant(f, fp, normalizedQuery, depth)
+            );
+          })
         : fields;
 
     if (visibleFields.length === 0) {
       return (
-        <div className="p-4 text-center text-xs text-slate-400">
-          {depth === 0 ? 'No variables match the current filter.' : 'No nested properties yet.'}
+        <div
+          className={`p-4 text-center text-xs ${
+            depth > 0 ? 'bg-slate-100 text-slate-500' : 'text-slate-400'
+          }`}
+        >
+          {depth === 0
+            ? normalizedQuery
+              ? `No variables matching "${searchQuery.trim()}".`
+              : 'No variables match the current filter.'
+            : 'No nested properties yet.'}
         </div>
       );
     }
 
     const groupKey = `vars:${parentPath || 'root'}`;
-    const sortedFields = sortByAlpha(visibleFields, (f) => f.friendlyName || f.name);
+    const sortedFields = sortByAlpha(visibleFields, (f) => {
+      if (depth === 0 && (isGeneratedOutputObject(f) || f.sourceKind === 'dmnOutput')) {
+        const linked = resolveLinkedDecision(f, f.name);
+        if (linked?.name) return linked.name;
+      }
+      return f.friendlyName || f.name;
+    });
     const frozenIds = activeEditGroup === groupKey ? frozenOrdersRef.current[groupKey] : null;
     const orderedFields = frozenIds
       ? [
@@ -317,21 +578,40 @@ export function SchemaWorkbench({
         ]
       : sortedFields;
 
+    const headerRowClass =
+      depth === 0
+        ? 'bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600'
+        : depth === 1
+        ? 'bg-slate-200/85 border-b border-slate-300 text-[11px] font-semibold text-slate-700'
+        : 'bg-slate-300/85 border-b border-slate-400/70 text-[11px] font-semibold text-slate-800';
+    const tbodyClass =
+      depth === 0
+        ? 'divide-y divide-slate-200/70 bg-white'
+        : depth === 1
+        ? 'divide-y divide-slate-200 bg-slate-100'
+        : 'divide-y divide-slate-300/80 bg-slate-200/80';
+    const rowBgClass =
+      depth === 0
+        ? 'bg-white hover:bg-slate-50/70'
+        : depth === 1
+        ? 'bg-slate-100 hover:bg-slate-200/50'
+        : 'bg-slate-200/80 hover:bg-slate-300/50';
+
     return (
       <table className="w-full border-collapse text-xs">
         <thead>
-          <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+          <tr className={headerRowClass}>
             <th className="px-3 py-2 text-left min-w-[165px]">Friendly Name</th>
             <th className="px-3 py-2 text-left min-w-[170px]">Variable Name</th>
             <th className="px-3 py-2 text-left w-32">Type</th>
-            {depth === 0 && <th className="px-3 py-2 text-left w-36">Origin</th>}
+            {depth === 0 && <th className="px-3 py-2 text-left w-52 min-w-[190px]">Origin</th>}
             <th className="px-3 py-2 text-left min-w-[190px]">Default / Options</th>
             <th className="px-2 py-2 text-center w-12">Req</th>
             <th className="px-3 py-2 text-right w-28">Actions</th>
           </tr>
         </thead>
         <tbody
-          className="divide-y divide-slate-100 bg-white"
+          className={tbodyClass}
           onFocusCapture={() => {
             if (activeEditGroup !== groupKey) {
               frozenOrdersRef.current[groupKey] = orderedFields.map((f) => f.id);
@@ -348,11 +628,25 @@ export function SchemaWorkbench({
             const fullPath = parentPath ? `${parentPath}.${field.name}` : field.name;
             const isContainer = field.type === 'object' || field.type === 'array';
             const isGeneratedObj = isGeneratedOutputObject(field);
-            const hasSubGrid =
-              field.type === 'object' ||
-              (field.type === 'array' &&
-                (field.itemType === 'object' || Boolean(field.children && field.children.length > 0)));
-            const isExpanded = !collapsedIds.has(field.id);
+            const linkedDecision =
+              depth === 0 && (isGeneratedObj || field.sourceKind === 'dmnOutput')
+                ? resolveLinkedDecision(field, fullPath)
+                : undefined;
+            const linkedProcessTarget =
+              depth === 0 &&
+              !isGeneratedObj &&
+              field.sourceKind !== 'dmnOutput' &&
+              field.sourceKind !== 'database'
+                ? resolveLinkedProcessTarget(field, fullPath)
+                : undefined;
+            const hasSubGrid = isFieldExpandable(field);
+            const childMatchesSearch =
+              Boolean(normalizedQuery) &&
+              hasMatchingDescendant(field, fullPath, normalizedQuery, depth);
+            const matchedDirectly =
+              Boolean(normalizedQuery) &&
+              fieldMatchesDirectly(field, fullPath, normalizedQuery, depth);
+            const isExpanded = !collapsedIds.has(field.id) || childMatchesSearch;
             const enumList = field.enumValues || [];
             const draftOpt = enumDrafts[field.id] || '';
             const colCount = depth === 0 ? 7 : 6;
@@ -391,7 +685,7 @@ export function SchemaWorkbench({
 
             return (
               <React.Fragment key={field.id}>
-                <tr className="hover:bg-slate-50/70 transition-colors align-top">
+                <tr className={`${rowBgClass} transition-colors align-top`}>
                   {/* Friendly Name */}
                   <td className="p-2">
                     <div className="flex items-center gap-1.5">
@@ -413,17 +707,31 @@ export function SchemaWorkbench({
                       )}
                       <input
                         type="text"
-                        value={field.friendlyName || ''}
+                        value={
+                          depth === 0 && isGeneratedObj && linkedDecision
+                            ? linkedDecision.name
+                            : field.friendlyName || ''
+                        }
                         onFocus={() => {
-                          if (!field.name.trim()) {
+                          if (!(isGeneratedObj && depth === 0) && !field.name.trim()) {
                             autoIdSessionRef.current = `field:${field.id}`;
                           }
                         }}
                         onChange={(e) => {
                           const nextFriendly = e.target.value;
+                          if (
+                            depth === 0 &&
+                            isGeneratedObj &&
+                            linkedDecision &&
+                            onRenameLinkedDecision
+                          ) {
+                            onRenameLinkedDecision(linkedDecision.id, nextFriendly);
+                            return;
+                          }
                           const sessionKey = `field:${field.id}`;
                           const shouldGen =
-                            autoIdSessionRef.current === sessionKey || !field.name.trim();
+                            !(isGeneratedObj && depth === 0) &&
+                            (autoIdSessionRef.current === sessionKey || !field.name.trim());
                           if (shouldGen) autoIdSessionRef.current = sessionKey;
                           const nextSchema: ProcessSchema = {
                             ...schema,
@@ -456,7 +764,11 @@ export function SchemaWorkbench({
                         }}
                         onBlur={() => {
                           autoIdSessionRef.current = null;
-                          if (!field.name.trim() && (field.friendlyName || '').trim()) {
+                          if (
+                            !(isGeneratedObj && depth === 0) &&
+                            !field.name.trim() &&
+                            (field.friendlyName || '').trim()
+                          ) {
                             onChangeSchema({
                               ...schema,
                               fields: updateFieldInTree(schema.fields, field.id, (f) => ({
@@ -482,7 +794,12 @@ export function SchemaWorkbench({
                     <div className="flex items-center gap-1">
                       <input
                         type="text"
-                        value={field.name}
+                        value={
+                          depth === 0 && isGeneratedObj && linkedDecision
+                            ? linkedDecision.decisionKey || field.name
+                            : field.name
+                        }
+                        disabled={isGeneratedObj && depth === 0}
                         onFocus={() => {
                           focusBaselineRef.current[`var:${field.id}`] = fullPath;
                         }}
@@ -522,50 +839,58 @@ export function SchemaWorkbench({
                           }
                         }}
                         placeholder="variableName"
-                        title="Variable Name (path segment)"
-                        className="flex-1 min-w-0 px-2 py-1 text-xs font-mono text-slate-700 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        title={
+                          isGeneratedObj && depth === 0
+                            ? linkedDecision
+                              ? `Output ID is linked to DMN / Expression ID ("${linkedDecision.decisionKey}") — edit on DMN/DRD page`
+                              : 'Output ID is linked to its DMN / Expression Task ID'
+                            : 'Variable Name (path segment)'
+                        }
+                        className="flex-1 min-w-0 px-2 py-1 text-xs font-mono text-slate-700 bg-white border border-slate-200 rounded disabled:bg-slate-100 disabled:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600"
                       />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const oldPath = fullPath;
-                          const oldLeaf = field.name;
-                          const generated = generateMeaningfulId(
-                            field.friendlyName || field.name || 'variable',
-                            undefined,
-                            'variable'
-                          );
-                          if (generated === oldLeaf) return;
-                          const newPath = parentPath ? `${parentPath}.${generated}` : generated;
-                          onChangeSchema({
-                            ...schema,
-                            fields: updateFieldInTree(schema.fields, field.id, (f) => ({
-                              ...f,
-                              name: generated,
-                              inferred: false,
-                            })),
-                          });
-                          triggerRenameCheck(
-                            'variablePath',
-                            oldPath,
-                            newPath,
-                            field.friendlyName || generated,
-                            () =>
-                              onChangeSchema({
-                                ...schema,
-                                fields: updateFieldInTree(schema.fields, field.id, (f) => ({
-                                  ...f,
-                                  name: oldLeaf,
-                                })),
-                              })
-                          );
-                        }}
-                        title="Auto-generate variable name"
-                        aria-label="Auto-generate variable name"
-                        className="p-1 text-slate-500 hover:text-blue-600 bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded cursor-pointer shrink-0"
-                      >
-                        <Wand2 className="w-3 h-3" />
-                      </button>
+                      {!(isGeneratedObj && depth === 0) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const oldPath = fullPath;
+                            const oldLeaf = field.name;
+                            const generated = generateMeaningfulId(
+                              field.friendlyName || field.name || 'variable',
+                              undefined,
+                              'variable'
+                            );
+                            if (generated === oldLeaf) return;
+                            const newPath = parentPath ? `${parentPath}.${generated}` : generated;
+                            onChangeSchema({
+                              ...schema,
+                              fields: updateFieldInTree(schema.fields, field.id, (f) => ({
+                                ...f,
+                                name: generated,
+                                inferred: false,
+                              })),
+                            });
+                            triggerRenameCheck(
+                              'variablePath',
+                              oldPath,
+                              newPath,
+                              field.friendlyName || generated,
+                              () =>
+                                onChangeSchema({
+                                  ...schema,
+                                  fields: updateFieldInTree(schema.fields, field.id, (f) => ({
+                                    ...f,
+                                    name: oldLeaf,
+                                  })),
+                                })
+                            );
+                          }}
+                          title="Auto-generate variable name"
+                          aria-label="Auto-generate variable name"
+                          className="p-1 text-slate-500 hover:text-blue-600 bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded cursor-pointer shrink-0"
+                        >
+                          <Wand2 className="w-3 h-3" />
+                        </button>
+                      )}
                     </div>
                     {depth > 0 && (
                       <p className="mt-0.5 text-[10px] font-mono text-slate-400 truncate">
@@ -579,9 +904,9 @@ export function SchemaWorkbench({
                     <div className="space-y-1">
                       <select
                         value={field.type}
-                        disabled={isGeneratedObj}
+                        disabled={isGeneratedObj && field.type === 'object'}
                         title={
-                          isGeneratedObj
+                          isGeneratedObj && field.type === 'object'
                             ? 'Generated Output container type is fixed to object'
                             : 'Data Type'
                         }
@@ -652,15 +977,59 @@ export function SchemaWorkbench({
                   {depth === 0 && (
                     <td className="p-2">
                       {isGeneratedObj || field.sourceKind === 'dmnOutput' ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded">
-                          <Lock className="w-3 h-3 shrink-0" />
-                          <span>Output Object</span>
-                        </span>
+                        linkedDecision && onOpenDecision ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenDecision(linkedDecision.id)}
+                            title={`Open ${
+                              linkedDecision.decisionKind === 'literalExpression'
+                                ? 'Expression (FEEL)'
+                                : 'DMN Table'
+                            }: ${linkedDecision.name || linkedDecision.decisionKey}`}
+                            className="group w-full max-w-[210px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded transition-colors cursor-pointer"
+                          >
+                            {linkedDecision.decisionKind === 'literalExpression' ? (
+                              <ExpressionBracesIcon size={13} className="mt-0.5" />
+                            ) : (
+                              <DmnTableIcon size={13} className="mt-0.5" />
+                            )}
+                            <span className="flex-1 min-w-0 leading-tight">
+                              <span className="block font-semibold truncate">
+                                {linkedDecision.name || linkedDecision.decisionKey}
+                              </span>
+                              <span className="block text-[10px] text-violet-600/80 truncate">
+                                {field.type === 'object' ? 'Output Object' : 'Expression Output'}
+                              </span>
+                            </span>
+                            <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
+                          </button>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded">
+                            <Lock className="w-3 h-3 shrink-0" />
+                            <span>
+                              {field.type === 'object' ? 'Output Object' : 'Expression Output'}
+                            </span>
+                          </span>
+                        )
                       ) : field.sourceKind === 'database' ? (
                         <div className="space-y-1">
-                          <span className="inline-block text-[11px] font-medium text-slate-700">
-                            Database Param
-                          </span>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="inline-block text-[11px] font-medium text-slate-700">
+                              Database Param
+                            </span>
+                            {field.sourceRef &&
+                              databaseSources.some((db) => db.id === field.sourceRef) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSubTab('databases')}
+                                  title="Open Database Sources"
+                                  className="inline-flex items-center gap-0.5 text-[10px] text-blue-600 hover:text-blue-700 cursor-pointer"
+                                >
+                                  <span>Open</span>
+                                  <ArrowUpRight className="w-2.5 h-2.5" />
+                                </button>
+                              )}
+                          </div>
                           <select
                             value={field.sourceRef || ''}
                             onChange={(e) =>
@@ -675,33 +1044,54 @@ export function SchemaWorkbench({
                             className="w-full px-1.5 py-1 text-[11px] bg-white border border-slate-200 rounded text-slate-700"
                           >
                             <option value="">Select DB...</option>
-                            {sortByAlpha(databaseSources, (db) => db.tableName || db.name).map((db) => (
+                            {sortByAlpha(
+                              databaseSources,
+                              (db) => db.name || db.tableName
+                            ).map((db) => (
                               <option key={db.id} value={db.id}>
-                                {db.tableName}
+                                {db.name || db.tableName}
                               </option>
                             ))}
                           </select>
                         </div>
-                      ) : (
-                        <select
-                          value={field.sourceKind}
-                          onChange={(e) => {
-                            const nextKind = e.target.value as VariableSourceKind;
-                            onChangeSchema({
-                              ...schema,
-                              fields: updateFieldInTree(schema.fields, field.id, (f) => ({
-                                ...f,
-                                sourceKind: nextKind,
-                                sourceRef:
-                                  nextKind === 'database' ? databaseSources[0]?.id : undefined,
-                                inferred: false,
-                              })),
-                            });
-                          }}
-                          className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-700"
+                      ) : linkedProcessTarget && onOpenProcess ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenProcess(
+                              linkedProcessTarget.process.id,
+                              linkedProcessTarget.subProcessId,
+                              linkedProcessTarget.node?.id
+                            )
+                          }
+                          title={`Open BPMN Process: ${
+                            linkedProcessTarget.process.name ||
+                            linkedProcessTarget.process.processKey
+                          }${
+                            linkedProcessTarget.node?.name
+                              ? ` (${linkedProcessTarget.node.name})`
+                              : ''
+                          }`}
+                          className="group w-full max-w-[210px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer"
                         >
-                          <option value="process">Process Var</option>
-                        </select>
+                          <Workflow className="w-3.5 h-3.5 shrink-0 mt-0.5 text-blue-600" />
+                          <span className="flex-1 min-w-0 leading-tight">
+                            <span className="block font-semibold truncate">
+                              {linkedProcessTarget.process.name ||
+                                linkedProcessTarget.process.processKey}
+                            </span>
+                            <span className="block text-[10px] text-blue-600/80 truncate">
+                              {linkedProcessTarget.node?.name
+                                ? `Process Var · ${linkedProcessTarget.node.name}`
+                                : 'Process Var'}
+                            </span>
+                          </span>
+                          <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
+                        </button>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded">
+                          <span>Process Var</span>
+                        </span>
                       )}
                     </td>
                   )}
@@ -906,11 +1296,23 @@ export function SchemaWorkbench({
 
                 {/* Sub-Grid row for Object and Array children */}
                 {hasSubGrid && isExpanded && (
-                  <tr className="bg-slate-50/70">
-                    <td colSpan={colCount} className="p-2 pl-7 pr-3">
-                      <div className="border border-slate-200 rounded-md overflow-hidden bg-white shadow-xs">
-                        <div className="px-3 py-1.5 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between text-[11px]">
-                          <span className="font-semibold text-slate-700">
+                  <tr className={depth === 0 ? 'bg-slate-200/75' : 'bg-slate-300/75'}>
+                    <td colSpan={colCount} className="py-2.5 pl-7 pr-3 border-l-4 border-slate-400/80">
+                      <div
+                        className={`rounded-md overflow-hidden shadow-xs border ${
+                          depth === 0
+                            ? 'border-slate-300 bg-slate-100'
+                            : 'border-slate-400/80 bg-slate-200/80'
+                        }`}
+                      >
+                        <div
+                          className={`px-3 py-1.5 border-b flex items-center justify-between text-[11px] ${
+                            depth === 0
+                              ? 'bg-slate-200/90 border-slate-300 text-slate-800'
+                              : 'bg-slate-300/90 border-slate-400/70 text-slate-900'
+                          }`}
+                        >
+                          <span className="font-semibold">
                             {field.type === 'array'
                               ? `Array Item Properties (${fullPath}[])`
                               : `Nested Properties (${fullPath})`}
@@ -919,14 +1321,19 @@ export function SchemaWorkbench({
                             <button
                               type="button"
                               onClick={() => addChildField(field.id)}
-                              className="text-blue-600 hover:underline font-medium flex items-center gap-0.5 cursor-pointer"
+                              className="text-blue-700 hover:underline font-medium flex items-center gap-0.5 cursor-pointer"
                             >
                               <Plus className="w-3 h-3" />
                               <span>Add Child Field</span>
                             </button>
                           )}
                         </div>
-                        {renderVariablesTable(field.children || [], fullPath, depth + 1)}
+                        {renderVariablesTable(
+                          field.children || [],
+                          fullPath,
+                          depth + 1,
+                          parentMatchedDirectly || (matchedDirectly && !childMatchesSearch)
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -971,36 +1378,77 @@ export function SchemaWorkbench({
             </button>
           </div>
 
-          {subTab === 'variables' ? (
-            <div className="flex items-center gap-2">
-              <select
-                value={sourceFilter}
-                onChange={(e) => setSourceFilter(e.target.value as 'all' | VariableSourceKind)}
-                className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white text-slate-700"
-              >
-                <option value="all">All Origins</option>
-                <option value="process">Process Variables</option>
-                <option value="dmnOutput">Generated Outputs</option>
-              </select>
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={
+                  subTab === 'variables' ? 'Search variables...' : 'Search databases...'
+                }
+                aria-label={
+                  subTab === 'variables' ? 'Search variables' : 'Search database sources'
+                }
+                className="w-48 sm:w-56 pl-8 pr-7 py-1.5 text-xs border border-slate-200 rounded-md bg-white text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {subTab === 'variables' ? (
+              <>
+                <div className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={handleOpenAll}
+                    disabled={expandableIds.length === 0 || allExpanded}
+                    title="Expand all nested objects and arrays"
+                    className="px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-45 disabled:hover:bg-slate-50 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer whitespace-nowrap border-r border-slate-200"
+                  >
+                    <ChevronsUpDown className="w-3.5 h-3.5" />
+                    <span>Open All</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCloseAll}
+                    disabled={expandableIds.length === 0 || allCollapsed}
+                    title="Collapse all nested objects and arrays"
+                    className="px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-45 disabled:hover:bg-slate-50 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  >
+                    <ChevronsDownUp className="w-3.5 h-3.5" />
+                    <span>Close All</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={addTopLevelField}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Variable</span>
+                </button>
+              </>
+            ) : (
               <button
                 type="button"
-                onClick={addTopLevelField}
+                onClick={addDatabaseSource}
                 className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Add Variable</span>
+                <span>Add Database Source</span>
               </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={addDatabaseSource}
-              className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Database Source</span>
-            </button>
-          )}
+            )}
+          </div>
         </div>
 
         <div className="flex-1 overflow-auto">
@@ -1026,7 +1474,18 @@ export function SchemaWorkbench({
           ) : (
             (() => {
               const dbGroupKey = 'dbSources';
-              const sortedDbs = sortByAlpha(databaseSources, (d) => d.name || d.tableName);
+              const filteredDbs = normalizedQuery
+                ? databaseSources.filter((d) =>
+                    [
+                      d.name || '',
+                      d.tableName || '',
+                      d.connectionName || '',
+                      d.description || '',
+                      ...(d.columns || []).flatMap((c) => [c.name || '', c.friendlyName || '']),
+                    ].some((txt) => txt.toLowerCase().includes(normalizedQuery))
+                  )
+                : databaseSources;
+              const sortedDbs = sortByAlpha(filteredDbs, (d) => d.name || d.tableName);
               const frozenDbIds =
                 activeEditGroup === dbGroupKey ? frozenOrdersRef.current[dbGroupKey] : null;
               const orderedDbs = frozenDbIds
@@ -1066,6 +1525,10 @@ export function SchemaWorkbench({
                       >
                         Add Database Source
                       </button>
+                    </div>
+                  ) : orderedDbs.length === 0 ? (
+                    <div className="p-8 text-center border border-dashed border-slate-200 rounded-lg text-xs text-slate-500">
+                      No database sources matching &ldquo;{searchQuery.trim()}&rdquo;.
                     </div>
                   ) : (
                     orderedDbs.map((db) => (
@@ -1268,6 +1731,7 @@ export function SchemaWorkbench({
                             const newCol: DatabaseColumn = {
                               id: makeId('dbc'),
                               name: '',
+                              friendlyName: '',
                               type: 'string',
                             };
                             return {
@@ -1311,55 +1775,23 @@ export function SchemaWorkbench({
                                             <div className="flex items-center gap-1">
                                               <input
                                                 type="text"
-                                                value={col.name}
-                                                onFocus={() => {
-                                                  focusBaselineRef.current[`dbcol:${col.id}`] =
-                                                    col.name;
-                                                }}
+                                                value={col.friendlyName || ''}
                                                 onChange={(e) =>
                                                   updateDatabaseTable(
                                                     db.id,
                                                     ({ columns: cols, rows: curRows }) => ({
                                                       columns: cols.map((c) =>
                                                         c.id === col.id
-                                                          ? { ...c, name: e.target.value }
+                                                          ? { ...c, friendlyName: e.target.value }
                                                           : c
                                                       ),
                                                       rows: curRows,
                                                     })
                                                   )
                                                 }
-                                                onBlur={() => {
-                                                  const baseline =
-                                                    focusBaselineRef.current[`dbcol:${col.id}`];
-                                                  delete focusBaselineRef.current[
-                                                    `dbcol:${col.id}`
-                                                  ];
-                                                  if (baseline && baseline !== col.name) {
-                                                    const tbl = db.tableName.trim() || db.id;
-                                                    triggerRenameCheck(
-                                                      'databaseColumn',
-                                                      `${tbl}.${baseline}`,
-                                                      `${tbl}.${col.name}`,
-                                                      `${db.name}.${col.name}`,
-                                                      () =>
-                                                        updateDatabaseTable(
-                                                          db.id,
-                                                          ({ columns: cols, rows: curRows }) => ({
-                                                            columns: cols.map((c) =>
-                                                              c.id === col.id
-                                                                ? { ...c, name: baseline }
-                                                                : c
-                                                            ),
-                                                            rows: curRows,
-                                                          })
-                                                        )
-                                                    );
-                                                  }
-                                                }}
-                                                placeholder="column_name"
-                                                aria-label="Database column name"
-                                                className="flex-1 min-w-0 px-2 py-1 font-mono text-xs font-semibold text-slate-900 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                                placeholder="Friendly Name"
+                                                aria-label="Database column friendly name"
+                                                className="flex-1 min-w-0 px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
                                               />
                                               <button
                                                 type="button"
@@ -1377,7 +1809,7 @@ export function SchemaWorkbench({
                                                     })
                                                   )
                                                 }
-                                                className="p-1 text-slate-400 hover:text-red-600 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:text-slate-400"
+                                                className="p-1 text-slate-400 hover:text-red-600 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:text-slate-400 shrink-0"
                                                 title={
                                                   columns.length <= 1
                                                     ? 'At least one column is required'
@@ -1388,6 +1820,58 @@ export function SchemaWorkbench({
                                                 <Trash2 className="w-3.5 h-3.5" />
                                               </button>
                                             </div>
+                                            <input
+                                              type="text"
+                                              value={col.name}
+                                              onFocus={() => {
+                                                focusBaselineRef.current[`dbcol:${col.id}`] =
+                                                  col.name;
+                                              }}
+                                              onChange={(e) =>
+                                                updateDatabaseTable(
+                                                  db.id,
+                                                  ({ columns: cols, rows: curRows }) => ({
+                                                    columns: cols.map((c) =>
+                                                      c.id === col.id
+                                                        ? { ...c, name: e.target.value }
+                                                        : c
+                                                    ),
+                                                    rows: curRows,
+                                                  })
+                                                )
+                                              }
+                                              onBlur={() => {
+                                                const baseline =
+                                                  focusBaselineRef.current[`dbcol:${col.id}`];
+                                                delete focusBaselineRef.current[
+                                                  `dbcol:${col.id}`
+                                                ];
+                                                if (baseline && baseline !== col.name) {
+                                                  const tbl = db.tableName.trim() || db.id;
+                                                  triggerRenameCheck(
+                                                    'databaseColumn',
+                                                    `${tbl}.${baseline}`,
+                                                    `${tbl}.${col.name}`,
+                                                    `${db.name}.${col.friendlyName || col.name}`,
+                                                    () =>
+                                                      updateDatabaseTable(
+                                                        db.id,
+                                                        ({ columns: cols, rows: curRows }) => ({
+                                                          columns: cols.map((c) =>
+                                                            c.id === col.id
+                                                              ? { ...c, name: baseline }
+                                                              : c
+                                                          ),
+                                                          rows: curRows,
+                                                        })
+                                                      )
+                                                  );
+                                                }
+                                              }}
+                                              placeholder="column_name"
+                                              aria-label="Database column name"
+                                              className="w-full px-2 py-1 font-mono text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                            />
                                             <select
                                               value={col.type}
                                               onChange={(e) => {

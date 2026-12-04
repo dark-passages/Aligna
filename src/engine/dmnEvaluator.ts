@@ -2834,6 +2834,8 @@ export function evaluateDrdChain(
           workingVars = setValueAtPath(workingVars, outCol.schemaPath, val);
         }
       }
+    } else if (decision.outputs.length === 1 && decision.outputs[0]?.schemaPath && evalRes.finalOutput !== undefined) {
+      workingVars = setValueAtPath(workingVars, decision.outputs[0].schemaPath, evalRes.finalOutput);
     }
   }
 

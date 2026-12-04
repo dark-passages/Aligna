@@ -52,6 +52,7 @@ import {
   CanvasViewportBox,
   clampPopupToViewport,
   computeEdgeLabelLayout,
+  findNonOverlappingDefaultSlashPos,
   findPolylineMidpointWithSegment,
   getBpmnShapeKind,
   getEdgeOrthogonalPoints,
@@ -124,6 +125,7 @@ interface BpmnWorkbenchProps {
   selectedElementId: string | null;
   activeSubProcessId?: string | null;
   pendingAddCommand?: BpmnAddCommand | null;
+  onConsumeAddCommand?: () => void;
   onSelectElement: (id: string | null) => void;
   onChangeActiveSubProcessId?: (subProcessId: string | null) => void;
   onChangeProcess: (next: BpmnProcess) => void;
@@ -797,6 +799,7 @@ export function BpmnWorkbench({
   selectedElementId,
   activeSubProcessId = null,
   pendingAddCommand = null,
+  onConsumeAddCommand,
   onSelectElement,
   onChangeActiveSubProcessId,
   onChangeProcess,
@@ -1495,6 +1498,7 @@ export function BpmnWorkbench({
       return;
     }
     lastHandledCommandIdRef.current = pendingAddCommand.id;
+    onConsumeAddCommand?.();
     if (pendingAddCommand.kind === 'pool') {
       addPool();
     } else if (pendingAddCommand.kind === 'textAnnotation') {
@@ -5063,86 +5067,91 @@ export function BpmnWorkbench({
                   })}
 
                 {/* Layer 5b: Orthogonal Rounded Sequence Flows with Draggable Joints */}
-                {visibleEdges.map((edge) => {
-                  const src = visibleNodes.find((n) => n.id === edge.sourceId);
-                  const tgt = visibleNodes.find((n) => n.id === edge.targetId);
-                  if (!src || !tgt) return null;
+                {(() => {
+                  const computedEdges = visibleEdges
+                    .map((edge) => {
+                      const src = visibleNodes.find((n) => n.id === edge.sourceId);
+                      const tgt = visibleNodes.find((n) => n.id === edge.targetId);
+                      if (!src || !tgt) return null;
 
-                  const sBox = getNodeBox(src);
-                  const tBox = getNodeBox(tgt);
-                  const srcRect: NodeRect = {
-                    x: src.x,
-                    y: src.y,
-                    w: sBox.w,
-                    h: sBox.h,
-                    isGateway: isGatewayType(src.type),
-                    shape: getBpmnShapeKind(src.type),
-                  };
-                  const tgtRect: NodeRect = {
-                    x: tgt.x,
-                    y: tgt.y,
-                    w: tBox.w,
-                    h: tBox.h,
-                    isGateway: isGatewayType(tgt.type),
-                    shape: getBpmnShapeKind(tgt.type),
-                  };
-                  const srcShape: PerimeterShape = {
-                    x: srcRect.x,
-                    y: srcRect.y,
-                    w: srcRect.w,
-                    h: srcRect.h,
-                    shape: srcRect.shape || 'rect',
-                    cornerRadius:
-                      srcRect.shape === 'rect'
-                        ? src.type === 'subProcess'
-                          ? 10
-                          : 8
-                        : undefined,
-                  };
-                  const tgtShape: PerimeterShape = {
-                    x: tgtRect.x,
-                    y: tgtRect.y,
-                    w: tgtRect.w,
-                    h: tgtRect.h,
-                    shape: tgtRect.shape || 'rect',
-                    cornerRadius:
-                      tgtRect.shape === 'rect'
-                        ? tgt.type === 'subProcess'
-                          ? 10
-                          : 8
-                        : undefined,
-                  };
+                      const sBox = getNodeBox(src);
+                      const tBox = getNodeBox(tgt);
+                      const srcRect: NodeRect = {
+                        x: src.x,
+                        y: src.y,
+                        w: sBox.w,
+                        h: sBox.h,
+                        isGateway: isGatewayType(src.type),
+                        shape: getBpmnShapeKind(src.type),
+                      };
+                      const tgtRect: NodeRect = {
+                        x: tgt.x,
+                        y: tgt.y,
+                        w: tBox.w,
+                        h: tBox.h,
+                        isGateway: isGatewayType(tgt.type),
+                        shape: getBpmnShapeKind(tgt.type),
+                      };
+                      const srcShape: PerimeterShape = {
+                        x: srcRect.x,
+                        y: srcRect.y,
+                        w: srcRect.w,
+                        h: srcRect.h,
+                        shape: srcRect.shape || 'rect',
+                        cornerRadius:
+                          srcRect.shape === 'rect'
+                            ? src.type === 'subProcess'
+                              ? 10
+                              : 8
+                            : undefined,
+                      };
+                      const tgtShape: PerimeterShape = {
+                        x: tgtRect.x,
+                        y: tgtRect.y,
+                        w: tgtRect.w,
+                        h: tgtRect.h,
+                        shape: tgtRect.shape || 'rect',
+                        cornerRadius:
+                          tgtRect.shape === 'rect'
+                            ? tgt.type === 'subProcess'
+                              ? 10
+                              : 8
+                            : undefined,
+                      };
 
-                  const pts = getEdgeOrthogonalPoints(
-                    edge.waypoints,
-                    srcRect,
-                    tgtRect,
-                    buildEdgeObstacles(new Set([src.id, tgt.id]))
-                  );
-                  if (pts.length < 2) return null;
+                      const pts = getEdgeOrthogonalPoints(
+                        edge.waypoints,
+                        srcRect,
+                        tgtRect,
+                        buildEdgeObstacles(new Set([src.id, tgt.id]))
+                      );
+                      if (pts.length < 2) return null;
+                      return { edge, srcShape, tgtShape, pts };
+                    })
+                    .filter((item): item is NonNullable<typeof item> => Boolean(item));
 
-                  const pathD = buildRoundedOrthogonalPath(pts, 10);
-                  const startPt = pts[0];
-                  const secondPt = pts[1];
-                  const endPt = pts[pts.length - 1];
+                  return computedEdges.map(({ edge, srcShape, tgtShape, pts }) => {
+                    const pathD = buildRoundedOrthogonalPath(pts, 10);
+                    const startPt = pts[0];
+                    const endPt = pts[pts.length - 1];
 
-                  const isSel = selectedElementId === edge.id;
-                  const edgeErrors = (diagnosticsByTarget.get(edge.id) || []).filter(
-                    (d) => d.severity === 'error'
-                  );
-                  const hasErr = edgeErrors.length > 0;
+                    const isSel = selectedElementId === edge.id;
+                    const edgeErrors = (diagnosticsByTarget.get(edge.id) || []).filter(
+                      (d) => d.severity === 'error'
+                    );
+                    const hasErr = edgeErrors.length > 0;
 
-                  // Default flow diagonal tick near source
-                  const dx = secondPt.x - startPt.x;
-                  const dy = secondPt.y - startPt.y;
-                  const len = Math.hypot(dx, dy) || 1;
-                  const ux = dx / len;
-                  const uy = dy / len;
-                  const slashCx = startPt.x + ux * 12;
-                  const slashCy = startPt.y + uy * 12;
+                    const otherPolylines = edge.isDefault
+                      ? computedEdges
+                          .filter((other) => other.edge.id !== edge.id)
+                          .map((other) => other.pts)
+                      : [];
+                    const { cx: slashCx, cy: slashCy, ux, uy } = edge.isDefault
+                      ? findNonOverlappingDefaultSlashPos(pts, otherPolylines)
+                      : { cx: startPt.x, cy: startPt.y, ux: 1, uy: 0 };
 
-                  const rawLabel = (
-                    edge.name ||
+                    const rawLabel = (
+                      edge.name ||
                     (edge.isDefault ? 'Default' : edge.conditionExpression || '')
                   ).trim();
                   const labelLayout = rawLabel
@@ -5354,7 +5363,8 @@ export function BpmnWorkbench({
                       )}
                     </g>
                   );
-                })}
+                  });
+                })()}
 
                 {/* Standalone XML Text Annotations */}
                 {visibleTextAnnotations.map((ann) => {
@@ -6446,7 +6456,7 @@ export function BpmnWorkbench({
                         <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       </button>
                       {openEventDropdown === 'type' && (
-                        <div className="absolute z-40 mt-1 left-0 right-0 max-h-72 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg p-1 space-y-0.5">
+                        <div className="absolute z-40 mt-1 left-0 right-0 max-h-[min(18rem,40vh)] overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg p-1 space-y-0.5">
                           {EVENT_TYPE_OPTIONS.map((opt) => {
                             const isCurrent = opt.key === selectedEventVariantKey;
                             return (
@@ -7256,7 +7266,7 @@ export function BpmnWorkbench({
                         <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       </button>
                       {openEventDropdown === 'def' && (
-                        <div className="mt-1 max-h-72 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg p-1 space-y-0.5">
+                        <div className="mt-1 max-h-[min(18rem,40vh)] overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg p-1 space-y-0.5">
                           {allowedOptions.map((opt) => {
                             const isCurrent = opt.value === currentTriggerDef;
                             return (

@@ -75,7 +75,14 @@ export function flattenSchemaVariables(
       const path = prefix ? `${prefix}.${field.name.trim()}` : field.name.trim();
       const sourceKind = prefix && inheritedSourceKind ? inheritedSourceKind : field.sourceKind;
       const sourceLabel = prefix && inheritedLabel ? inheritedLabel : getSourceLabel(field);
-      const ownFriendly = field.friendlyName?.trim() || '';
+      const ownFriendly =
+        (!prefix &&
+          field.sourceKind === 'dmnOutput' &&
+          field.sourceRef &&
+          isGeneratedOutputObject(field) &&
+          decisionNamesById[field.sourceRef]) ||
+        field.friendlyName?.trim() ||
+        '';
       const friendlyName = ownFriendly
         ? parentFriendly
           ? `${parentFriendly} · ${ownFriendly}`
@@ -143,10 +150,11 @@ export function flattenSchemaVariables(
           ? db.sampleRecord[col.name]
           : undefined;
 
+      const dbFriendly = col.friendlyName?.trim() || '';
       const syntheticField: SchemaField = {
         id: `dbcol_${col.id}`,
         name: colName,
-        friendlyName: '',
+        friendlyName: dbFriendly,
         type: col.type,
         sourceKind: 'database',
         sourceRef: db.id,
@@ -160,7 +168,7 @@ export function flattenSchemaVariables(
 
       result.push({
         path,
-        friendlyName: '',
+        friendlyName: dbFriendly,
         field: syntheticField,
         type: col.type,
         camundaType: toCamundaTypeRef(col.type),
@@ -571,7 +579,7 @@ function jsonSchemaPropToField(
     (typeof node['x-label'] === 'string' && node['x-label'].trim()) ||
     (typeof node.friendlyName === 'string' && node.friendlyName.trim()) ||
     existing?.friendlyName ||
-    '';
+    humanizeVariableName(name);
 
   return {
     id,
@@ -646,6 +654,7 @@ export function addVariableToSchema(
     description?: string;
     defaultValue?: string | number | boolean;
     inferred?: boolean;
+    generatedOutput?: boolean;
   }
 ): ProcessSchema {
   const parts = path.split('.').map((p) => p.trim()).filter(Boolean);
@@ -661,7 +670,8 @@ export function addVariableToSchema(
       const leaf: SchemaField = {
         id: existing ? existing.id : makeFieldId(),
         name: key,
-        friendlyName: config.friendlyName?.trim() || existing?.friendlyName || '',
+        friendlyName:
+          config.friendlyName?.trim() || existing?.friendlyName || humanizeVariableName(key),
         type: config.type,
         sourceKind: config.sourceKind,
         sourceRef: config.sourceRef ?? existing?.sourceRef,
@@ -675,6 +685,9 @@ export function addVariableToSchema(
         defaultValue:
           config.defaultValue !== undefined ? config.defaultValue : existing?.defaultValue,
         inferred: config.inferred !== undefined ? config.inferred : existing?.inferred,
+        ...(config.generatedOutput || existing?.generatedOutput
+          ? { generatedOutput: true }
+          : {}),
       };
       if (existingIdx >= 0) {
         const next = [...fields];
@@ -690,6 +703,9 @@ export function addVariableToSchema(
       next[existingIdx] = {
         ...existing,
         type: 'object',
+        ...(config.generatedOutput || existing.generatedOutput
+          ? { generatedOutput: true }
+          : {}),
         children: insertInto(existing.children || [], idx + 1),
       };
       return next;
@@ -698,10 +714,11 @@ export function addVariableToSchema(
     const parentObj: SchemaField = {
       id: makeFieldId(),
       name: key,
-      friendlyName: '',
+      friendlyName: humanizeVariableName(key),
       type: 'object',
       sourceKind: config.sourceKind,
       sourceRef: config.sourceRef,
+      ...(config.generatedOutput ? { generatedOutput: true } : {}),
       required: true,
       children: insertInto([], idx + 1),
       inferred: config.inferred,
@@ -741,91 +758,260 @@ function camundaTypeToSchemaType(
   }
 }
 
+export function toLinkedOutputIdentifier(
+  decisionKey: string,
+  siblingTopNames: string[],
+  fallback = 'decisionResult'
+): string {
+  let clean = (decisionKey || fallback).trim().replace(/[^a-zA-Z0-9_]/g, '_');
+  if (!clean) clean = fallback;
+  if (!/^[a-zA-Z_]/.test(clean)) clean = `_${clean}`;
+  const used = new Set(siblingTopNames.map((n) => n.trim()).filter(Boolean));
+  if (!used.has(clean)) return clean;
+  let n = 2;
+  while (used.has(`${clean}_${n}`)) n++;
+  return `${clean}_${n}`;
+}
+
+function findFieldByPathInFields(
+  fields: SchemaField[],
+  path: string
+): SchemaField | undefined {
+  const parts = path.split('.').map((p) => p.trim()).filter(Boolean);
+  let cur: SchemaField[] = fields;
+  let found: SchemaField | undefined;
+  for (const part of parts) {
+    found = cur.find((f) => f.name === part);
+    if (!found) return undefined;
+    cur = found.children || [];
+  }
+  return found;
+}
+
 /**
- * Ensures a DMN Decision Table or Expression has a corresponding generated Output object
- * in ProcessSchema, and all of the decision's outputs are children of that Output object.
+ * Ensures a DMN Decision Table or Expression has a corresponding output representation
+ * in ProcessSchema:
+ * - Single-result literalExpression produces a scalar field (unless bound to an existing custom variable).
+ * - Multi-output decisions/decisionTables produce an Output Object container whose ID is linked to decisionKey.
  */
 export function syncDecisionOutputObject(
   schema: ProcessSchema,
   decision: DmnDecisionTable
 ): { schema: ProcessSchema; decision: DmnDecisionTable } {
-  const existingIdx = schema.fields.findIndex(
-    (f) => f.sourceKind === 'dmnOutput' && f.sourceRef === decision.id && f.type === 'object'
-  );
+  const isScalarExpression =
+    decision.decisionKind === 'literalExpression' && decision.outputs.length <= 1;
 
-  const existingObj = existingIdx >= 0 ? schema.fields[existingIdx] : undefined;
-  const siblingTopNames = schema.fields
-    .filter((f) => f.id !== existingObj?.id)
-    .map((f) => f.name);
+  if (isScalarExpression) {
+    const out = decision.outputs[0];
+    const existingGenIdx = schema.fields.findIndex(
+      (f) => f.sourceKind === 'dmnOutput' && f.sourceRef === decision.id && f.generatedOutput
+    );
+    const existingGen = existingGenIdx >= 0 ? schema.fields[existingGenIdx] : undefined;
 
-  const objectName =
-    existingObj?.name ||
-    generateMeaningfulId(
-      `${decision.name || decision.decisionKey} Output`,
-      siblingTopNames,
-      'decisionOutput'
+    // If the user explicitly bound this Expression's output to a custom / nested variable
+    // (e.g. "applicant.creditScore" or an existing non-generated field), keep it intact!
+    if (out?.schemaPath) {
+      const boundField = findFieldByPathInFields(schema.fields, out.schemaPath);
+      if (boundField && (!boundField.generatedOutput || boundField.sourceRef !== decision.id)) {
+        const nextFields =
+          existingGenIdx >= 0
+            ? schema.fields.filter((_, i) => i !== existingGenIdx)
+            : schema.fields;
+        const leaf = out.schemaPath.split('.').pop() || out.schemaPath;
+        return {
+          schema: nextFields === schema.fields ? schema : { ...schema, fields: nextFields },
+          decision: {
+            ...decision,
+            resultVariable: out.schemaPath,
+            outputs: decision.outputs.map((o, i) =>
+              i === 0 ? { ...o, name: o.name || leaf } : o
+            ),
+          },
+        };
+      }
+    }
+
+    const siblingTopNames = schema.fields
+      .filter((f) => f.id !== existingGen?.id)
+      .map((f) => f.name);
+
+    const varName = decision.decisionKey?.trim()
+      ? toLinkedOutputIdentifier(
+          decision.decisionKey,
+          siblingTopNames,
+          decision.name ? generateMeaningfulId(decision.name, siblingTopNames, 'expressionResult') : 'expressionResult'
+        )
+      : existingGen && existingGen.type !== 'object'
+      ? existingGen.name
+      : toLinkedOutputIdentifier(
+          decision.decisionKey,
+          siblingTopNames,
+          decision.name ? generateMeaningfulId(decision.name, siblingTopNames, 'expressionResult') : 'expressionResult'
+        );
+
+    const existingLeaf =
+      existingGen?.type === 'object' ? existingGen.children?.[0] : existingGen;
+    const resolvedType: SchemaFieldType =
+      existingLeaf?.type === 'enum' || (out?.allowedValues && out.allowedValues.length > 0)
+        ? 'enum'
+        : existingLeaf?.type && existingLeaf.type !== 'object'
+        ? existingLeaf.type
+        : camundaTypeToSchemaType(out?.typeRef || 'string', out?.allowedValues);
+
+    const nextScalarField: SchemaField = {
+      id: existingGen?.id || `fld_out_${decision.id}`,
+      name: varName,
+      friendlyName:
+        decision.name ||
+        existingLeaf?.friendlyName ||
+        existingGen?.friendlyName ||
+        (out?.label && out.label.trim() && out.label.trim() !== varName && out.label.trim() !== 'Result'
+          ? out.label.trim()
+          : ''),
+      type: resolvedType,
+      sourceKind: 'dmnOutput',
+      sourceRef: decision.id,
+      generatedOutput: true,
+      required: existingLeaf?.required ?? false,
+      enumValues:
+        resolvedType === 'enum'
+          ? out?.allowedValues || existingLeaf?.enumValues || ['OPTION_A', 'OPTION_B']
+          : undefined,
+      defaultValue: existingLeaf?.defaultValue,
+      description:
+        existingLeaf?.description ||
+        existingGen?.description ||
+        `Single result returned by Expression "${decision.name}"`,
+    };
+
+    const nextFields =
+      existingGenIdx >= 0
+        ? schema.fields.map((f, i) => (i === existingGenIdx ? nextScalarField : f))
+        : [...schema.fields, nextScalarField];
+
+    const updatedOutputs = decision.outputs.map((o, idx) =>
+      idx === 0
+        ? {
+            ...o,
+            name: varName,
+            label: o.label || nextScalarField.friendlyName || varName,
+            schemaPath: varName,
+            allowedValues: nextScalarField.enumValues,
+          }
+        : o
     );
 
-  const existingChildren = existingObj?.children || [];
+    return {
+      schema: { ...schema, fields: nextFields },
+      decision: {
+        ...decision,
+        resultVariable: varName,
+        outputs: updatedOutputs,
+      },
+    };
+  }
+
+  const existingIdx = schema.fields.findIndex(
+    (f) => f.sourceKind === 'dmnOutput' && f.sourceRef === decision.id
+  );
+
+  const existingField = existingIdx >= 0 ? schema.fields[existingIdx] : undefined;
+  const existingObj = existingField?.type === 'object' ? existingField : undefined;
+  const siblingTopNames = schema.fields
+    .filter((f) => f.id !== existingField?.id)
+    .map((f) => f.name);
+
+  const objectName = decision.decisionKey?.trim()
+    ? toLinkedOutputIdentifier(
+        decision.decisionKey,
+        siblingTopNames,
+        decision.name ? generateMeaningfulId(decision.name, siblingTopNames, 'decisionOutput') : 'decisionOutput'
+      )
+    : existingObj?.name ||
+      toLinkedOutputIdentifier(
+        decision.decisionKey,
+        siblingTopNames,
+        decision.name ? generateMeaningfulId(decision.name, siblingTopNames, 'decisionOutput') : 'decisionOutput'
+      );
+
+  const existingChildren =
+    existingObj?.children || (existingField && existingField.type !== 'object' ? [existingField] : []);
   const nextChildren: SchemaField[] = [];
   const updatedOutputs = decision.outputs.map((out, idx) => {
+    const boundExistingField = out.schemaPath
+      ? findFieldByPathInFields(schema.fields, out.schemaPath)
+      : undefined;
+    const isCustomExternalBinding = Boolean(
+      boundExistingField &&
+        !boundExistingField.generatedOutput &&
+        boundExistingField.sourceRef !== decision.id
+    );
+
     const childKey =
       (out.name && out.name.trim()) ||
       (out.schemaPath ? out.schemaPath.split('.').pop() || '' : '') ||
       `output${idx + 1}`;
-    const targetPath = `${objectName}.${childKey}`;
+    const targetPath = isCustomExternalBinding
+      ? out.schemaPath
+      : `${objectName}.${childKey}`;
     const matchChild = existingChildren.find(
       (c) => c.name === childKey || c.id === `fld_out_${out.id}`
     );
 
-    const resolvedType: SchemaFieldType =
-      matchChild?.type === 'enum' || (out.allowedValues && out.allowedValues.length > 0)
-        ? 'enum'
-        : matchChild?.type || camundaTypeToSchemaType(out.typeRef, out.allowedValues);
+    const resolvedType: SchemaFieldType = isCustomExternalBinding && boundExistingField
+      ? boundExistingField.type
+      : matchChild?.type === 'enum' || (out.allowedValues && out.allowedValues.length > 0)
+      ? 'enum'
+      : matchChild?.type && matchChild.type !== 'object'
+      ? matchChild.type
+      : camundaTypeToSchemaType(out.typeRef, out.allowedValues);
 
     const fallbackOutLabel =
       out.label && out.label.trim() && out.label.trim() !== childKey
         ? out.label.trim()
         : '';
 
-    const childField: SchemaField = {
-      id: matchChild?.id || `fld_out_${out.id}`,
-      name: childKey,
-      friendlyName: matchChild?.friendlyName || fallbackOutLabel,
-      type: resolvedType,
-      sourceKind: 'dmnOutput',
-      sourceRef: decision.id,
-      required: matchChild?.required ?? false,
-      enumValues:
-        resolvedType === 'enum'
-          ? out.allowedValues || matchChild?.enumValues || ['OPTION_A', 'OPTION_B']
-          : undefined,
-      defaultValue: matchChild?.defaultValue,
-      description: matchChild?.description,
-    };
+    if (!isCustomExternalBinding) {
+      const childField: SchemaField = {
+        id: matchChild?.id || `fld_out_${out.id}`,
+        name: childKey,
+        friendlyName:
+          matchChild?.friendlyName !== undefined ? matchChild.friendlyName : fallbackOutLabel,
+        type: resolvedType,
+        sourceKind: 'dmnOutput',
+        sourceRef: decision.id,
+        required: matchChild?.required ?? false,
+        enumValues:
+          resolvedType === 'enum'
+            ? out.allowedValues || matchChild?.enumValues || ['OPTION_A', 'OPTION_B']
+            : undefined,
+        defaultValue: matchChild?.defaultValue,
+        description: matchChild?.description,
+      };
 
-    nextChildren.push(childField);
+      nextChildren.push(childField);
+    }
 
     return {
       ...out,
       name: childKey,
-      label: out.label || childField.friendlyName || childKey,
-      schemaPath:
-        !out.schemaPath ||
-        out.schemaPath.startsWith(`${objectName}.`) ||
-        !out.schemaPath.includes('.')
-          ? targetPath
-          : targetPath,
-      allowedValues: childField.enumValues,
+      label: out.label || boundExistingField?.friendlyName || childKey,
+      schemaPath: targetPath,
+      allowedValues:
+        resolvedType === 'enum'
+          ? boundExistingField?.enumValues || out.allowedValues || matchChild?.enumValues || ['OPTION_A', 'OPTION_B']
+          : undefined,
     };
   });
 
   const nextObj: SchemaField = {
-    id: existingObj?.id || `fld_out_${decision.id}`,
+    id: existingField?.id || `fld_out_${decision.id}`,
     name: objectName,
     friendlyName:
+      decision.name ||
       existingObj?.friendlyName ||
-      (decision.name ? `${decision.name} Output` : ''),
+      existingField?.friendlyName ||
+      '',
     type: 'object',
     sourceKind: 'dmnOutput',
     sourceRef: decision.id,

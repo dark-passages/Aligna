@@ -1923,3 +1923,101 @@ export function clampPopupToViewport(
     top: Math.round(clamp(preferredTop, visTop, visBottom)),
   };
 }
+
+function distPointToSegment(
+  p: DiagramPoint,
+  a: DiagramPoint,
+  b: DiagramPoint
+): number {
+  const vx = b.x - a.x;
+  const vy = b.y - a.y;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq <= 0.0001) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = clamp(((p.x - a.x) * vx + (p.y - a.y) * vy) / lenSq, 0, 1);
+  const projX = a.x + t * vx;
+  const projY = a.y + t * vy;
+  return Math.hypot(p.x - projX, p.y - projY);
+}
+
+/**
+ * Finds the earliest point along a default sequence flow polyline (from source toward target)
+ * where no other edge overlaps within a visual clearance threshold, so the default diagonal slash
+ * clearly identifies the specific default line.
+ */
+export function findNonOverlappingDefaultSlashPos(
+  pts: DiagramPoint[],
+  otherPolylines: DiagramPoint[][]
+): { cx: number; cy: number; ux: number; uy: number } {
+  const p0 = pts[0] || { x: 0, y: 0 };
+  const p1 = pts[1] || { x: p0.x + 20, y: p0.y };
+  const dx0 = p1.x - p0.x;
+  const dy0 = p1.y - p0.y;
+  const len0 = Math.hypot(dx0, dy0) || 1;
+  const fallback = {
+    cx: p0.x + (dx0 / len0) * Math.min(14, Math.max(8, len0 * 0.4)),
+    cy: p0.y + (dy0 / len0) * Math.min(14, Math.max(8, len0 * 0.4)),
+    ux: dx0 / len0,
+    uy: dy0 / len0,
+  };
+
+  if (pts.length < 2) return fallback;
+
+  const minClearanceToOthers = (pt: DiagramPoint): number => {
+    if (otherPolylines.length === 0) return Infinity;
+    let best = Infinity;
+    for (const poly of otherPolylines) {
+      for (let i = 0; i < poly.length - 1; i++) {
+        const d = distPointToSegment(pt, poly[i], poly[i + 1]);
+        if (d < best) best = d;
+      }
+    }
+    return best;
+  };
+
+  let bestCandidate: { cx: number; cy: number; ux: number; uy: number; clearance: number } | null = null;
+  const requiredClearance = 10;
+
+  for (let s = 0; s < pts.length - 1; s++) {
+    const a = pts[s];
+    const b = pts[s + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const segLen = Math.hypot(dx, dy);
+    if (segLen < 12) continue;
+
+    const ux = dx / segLen;
+    const uy = dy / segLen;
+    const startOffset = s === 0 ? 12 : Math.min(12, segLen * 0.28);
+    const endLimit = s === pts.length - 2 ? segLen - 20 : segLen - Math.min(10, segLen * 0.22);
+
+    const offsets: number[] = [];
+    if (endLimit >= startOffset) {
+      for (let d = startOffset; d <= endLimit; d += 6) {
+        offsets.push(d);
+      }
+      if (offsets[offsets.length - 1] !== endLimit && endLimit - offsets[offsets.length - 1] > 3) {
+        offsets.push(endLimit);
+      }
+    } else if (segLen >= 16) {
+      const mid = Math.min(segLen / 2, s === pts.length - 2 ? segLen - 12 : segLen - 6);
+      if (mid >= 6) offsets.push(mid);
+    }
+
+    for (const d of offsets) {
+      const cx = a.x + ux * d;
+      const cy = a.y + uy * d;
+      const clearance = minClearanceToOthers({ x: cx, y: cy });
+      if (clearance >= requiredClearance) {
+        return { cx, cy, ux, uy };
+      }
+      if (!bestCandidate || clearance > bestCandidate.clearance) {
+        bestCandidate = { cx, cy, ux, uy, clearance };
+      }
+    }
+  }
+
+  return bestCandidate
+    ? { cx: bestCandidate.cx, cy: bestCandidate.cy, ux: bestCandidate.ux, uy: bestCandidate.uy }
+    : fallback;
+}
+

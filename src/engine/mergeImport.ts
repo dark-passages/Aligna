@@ -1,5 +1,6 @@
 import { ImportedFilesSummary, importCamundaFiles } from './camundaXml';
 import { mergeConsistencyRules } from './consistencyRules';
+import { isGeneratedOutputObject, toLinkedOutputIdentifier } from './schemaSync';
 import { UploadedModelFile } from './zipUpload';
 import {
   DatabaseSource,
@@ -389,6 +390,8 @@ export function mergeImportedFilesIntoProject(
   const nodeIdMap = new Map<string, string>();
   const skippedIncomingNodeIds = new Set<string>();
   const drdIdMap = new Map<string, string>();
+  const renamedExistingDecisionKeys = new Map<string, string>();
+  const renamedIncomingDecisionKeys = new Map<string, string>();
   let nextDmnModel = current.dmnModel;
   let nextActiveDecisionId = current.activeDecisionId;
 
@@ -426,8 +429,6 @@ export function mergeImportedFilesIntoProject(
       ...nextDecisions.map((d) => d.decisionKey),
       ...parsed.dmnModel.decisions.map((d) => d.decisionKey),
     ]);
-    const renamedExistingDecisionKeys = new Map<string, string>();
-    const renamedIncomingDecisionKeys = new Map<string, string>();
 
     for (const incDec of parsed.dmnModel.decisions) {
       const idx = decIdxByKey.get(incDec.decisionKey);
@@ -783,17 +784,74 @@ export function mergeImportedFilesIntoProject(
       }
     }
 
-    // Remap requiredDecisionId references on imported decisions
-    const remappedDecisions = nextDecisions.map((d) => ({
-      ...d,
-      inputs: d.inputs.map((inp) => ({
-        ...inp,
-        requiredDecisionId:
-          inp.requiredDecisionId && nodeIdMap.has(inp.requiredDecisionId)
-            ? nodeIdMap.get(inp.requiredDecisionId)
-            : inp.requiredDecisionId,
-      })),
-    }));
+    // Sync output schemaPaths & resultVariable on decisions whose decisionKey was renamed during merge
+    const renamedExistingById = new Map<string, { oldKey: string; newKey: string }>();
+    const renamedIncomingById = new Map<string, { oldKey: string; newKey: string }>();
+    if (renamedExistingDecisionKeys.size > 0) {
+      for (const curDec of current.dmnModel.decisions) {
+        const newKey = renamedExistingDecisionKeys.get(curDec.decisionKey);
+        if (newKey) {
+          renamedExistingById.set(curDec.id, { oldKey: curDec.decisionKey, newKey });
+        }
+      }
+    }
+    if (renamedIncomingDecisionKeys.size > 0) {
+      for (const incDec of parsed.dmnModel.decisions) {
+        const newKey = renamedIncomingDecisionKeys.get(incDec.decisionKey);
+        if (newKey) {
+          renamedIncomingById.set(incDec.id, { oldKey: incDec.decisionKey, newKey });
+        }
+      }
+    }
+
+    const remapDecisionOutputsForKeyRename = (
+      dec: DmnDecisionTable,
+      oldKey: string,
+      newKey: string
+    ): DmnDecisionTable => {
+      const nextOutKey = toLinkedOutputIdentifier(newKey, [], newKey);
+      const replacePrefix = (p?: string) => {
+        if (!p) return p;
+        if (p === oldKey) return nextOutKey;
+        if (p.startsWith(`${oldKey}.`)) return `${nextOutKey}${p.slice(oldKey.length)}`;
+        return p;
+      };
+      return {
+        ...dec,
+        resultVariable: replacePrefix(dec.resultVariable),
+        outputs: dec.outputs.map((o) => ({
+          ...o,
+          schemaPath: replacePrefix(o.schemaPath) || o.schemaPath,
+          name: o.schemaPath === oldKey && o.name === oldKey ? nextOutKey : o.name,
+        })),
+      };
+    };
+
+    // Remap requiredDecisionId references on imported decisions & renamed output schemaPaths
+    const remappedDecisions = nextDecisions.map((d) => {
+      let updated: DmnDecisionTable = {
+        ...d,
+        inputs: d.inputs.map((inp) => ({
+          ...inp,
+          requiredDecisionId:
+            inp.requiredDecisionId && nodeIdMap.has(inp.requiredDecisionId)
+              ? nodeIdMap.get(inp.requiredDecisionId)
+              : inp.requiredDecisionId,
+        })),
+      };
+      const exRename = renamedExistingById.get(d.id);
+      if (exRename) {
+        updated = remapDecisionOutputsForKeyRename(updated, exRename.oldKey, exRename.newKey);
+      } else {
+        for (const [origIncId, info] of renamedIncomingById.entries()) {
+          if (nodeIdMap.get(origIncId) === d.id) {
+            updated = remapDecisionOutputsForKeyRename(updated, info.oldKey, info.newKey);
+            break;
+          }
+        }
+      }
+      return updated;
+    });
 
     nextDmnModel = {
       ...current.dmnModel,
@@ -810,14 +868,49 @@ export function mergeImportedFilesIntoProject(
   }
 
   // 4. Merge Process Schema variables (imported schema + inferred variables)
+  const applyDecisionKeyRenamesToSchemaFields = (
+    fields: SchemaField[],
+    decisionsList: DmnDecisionTable[],
+    renamedKeys: Map<string, string>
+  ): SchemaField[] => {
+    if (renamedKeys.size === 0) return fields;
+    const decById = new Map(decisionsList.map((d) => [d.id, d]));
+    return fields.map((f) => {
+      if (f.sourceKind === 'dmnOutput' && f.sourceRef && isGeneratedOutputObject(f)) {
+        const dec = decById.get(f.sourceRef);
+        const newKey = dec ? renamedKeys.get(dec.decisionKey) : undefined;
+        if (newKey) {
+          const nextName = toLinkedOutputIdentifier(
+            newKey,
+            fields.filter((x) => x.id !== f.id).map((x) => x.name),
+            f.name
+          );
+          return { ...f, name: nextName };
+        }
+      }
+      return f;
+    });
+  };
+
+  const preparedExistingFields = applyDecisionKeyRenamesToSchemaFields(
+    current.schema.fields,
+    current.dmnModel.decisions,
+    renamedExistingDecisionKeys
+  );
+  const preparedIncomingFields = applyDecisionKeyRenamesToSchemaFields(
+    parsed.schema.fields,
+    parsed.dmnModel.decisions,
+    renamedIncomingDecisionKeys
+  );
+
   const shouldMergeSchema =
     hasSchema || hasBpmn || hasDmn || parsed.schema.fields.length > 0;
   const nextSchema: ProcessSchema = shouldMergeSchema
     ? {
         ...current.schema,
         fields: mergeSchemaFields(
-          current.schema.fields,
-          parsed.schema.fields,
+          preparedExistingFields,
+          preparedIncomingFields,
           policy,
           nodeIdMap,
           remappedDbIds

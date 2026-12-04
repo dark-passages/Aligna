@@ -32,6 +32,7 @@ import {
 } from '../types/model';
 import { mergeConsistencyRules } from './consistencyRules';
 import { ensureDecisionMinimumStructure } from './dmnDefaults';
+import { generateMeaningfulId } from './idGenerator';
 import { normalizeBooleanKeywords, normalizeDmnBooleanCell } from './juel';
 import {
   computeEdgeLabelLayout,
@@ -42,7 +43,14 @@ import {
   PerimeterShape,
   projectPointToPolylineT,
 } from './orthogonalRouting';
-import { addVariableToSchema, deriveDatabaseTableData, flattenSchemaVariables, jsonSchemaToProcessSchema } from './schemaSync';
+import { replaceReferences } from './referenceSync';
+import {
+  addVariableToSchema,
+  deriveDatabaseTableData,
+  flattenSchemaVariables,
+  humanizeVariableName,
+  jsonSchemaToProcessSchema,
+} from './schemaSync';
 
 export interface OperatonCompanionData {
   format: 'operaton-modeler-data';
@@ -1724,9 +1732,101 @@ export function importCamundaFiles(
       (v) => v.path
     )
   );
-  const existingSchemaPaths = new Set(
+  const schemaJsonPaths = new Set(
     flattenSchemaVariables(schema, databaseSources).map((v) => v.path)
   );
+  const existingSchemaPaths = new Set(schemaJsonPaths);
+  const pendingVarRenames = new Map<string, string>();
+
+  const isGenericPlaceholderSegment = (seg: string): boolean =>
+    /^(formfield|field|var|variable|param|parameter|input|output|inputdata|col|arg|item)(?:_[a-zA-Z0-9-]+|\d+)?$/i.test(
+      seg.trim()
+    );
+
+  const shouldNormalizeVariableSegment = (seg: string): boolean => {
+    const trimmed = seg.trim();
+    if (!trimmed) return true;
+    if (/\s/.test(trimmed) || /_/.test(trimmed) || /-/.test(trimmed)) return true;
+    if (!/^[a-z][a-zA-Z0-9]*$/.test(trimmed)) return true;
+    if (isGenericPlaceholderSegment(trimmed)) return true;
+    return false;
+  };
+
+  const resolveImportedFriendlyName = (
+    rawKeyOrPath: string,
+    rawLabel?: string | null
+  ): string => {
+    const cleanRaw = rawKeyOrPath.replace(/^\$\{/, '').replace(/\}$/, '').trim();
+    const leaf = cleanRaw.split('.').pop()?.trim() || cleanRaw;
+    const trimmedLabel = (rawLabel || '').trim();
+    if (trimmedLabel && !isGenericPlaceholderSegment(trimmedLabel)) {
+      if (/\s/.test(trimmedLabel)) return trimmedLabel;
+      return humanizeVariableName(trimmedLabel);
+    }
+    return humanizeVariableName(leaf || 'variable');
+  };
+
+  const getSiblingNamesAtPrefix = (prefix: string): string[] => {
+    if (!prefix) return schema.fields.map((f) => f.name);
+    const parts = prefix.split('.').filter(Boolean);
+    let cur = schema.fields;
+    for (const p of parts) {
+      const match = cur.find((f) => f.name === p);
+      if (!match) return [];
+      cur = match.children || [];
+    }
+    return cur.map((f) => f.name);
+  };
+
+  const normalizeProcessVarPath = (
+    rawPath: string,
+    explicitLabel?: string | null
+  ): { path: string; friendly: string } => {
+    const clean = rawPath.replace(/^\$\{/, '').replace(/\}$/, '').trim();
+    const fallbackFriendly = resolveImportedFriendlyName(clean, explicitLabel);
+    if (!clean) return { path: '', friendly: fallbackFriendly };
+
+    if (schemaJsonPaths.has(clean) || dbExposedPaths.has(clean)) {
+      return { path: clean, friendly: fallbackFriendly };
+    }
+    const alreadyRemapped = pendingVarRenames.get(clean);
+    if (alreadyRemapped) {
+      return {
+        path: alreadyRemapped,
+        friendly: resolveImportedFriendlyName(alreadyRemapped, explicitLabel),
+      };
+    }
+
+    const parts = clean.split('.').map((p) => p.trim()).filter(Boolean);
+    if (parts.length === 0) return { path: '', friendly: fallbackFriendly };
+
+    const normalizedParts: string[] = [];
+    let prefixAcc = '';
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      const isLast = i === parts.length - 1;
+      const segFriendly = isLast
+        ? resolveImportedFriendlyName(seg, explicitLabel)
+        : humanizeVariableName(seg);
+      let nextSeg = seg;
+      if (shouldNormalizeVariableSegment(seg)) {
+        const siblings = getSiblingNamesAtPrefix(prefixAcc);
+        const generated = generateMeaningfulId(segFriendly || seg, siblings, 'variable');
+        if (generated) nextSeg = generated;
+      }
+      normalizedParts.push(nextSeg);
+      prefixAcc = prefixAcc ? `${prefixAcc}.${nextSeg}` : nextSeg;
+    }
+
+    const nextPath = normalizedParts.join('.');
+    if (nextPath && nextPath !== clean && !pendingVarRenames.has(clean)) {
+      pendingVarRenames.set(clean, nextPath);
+    }
+    return {
+      path: nextPath || clean,
+      friendly: fallbackFriendly,
+    };
+  };
 
   const setFriendlyNameIfBlank = (
     fields: SchemaField[],
@@ -1755,11 +1855,12 @@ export function importCamundaFiles(
     type: SchemaFieldType,
     sourceKind: 'process' | 'database' | 'dmnOutput',
     sourceRef?: string,
-    friendlyName?: string
+    friendlyName?: string,
+    generatedOutput?: boolean
   ) => {
     const clean = path.replace(/^\$\{/, '').replace(/\}$/, '').trim();
     if (!clean || /\s/.test(clean) || /[()+\-*/><=!]/.test(clean)) return;
-    const trimmedFriendly = friendlyName?.trim();
+    const trimmedFriendly = resolveImportedFriendlyName(clean, friendlyName);
     if (dbExposedPaths.has(clean)) return;
     if (existingSchemaPaths.has(clean)) {
       if (trimmedFriendly) {
@@ -1768,6 +1869,19 @@ export function importCamundaFiles(
           clean.split('.').map((p) => p.trim()).filter(Boolean),
           trimmedFriendly
         );
+      }
+      if (generatedOutput) {
+        const rootName = clean.split('.')[0]?.trim();
+        if (rootName) {
+          schema = {
+            ...schema,
+            fields: schema.fields.map((f) =>
+              f.name === rootName && !f.generatedOutput
+                ? { ...f, generatedOutput: true }
+                : f
+            ),
+          };
+        }
       }
       return;
     }
@@ -1778,6 +1892,7 @@ export function importCamundaFiles(
       sourceRef,
       required: true,
       inferred: true,
+      generatedOutput,
     });
     existingSchemaPaths.add(clean);
     inferredVariablesCount++;
@@ -1961,19 +2076,25 @@ export function importCamundaFiles(
           varPaths.push(prop.getAttribute('value')!);
         }
       }
+      const inpFriendly = resolveImportedFriendlyName(key, inpEl.getAttribute('name'));
       if (varPaths.length === 0) {
-        const camel = name
-          .replace(/[^a-zA-Z0-9]+(.)/g, (_, c) => c.toUpperCase())
-          .replace(/^[A-Z]/, (c) => c.toLowerCase());
-        if (camel) {
-          varPaths.push(camel);
-          ensureVar(
-            camel,
-            'string',
-            'process',
-            undefined,
-            name && name !== key && name !== camel ? name : undefined
-          );
+        const generatedId = generateMeaningfulId(
+          inpFriendly,
+          Array.from(existingSchemaPaths),
+          'variable'
+        );
+        if (generatedId) {
+          varPaths.push(generatedId);
+          ensureVar(generatedId, 'string', 'process', undefined, inpFriendly);
+        }
+      } else {
+        for (let vi = 0; vi < varPaths.length; vi++) {
+          const vp = varPaths[vi];
+          const norm = normalizeProcessVarPath(vp, vp.includes('.') ? undefined : inpFriendly);
+          if (norm.path) {
+            varPaths[vi] = norm.path;
+            ensureVar(norm.path, 'string', 'process', undefined, norm.friendly);
+          }
         }
       }
       const inpMeta = companionData?.dmnMetadata?.inputData?.find((i) => i.key === key);
@@ -2156,17 +2277,23 @@ export function importCamundaFiles(
         const exprText = rawExprText ? normalizeBooleanKeywords(rawExprText) : '';
 
         const inputs: DmnInputColumn[] = (decMeta?.inputs || []).map((im, idx) => {
-          const schemaPath = im.schemaPath;
-          const kind = im.sourceKind || (dbExposedPaths.has(schemaPath) ? 'database' : 'process');
+          const kind = im.sourceKind || (dbExposedPaths.has(im.schemaPath) ? 'database' : 'process');
           const tRef = sanitizeCamundaTypeRef(im.typeRef);
-          ensureVar(schemaPath, mapCamundaTypeRefToSchema(tRef), kind);
+          const resolved =
+            kind === 'process'
+              ? normalizeProcessVarPath(im.schemaPath, im.label)
+              : {
+                  path: im.schemaPath,
+                  friendly: resolveImportedFriendlyName(im.schemaPath, im.label),
+                };
+          ensureVar(resolved.path, mapCamundaTypeRefToSchema(tRef), kind, undefined, resolved.friendly);
           return {
             id: im.id || `in_${idx + 1}`,
-            label: im.label || schemaPath.split('.').pop() || schemaPath,
-            schemaPath,
+            label: resolved.friendly,
+            schemaPath: resolved.path,
             typeRef: tRef,
             sourceKind: kind,
-            inputVariable: im.inputVariable || schemaPath.split('.').pop() || schemaPath,
+            inputVariable: im.inputVariable || resolved.path.split('.').pop() || resolved.path,
           };
         });
 
@@ -2174,10 +2301,10 @@ export function importCamundaFiles(
           decMeta?.outputs && decMeta.outputs.length > 0
             ? decMeta.outputs.map((om, idx) => {
                 const tRef = sanitizeCamundaTypeRef(om.typeRef);
-                ensureVar(om.schemaPath, mapCamundaTypeRefToSchema(tRef), 'dmnOutput', decId);
+                ensureVar(om.schemaPath, mapCamundaTypeRefToSchema(tRef), 'dmnOutput', decId, om.label, true);
                 return {
                   id: om.id || `out_${idx + 1}`,
-                  label: om.label || om.name,
+                  label: om.label || humanizeVariableName(om.name),
                   name: om.name,
                   schemaPath: om.schemaPath,
                   typeRef: tRef,
@@ -2186,13 +2313,22 @@ export function importCamundaFiles(
               })
             : [
                 (() => {
-                  const name = varEl?.getAttribute('name') || 'result';
+                  const sanitizedDecKey =
+                    decKey.replace(/[^a-zA-Z0-9_]/g, '_') || 'expressionResult';
+                  const name =
+                    varEl?.getAttribute('name') ||
+                    (litEl ? sanitizedDecKey : 'result');
                   const tRef = sanitizeCamundaTypeRef(varEl?.getAttribute('typeRef'));
-                  const schemaPath = `${decKey}Output.${name}`;
-                  ensureVar(schemaPath, mapCamundaTypeRefToSchema(tRef), 'dmnOutput', decId);
+                  const schemaPath = litEl
+                    ? sanitizedDecKey
+                    : `${sanitizedDecKey}.${name}`;
+                  const outFriendly = litEl
+                    ? decName
+                    : resolveImportedFriendlyName(name, decName);
+                  ensureVar(schemaPath, mapCamundaTypeRefToSchema(tRef), 'dmnOutput', decId, outFriendly, true);
                   return {
                     id: 'out_1',
-                    label: name,
+                    label: outFriendly,
                     name,
                     schemaPath,
                     typeRef: tRef,
@@ -2265,21 +2401,32 @@ export function importCamundaFiles(
             inputVariable: inputVariable || colId,
           });
         } else {
-          const schemaPath = exprText.replace(/\s+/g, '');
+          const rawSchemaPath = exprText.replace(/\s+/g, '');
           const inferredKind =
             inpMeta?.sourceKind ||
-            (dbExposedPaths.has(schemaPath) ? 'database' : 'process');
+            (dbExposedPaths.has(rawSchemaPath) ? 'database' : 'process');
 
+          const explicitInputLabel = label && label !== colId ? label : undefined;
+          const resolved =
+            inferredKind === 'process'
+              ? normalizeProcessVarPath(rawSchemaPath, explicitInputLabel)
+              : {
+                  path: rawSchemaPath,
+                  friendly: resolveImportedFriendlyName(rawSchemaPath, explicitInputLabel),
+                };
+          const schemaPath = resolved.path || rawSchemaPath;
           const leafSeg = schemaPath.split('.').pop() || schemaPath;
-          const inferredFriendly =
-            label && label !== colId && label !== schemaPath && label !== leafSeg
-              ? label
-              : undefined;
-          ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), inferredKind, undefined, inferredFriendly);
+          ensureVar(
+            schemaPath,
+            mapCamundaTypeRefToSchema(typeRef),
+            inferredKind,
+            undefined,
+            resolved.friendly
+          );
 
           inputs.push({
             id: colId,
-            label,
+            label: resolved.friendly || label,
             inputMode: 'variable',
             schemaPath,
             typeRef,
@@ -2299,14 +2446,16 @@ export function importCamundaFiles(
           (om) => om.id === colId || om.name === name
         );
         const schemaPath = outMeta?.schemaPath || `${decKey}.${name}`;
-        const outFriendly =
-          label && label !== colId && label !== name ? label : undefined;
+        const outFriendly = resolveImportedFriendlyName(
+          name,
+          label && label !== colId ? label : undefined
+        );
 
-        ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), 'dmnOutput', decId, outFriendly);
+        ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), 'dmnOutput', decId, outFriendly, true);
 
         outputs.push({
           id: colId,
-          label,
+          label: outFriendly || label,
           name,
           schemaPath,
           typeRef,
@@ -2824,26 +2973,30 @@ export function importCamundaFiles(
                 rawExpr.startsWith('${') || rawExpr.startsWith('#{')
                   ? normalizeBooleanKeywords(rawExpr)
                   : rawExpr;
-              const path = expr.replace(/^\$\{/, '').replace(/\}$/, '').trim() || localName;
-              ensureVar(path, 'string', 'process');
+              const rawPath = expr.replace(/^\$\{/, '').replace(/\}$/, '').trim() || localName;
+              const resolved = normalizeProcessVarPath(rawPath);
+              const finalPath = resolved.path || rawPath;
+              ensureVar(finalPath, 'string', 'process', undefined, resolved.friendly);
               inputMappings.push({
                 id: `mp_${Math.random().toString(36).slice(2, 8)}`,
                 localName,
-                schemaPath: path,
-                expression: expr || `\${${path}}`,
+                schemaPath: finalPath,
+                expression: expr || `\${${finalPath}}`,
                 direction: 'input',
               });
             }
 
             for (const outParam of getElementsByLocalName(ext, 'outputParameter')) {
-              const targetPath = outParam.getAttribute('name') || 'output';
+              const rawTargetPath = outParam.getAttribute('name') || 'output';
               const rawExpr = (outParam.textContent || '').trim();
               const expr =
                 rawExpr.startsWith('${') || rawExpr.startsWith('#{')
                   ? normalizeBooleanKeywords(rawExpr)
                   : rawExpr;
-              const localName = expr.replace(/^\$\{/, '').replace(/\}$/, '').trim() || targetPath;
-              ensureVar(targetPath, 'string', 'process');
+              const localName = expr.replace(/^\$\{/, '').replace(/\}$/, '').trim() || rawTargetPath;
+              const resolved = normalizeProcessVarPath(rawTargetPath);
+              const targetPath = resolved.path || rawTargetPath;
+              ensureVar(targetPath, 'string', 'process', undefined, resolved.friendly);
               outputMappings.push({
                 id: `mp_${Math.random().toString(36).slice(2, 8)}`,
                 localName,
@@ -2854,20 +3007,35 @@ export function importCamundaFiles(
             }
 
             for (const ff of getElementsByLocalName(ext, 'formField')) {
-              const ffId = ff.getAttribute('id') || 'field';
-              const ffLabel = ff.getAttribute('label') || ffId;
+              const rawFfId = ff.getAttribute('id')?.trim() || '';
+              const rawFfLabel = ff.getAttribute('label')?.trim() || '';
               const ffType = sanitizeCamundaTypeRef(ff.getAttribute('type'));
+              const ffFriendly = resolveImportedFriendlyName(
+                rawFfId || rawFfLabel || 'field',
+                rawFfLabel || undefined
+              );
+              const resolved = rawFfId
+                ? normalizeProcessVarPath(rawFfId, ffFriendly)
+                : {
+                    path: generateMeaningfulId(
+                      ffFriendly,
+                      Array.from(existingSchemaPaths),
+                      'variable'
+                    ),
+                    friendly: ffFriendly,
+                  };
+              const ffSchemaPath = resolved.path || 'field';
               ensureVar(
-                ffId,
+                ffSchemaPath,
                 mapCamundaTypeRefToSchema(ffType),
                 'process',
                 undefined,
-                ffLabel && ffLabel !== ffId ? ffLabel : undefined
+                resolved.friendly
               );
               formFields.push({
                 id: `ff_${Math.random().toString(36).slice(2, 8)}`,
-                schemaPath: ffId,
-                label: ffLabel,
+                schemaPath: ffSchemaPath,
+                label: resolved.friendly,
                 type: ffType,
                 required: true,
               });
@@ -2882,21 +3050,28 @@ export function importCamundaFiles(
               const src = cIn.getAttribute('source') || cIn.getAttribute('sourceExpression') || tgt;
               if (src && tgt !== 'all') {
                 const clean = src.replace(/^\$\{/, '').replace(/\}$/, '').trim();
-                if (clean) ensureVar(clean, 'string', 'process');
+                const resolved = clean
+                  ? normalizeProcessVarPath(clean)
+                  : { path: '', friendly: resolveImportedFriendlyName(tgt) };
+                if (resolved.path) {
+                  ensureVar(resolved.path, 'string', 'process', undefined, resolved.friendly);
+                }
                 inputMappings.push({
                   id: `mp_${Math.random().toString(36).slice(2, 8)}`,
                   localName: tgt,
-                  schemaPath: clean || tgt,
-                  expression: src.includes('${') ? src : `\${${clean || tgt}}`,
+                  schemaPath: resolved.path || clean || tgt,
+                  expression: src.includes('${') ? src : `\${${resolved.path || clean || tgt}}`,
                   direction: 'input',
                 });
               }
             }
             for (const cOut of getElementsByLocalName(ext, 'out')) {
               const src = cOut.getAttribute('source') || cOut.getAttribute('variables') || 'outVar';
-              const tgt = cOut.getAttribute('target') || src;
-              if (tgt && src !== 'all') {
-                ensureVar(tgt, 'string', 'process');
+              const rawTgt = cOut.getAttribute('target') || src;
+              if (rawTgt && src !== 'all') {
+                const resolved = normalizeProcessVarPath(rawTgt);
+                const tgt = resolved.path || rawTgt;
+                ensureVar(tgt, 'string', 'process', undefined, resolved.friendly);
                 outputMappings.push({
                   id: `mp_${Math.random().toString(36).slice(2, 8)}`,
                   localName: src,
@@ -2919,7 +3094,24 @@ export function importCamundaFiles(
           const decisionRef = getCamundaAttr(el, 'decisionRef');
           const resultVariable = getCamundaAttr(el, 'resultVariable');
           const mapDecisionResult = getCamundaAttr(el, 'mapDecisionResult') as CamundaMapDecisionResult | undefined;
-          if (resultVariable) ensureVar(resultVariable, 'string', 'dmnOutput');
+          if (resultVariable) {
+            const linkedDec = decisions.find((d) => d.decisionKey === decisionRef);
+            const alreadyHasDmnOutput = Boolean(
+              linkedDec &&
+                schema.fields.some(
+                  (f) => f.sourceKind === 'dmnOutput' && f.sourceRef === linkedDec.id
+                )
+            );
+            if (!alreadyHasDmnOutput) {
+              ensureVar(
+                resultVariable,
+                'string',
+                'dmnOutput',
+                linkedDec?.id,
+                linkedDec?.name || el.getAttribute('name') || undefined
+              );
+            }
+          }
 
           const docText = getDirectChildElements(el, 'documentation')[0]?.textContent?.trim();
           const isExpressionTask =
@@ -3199,7 +3391,10 @@ export function importCamundaFiles(
           const matches = inner.match(/[a-zA-Z_][a-zA-Z0-9_.]*/g) || [];
           for (const m of matches) {
             if (!['true', 'false', 'and', 'or', 'not', 'eq', 'ne', 'gt', 'ge', 'lt', 'le'].includes(m)) {
-              ensureVar(m, 'string', 'process');
+              const resolved = normalizeProcessVarPath(m);
+              if (resolved.path) {
+                ensureVar(resolved.path, 'string', 'process', undefined, resolved.friendly);
+              }
             }
           }
         }
@@ -3688,14 +3883,34 @@ export function importCamundaFiles(
   const resolvedEngineProfile: EngineTargetProfile =
     companionData?.project?.engineProfile || detectedProfile || 'operaton';
 
-  const project: WorkspaceProject = {
+  const fillMissingFriendlyNames = (fields: SchemaField[]): SchemaField[] =>
+    fields.map((f) => {
+      const linkedDec =
+        f.sourceKind === 'dmnOutput' && f.sourceRef
+          ? decisions.find((d) => d.id === f.sourceRef)
+          : undefined;
+      const filledFriendly =
+        f.friendlyName?.trim() ||
+        (linkedDec && (f.type === 'object' || f.generatedOutput) ? linkedDec.name : '') ||
+        humanizeVariableName(f.name);
+      return {
+        ...f,
+        friendlyName: filledFriendly,
+        ...(f.children ? { children: fillMissingFriendlyNames(f.children) } : {}),
+      };
+    });
+
+  let project: WorkspaceProject = {
     id: `proj_${Date.now()}`,
     name: resolvedProjectName,
     description: resolvedDescription,
     updatedAt: new Date().toISOString(),
     engineProfile: resolvedEngineProfile,
     consistencyRules: mergeConsistencyRules(companionData?.project?.consistencyRules),
-    schema,
+    schema: {
+      ...schema,
+      fields: fillMissingFriendlyNames(schema.fields),
+    },
     databaseSources,
     dmnModel: {
       id: `dmn_${Date.now()}`,
@@ -3720,6 +3935,17 @@ export function importCamundaFiles(
     activeProcessId: processes[0].id,
     activeDecisionId: decisions[0].id,
   };
+
+  if (pendingVarRenames.size > 0) {
+    const sortedRenames = Array.from(pendingVarRenames.entries()).sort(
+      (a, b) => b[0].length - a[0].length
+    );
+    for (const [oldVarPath, newVarPath] of sortedRenames) {
+      if (oldVarPath && newVarPath && oldVarPath !== newVarPath) {
+        project = replaceReferences(project, 'variablePath', oldVarPath, newVarPath);
+      }
+    }
+  }
 
   return {
     project,

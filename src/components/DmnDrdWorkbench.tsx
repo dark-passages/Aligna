@@ -110,6 +110,7 @@ import {
   DmnTableIcon,
   ExpressionBracesIcon,
 } from './TaskIcons';
+import { TaskSelectorDropdown } from './TaskSelectorDropdown';
 import { NewVariableInput, VariablePicker } from './VariablePicker';
 import { DrdAddCommand } from './WorkspaceSidebar';
 
@@ -123,6 +124,7 @@ interface DmnDrdWorkbenchProps {
   databaseSources: DatabaseSource[];
   diagnostics: ValidationDiagnostic[];
   pendingAddCommand?: DrdAddCommand | null;
+  onConsumeAddCommand?: () => void;
   preferredViewRequest?: {
     id: number;
     mode: 'table' | 'drd';
@@ -233,6 +235,22 @@ function updateFieldByPath(
   return walk(fields, 0);
 }
 
+function removeFieldByPath(fields: SchemaField[], path: string): SchemaField[] {
+  const parts = path.split('.').filter(Boolean);
+  if (parts.length === 0) return fields;
+  const walk = (list: SchemaField[], idx: number): SchemaField[] => {
+    if (idx === parts.length - 1) {
+      return list.filter((f) => f.name !== parts[idx]);
+    }
+    return list.map((f) =>
+      f.name === parts[idx]
+        ? { ...f, children: walk(f.children || [], idx + 1) }
+        : f
+    );
+  };
+  return walk(fields, 0);
+}
+
 export function DmnDrdWorkbench({
   dmnModel,
   processes = [],
@@ -243,6 +261,7 @@ export function DmnDrdWorkbench({
   databaseSources,
   diagnostics,
   pendingAddCommand = null,
+  onConsumeAddCommand,
   preferredViewRequest = null,
   onChangeDmnModel,
   onChangeDmnAndSchema,
@@ -954,6 +973,14 @@ export function DmnDrdWorkbench({
       const schemaField = col.schemaPath
         ? findFieldInSchema(schema.fields, col.schemaPath)
         : undefined;
+      const defaultKey = col.inputVariable || col.schemaPath || '';
+      const resolvedFriendlyName = schemaField
+        ? schemaField.friendlyName || ''
+        : vMeta?.sourceKind === 'database'
+        ? vMeta.friendlyName || ''
+        : col.label && col.label !== defaultKey
+        ? col.label
+        : '';
       setEditingParam({
         role: 'input',
         decisionId: activeDecision.id,
@@ -961,7 +988,7 @@ export function DmnDrdWorkbench({
         oldPath: col.schemaPath,
         isDbReadonlyPath: vMeta?.sourceKind === 'database' && !schemaField,
         draft: {
-          friendlyName: vMeta?.friendlyName || '',
+          friendlyName: resolvedFriendlyName,
           path: col.schemaPath || col.inputVariable || `input${activeDecision.inputs.length}`,
           type:
             schemaField?.type ||
@@ -982,6 +1009,14 @@ export function DmnDrdWorkbench({
       const schemaField = col.schemaPath
         ? findFieldInSchema(schema.fields, col.schemaPath)
         : undefined;
+      const defaultKey = col.name || col.schemaPath || '';
+      const resolvedFriendlyName = schemaField
+        ? schemaField.friendlyName || ''
+        : vMeta?.sourceKind === 'database'
+        ? vMeta.friendlyName || ''
+        : col.label && col.label !== defaultKey && col.label !== 'Result'
+        ? col.label
+        : '';
       setEditingParam({
         role: 'output',
         decisionId: activeDecision.id,
@@ -989,7 +1024,7 @@ export function DmnDrdWorkbench({
         oldPath: col.schemaPath,
         isDbReadonlyPath: false,
         draft: {
-          friendlyName: vMeta?.friendlyName || '',
+          friendlyName: resolvedFriendlyName,
           path: col.schemaPath || col.name || `output${activeDecision.outputs.length}`,
           type:
             schemaField?.type ||
@@ -1021,8 +1056,13 @@ export function DmnDrdWorkbench({
     const leaf = nextPath.split('.').pop() || nextPath;
     const camundaType = toCamundaTypeRef(draft.type);
 
+    const existingOldField = oldPath ? findFieldInSchema(schema.fields, oldPath) : undefined;
+    const existingNextField = nextPath ? findFieldInSchema(schema.fields, nextPath) : undefined;
+    const oldParent = oldPath.includes('.') ? oldPath.slice(0, oldPath.lastIndexOf('.')) : '';
+    const nextParent = nextPath.includes('.') ? nextPath.slice(0, nextPath.lastIndexOf('.')) : '';
+
     let nextSchema = schema;
-    if (oldPath && findFieldInSchema(schema.fields, oldPath)) {
+    if (existingOldField && (oldPath === nextPath || (oldParent === nextParent && !existingNextField))) {
       nextSchema = {
         ...schema,
         fields: updateFieldByPath(schema.fields, oldPath, (f) => ({
@@ -1038,16 +1078,46 @@ export function DmnDrdWorkbench({
         })),
       };
     } else if (!editingParam.isDbReadonlyPath) {
-      nextSchema = addVariableToSchema(schema, nextPath, {
-        friendlyName: draft.friendlyName,
-        type: draft.type,
-        sourceKind: editingParam.role === 'output' ? 'dmnOutput' : 'process',
-        sourceRef: editingParam.role === 'output' ? dec.id : undefined,
-        enumValues: draft.type === 'enum' ? draft.enumValues : undefined,
-        defaultValue: draft.defaultValue || undefined,
-        required: draft.required,
-        description: draft.description || undefined,
-      });
+      let baseSchema = schema;
+      if (
+        existingOldField &&
+        oldPath &&
+        oldPath !== nextPath &&
+        existingOldField.sourceKind === 'dmnOutput' &&
+        existingOldField.sourceRef === dec.id &&
+        !existingOldField.generatedOutput
+      ) {
+        baseSchema = {
+          ...schema,
+          fields: removeFieldByPath(schema.fields, oldPath),
+        };
+      }
+      if (existingNextField) {
+        nextSchema = {
+          ...baseSchema,
+          fields: updateFieldByPath(baseSchema.fields, nextPath, (f) => ({
+            ...f,
+            friendlyName: draft.friendlyName,
+            type: draft.type,
+            enumValues: draft.type === 'enum' ? draft.enumValues : undefined,
+            defaultValue: draft.defaultValue || undefined,
+            required: draft.required,
+            description: draft.description || undefined,
+            inferred: false,
+          })),
+        };
+      } else {
+        nextSchema = addVariableToSchema(baseSchema, nextPath, {
+          friendlyName: draft.friendlyName,
+          type: draft.type,
+          sourceKind: editingParam.role === 'output' ? 'dmnOutput' : 'process',
+          sourceRef: editingParam.role === 'output' ? dec.id : undefined,
+          enumValues: draft.type === 'enum' ? draft.enumValues : undefined,
+          defaultValue: draft.defaultValue || undefined,
+          required: draft.required,
+          description: draft.description || undefined,
+        });
+      }
     }
 
     let updatedDec: DmnDecisionTable;
@@ -1058,7 +1128,7 @@ export function DmnDrdWorkbench({
           inp.id === editingParam.colId
             ? {
                 ...inp,
-                label: draft.friendlyName.trim() || inp.label || leaf,
+                label: draft.friendlyName.trim() || leaf,
                 schemaPath: nextPath,
                 inputVariable: leaf,
                 typeRef: camundaType,
@@ -1086,7 +1156,7 @@ export function DmnDrdWorkbench({
           out.id === editingParam.colId
             ? {
                 ...out,
-                label: draft.friendlyName.trim() || out.label || leaf,
+                label: draft.friendlyName.trim() || leaf,
                 name: leaf,
                 schemaPath: nextPath,
                 typeRef: camundaType,
@@ -1094,6 +1164,8 @@ export function DmnDrdWorkbench({
               }
             : out
         ),
+        resultVariable:
+          dec.outputs.length <= 1 ? nextPath : dec.resultVariable,
         rules:
           camundaType === 'boolean'
             ? dec.rules.map((r) => ({
@@ -1108,9 +1180,6 @@ export function DmnDrdWorkbench({
               }))
             : dec.rules,
       };
-      const synced = syncDecisionOutputObject(nextSchema, updatedDec);
-      nextSchema = synced.schema;
-      updatedDec = synced.decision;
     }
 
     let nextDmn: DmnModel = {
@@ -1134,7 +1203,7 @@ export function DmnDrdWorkbench({
     onChangeDmnAndSchema(nextDmn, nextSchema);
     setEditingParam(null);
 
-    if (nextPath && draft.friendlyName.trim() && onSyncVariableFriendlyName) {
+    if (nextPath && onSyncVariableFriendlyName) {
       onSyncVariableFriendlyName(nextPath, draft.friendlyName.trim());
     }
 
@@ -1323,6 +1392,7 @@ export function DmnDrdWorkbench({
       return;
     }
     lastHandledCommandIdRef.current = pendingAddCommand.id;
+    onConsumeAddCommand?.();
     setViewMode('drd');
     if (pendingAddCommand.kind === 'decisionTable' || pendingAddCommand.kind === 'literalExpression') {
       addDecisionOrExpressionOnDrd(pendingAddCommand.kind);
@@ -2844,21 +2914,11 @@ export function DmnDrdWorkbench({
 
           {viewMode === 'table' && activeDecision && (
             <div className="flex items-center gap-2 flex-wrap">
-              <select
-                value={activeDecision.id}
-                onChange={(e) => onSelectDecision(e.target.value)}
-                className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 rounded-md bg-white text-slate-900"
-              >
-                {sortByAlpha(
-                  dmnModel.decisions,
-                  (d) => `${d.name || d.decisionKey} ${d.decisionKey}`
-                ).map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.decisionKind === 'literalExpression' ? '{} ' : ''}
-                    {d.name} ({d.decisionKey})
-                  </option>
-                ))}
-              </select>
+              <TaskSelectorDropdown
+                decisions={dmnModel.decisions}
+                activeDecisionId={activeDecision.id}
+                onSelect={onSelectDecision}
+              />
 
               {!isActiveExpression && (
                 <>
@@ -3176,19 +3236,6 @@ export function DmnDrdWorkbench({
                   </button>
                 </div>
               </div>
-              <div className="w-56">
-                <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                  Output Variable (FEEL Result)
-                </label>
-                <div
-                  title="Configured in Output Parameters below (used as process variable when invoked from BPMN)"
-                  className="w-full px-2.5 py-1.5 text-xs font-mono text-emerald-800 bg-emerald-50/70 border border-emerald-200 rounded-md truncate"
-                >
-                  {activeDecision.outputs[0]?.schemaPath ||
-                    activeDecision.outputs[0]?.name ||
-                    '(unbound)'}
-                </div>
-              </div>
             </div>
 
             {decisionDrawingRefs.length > 0 && (
@@ -3478,7 +3525,10 @@ export function DmnDrdWorkbench({
                   </div>
                   <div className="p-3 space-y-2.5">
                     {activeDecision.outputs.map((col) => {
-                      const token = col.schemaPath || col.name;
+                      const token =
+                        (col.name || col.schemaPath || '').split('.').pop() ||
+                        col.name ||
+                        'result';
                       return (
                         <div
                           key={col.id}
@@ -3532,15 +3582,44 @@ export function DmnDrdWorkbench({
                               </button>
                             </div>
                           </div>
-                          <div className="flex items-center justify-between text-[11px] text-slate-600 px-1">
-                            <span className="font-medium truncate">
-                              {col.label || col.name}
-                            </span>
-                            <span className="font-mono text-slate-400">
-                              {col.typeRef}
-                              {col.allowedValues ? ` (${col.allowedValues.length})` : ''}
-                            </span>
-                          </div>
+                          <VariablePicker
+                            value={col.schemaPath}
+                            variables={schemaVariables}
+                            databaseSources={databaseSources}
+                            decisions={dmnModel.decisions}
+                            suggestedItems={decisionSuggestions.outputItems}
+                            suggestedGroupTitle="Expected Downstream & Condition Outputs"
+                            allowCreateDmnOutput
+                            onSelect={(path, v) => handleBindOutputColumn(col.id, path, v)}
+                            onCreateVariable={(newVar) => {
+                              onCreateVariable({
+                                ...newVar,
+                                sourceKind: 'dmnOutput',
+                                sourceRef: activeDecision.id,
+                              });
+                              handleBindOutputColumn(col.id, newVar.path, {
+                                path: newVar.path,
+                                friendlyName: newVar.friendlyName,
+                                field: {
+                                  id: 'tmp',
+                                  name: newVar.path.split('.').pop() || newVar.path,
+                                  friendlyName: newVar.friendlyName,
+                                  type: newVar.type,
+                                  sourceKind: 'dmnOutput',
+                                  sourceRef: activeDecision.id,
+                                  required: false,
+                                  enumValues: newVar.enumValues,
+                                },
+                                type: newVar.type,
+                                camundaType: toCamundaTypeRef(newVar.type),
+                                sourceKind: 'dmnOutput',
+                                sourceLabel: `DMN · ${activeDecision.name}`,
+                                enumValues: newVar.enumValues,
+                                required: false,
+                              });
+                            }}
+                            compact
+                          />
                         </div>
                       );
                     })}
@@ -6777,11 +6856,29 @@ export function DmnDrdWorkbench({
                       value={activeDecision.decisionKind || 'decisionTable'}
                       onChange={(e) => {
                         const nextKind = e.target.value as DmnDecisionKind;
-                        updateDecision(activeDecision.id, (d) => ({
-                          ...d,
+                        const updated = ensureDecisionMinimumStructure({
+                          ...activeDecision,
                           decisionKind: nextKind,
-                          expressionLanguage: nextKind === 'literalExpression' ? 'feel' : d.expressionLanguage,
-                        }));
+                          expressionLanguage:
+                            nextKind === 'literalExpression' ? 'feel' : activeDecision.expressionLanguage,
+                          mapDecisionResult:
+                            nextKind === 'literalExpression'
+                              ? 'singleEntry'
+                              : activeDecision.outputs.length <= 1
+                              ? 'singleEntry'
+                              : 'singleResult',
+                        });
+                        const { schema: nextSchema, decision: synced } =
+                          syncDecisionOutputObject(schema, updated);
+                        onChangeDmnAndSchema(
+                          {
+                            ...dmnModel,
+                            decisions: dmnModel.decisions.map((d) =>
+                              d.id === activeDecision.id ? synced : d
+                            ),
+                          },
+                          nextSchema
+                        );
                       }}
                       className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
                     >

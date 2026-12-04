@@ -1,4 +1,5 @@
 import { SchemaField, WorkspaceProject } from '../types/model';
+import { isGeneratedOutputObject, toLinkedOutputIdentifier } from './schemaSync';
 
 export type ReferenceTargetKind =
   | 'variablePath'
@@ -177,6 +178,23 @@ export function findReferences(
         }
       }
     }
+    const targetDec = project.dmnModel.decisions.find(
+      (d) => d.decisionKey === clean || d.id === clean
+    );
+    const linkedOutputField = targetDec
+      ? project.schema.fields.find(
+          (f) =>
+            f.sourceKind === 'dmnOutput' &&
+            f.sourceRef === targetDec.id &&
+            isGeneratedOutputObject(f)
+        )
+      : undefined;
+    if (linkedOutputField) {
+      const varRefs = findReferences(project, 'variablePath', linkedOutputField.name).filter(
+        (m) => m.id !== `dmn_out_${targetDec?.id}`
+      );
+      matches.push(...varRefs);
+    }
   }
 
   if (kind === 'processKey') {
@@ -352,7 +370,28 @@ export function replaceReferences(
   }
 
   if (kind === 'decisionKey') {
-    return {
+    const renamedDec = project.dmnModel.decisions.find(
+      (d) => d.decisionKey === cleanNew || d.decisionKey === cleanOld
+    );
+    const linkedOutputField = renamedDec
+      ? project.schema.fields.find(
+          (f) =>
+            f.sourceKind === 'dmnOutput' &&
+            f.sourceRef === renamedDec.id &&
+            isGeneratedOutputObject(f)
+        )
+      : undefined;
+    const sanitizedNewKey = linkedOutputField
+      ? toLinkedOutputIdentifier(
+          cleanNew,
+          project.schema.fields
+            .filter((f) => f.id !== linkedOutputField.id)
+            .map((f) => f.name),
+          linkedOutputField.name
+        )
+      : cleanNew.replace(/[^a-zA-Z0-9_]/g, '_');
+
+    let nextProject: WorkspaceProject = {
       ...project,
       processes: project.processes.map((proc) => ({
         ...proc,
@@ -367,6 +406,26 @@ export function replaceReferences(
         ),
       })),
     };
+
+    if (
+      linkedOutputField &&
+      sanitizedNewKey &&
+      linkedOutputField.name !== sanitizedNewKey
+    ) {
+      const oldVarName = linkedOutputField.name;
+      nextProject = {
+        ...nextProject,
+        schema: {
+          ...nextProject.schema,
+          fields: nextProject.schema.fields.map((f) =>
+            f.id === linkedOutputField.id ? { ...f, name: sanitizedNewKey } : f
+          ),
+        },
+      };
+      nextProject = replaceReferences(nextProject, 'variablePath', oldVarName, sanitizedNewKey);
+    }
+
+    return nextProject;
   }
 
   if (kind === 'processKey') {
@@ -406,9 +465,6 @@ export function syncLinkedDecisionName(
     (d) => d.id === decisionIdOrKey || d.decisionKey === decisionIdOrKey
   );
   if (!target) return project;
-  const oldName = target.name;
-  const expectedOldOutFriendly = oldName ? `${oldName} Output` : '';
-  const expectedNewOutFriendly = newName ? `${newName} Output` : '';
 
   return {
     ...project,
@@ -432,9 +488,8 @@ export function syncLinkedDecisionName(
       fields: project.schema.fields.map((f) =>
         f.sourceKind === 'dmnOutput' &&
         f.sourceRef === target.id &&
-        f.type === 'object' &&
-        (!f.friendlyName || f.friendlyName === expectedOldOutFriendly)
-          ? { ...f, friendlyName: expectedNewOutFriendly }
+        (f.type === 'object' || f.generatedOutput)
+          ? { ...f, friendlyName: newName }
           : f
       ),
     },
@@ -493,13 +548,19 @@ export function syncLinkedVariableFriendlyName(
       decisions: project.dmnModel.decisions.map((dec) => ({
         ...dec,
         inputs: dec.inputs.map((inp) =>
-          inp.inputMode !== 'expression' && inp.schemaPath === cleanPath && nextLabel
-            ? { ...inp, label: nextLabel }
+          inp.inputMode !== 'expression' && inp.schemaPath === cleanPath
+            ? {
+                ...inp,
+                label: nextLabel || inp.inputVariable || inp.schemaPath.split('.').pop() || inp.schemaPath,
+              }
             : inp
         ),
         outputs: dec.outputs.map((out) =>
-          out.schemaPath === cleanPath && nextLabel
-            ? { ...out, label: nextLabel }
+          out.schemaPath === cleanPath
+            ? {
+                ...out,
+                label: nextLabel || out.name || out.schemaPath.split('.').pop() || out.schemaPath,
+              }
             : out
         ),
       })),
