@@ -284,8 +284,23 @@ function emitTaskListenerLines(
 
 export function exportBpmnXml(
   process: BpmnProcess,
-  engineProfile: EngineTargetProfile = 'operaton'
+  engineProfile: EngineTargetProfile = 'operaton',
+  dmnModel?: DmnModel,
+  allProcesses?: BpmnProcess[]
 ): string {
+  const decisionByRef = new Map<string, DmnDecisionTable>();
+  if (dmnModel) {
+    for (const d of dmnModel.decisions) {
+      if (d.decisionKey) decisionByRef.set(d.decisionKey, d);
+      decisionByRef.set(d.id, d);
+    }
+  }
+  const processByKey = new Map<string, BpmnProcess>();
+  if (allProcesses) {
+    for (const p of allProcesses) {
+      if (p.processKey) processByKey.set(p.processKey, p);
+    }
+  }
   const extPrefix = engineProfile === 'operaton' ? 'operaton' : 'camunda';
   const extNamespace =
     engineProfile === 'operaton'
@@ -421,9 +436,16 @@ export function exportBpmnXml(
     const outgoing = process.edges.filter((e) => e.sourceId === node.id);
     const tag = node.type === 'expressionTask' ? 'bpmn:businessRuleTask' : `bpmn:${node.type}`;
 
+    const liveNodeName =
+      (node.type === 'businessRuleTask' || node.type === 'expressionTask') &&
+      node.decisionRef
+        ? decisionByRef.get(node.decisionRef)?.name || node.name
+        : node.type === 'callActivity' && node.calledElement
+        ? processByKey.get(node.calledElement)?.name || node.name
+        : node.name;
     const attrs: string[] = [
       `id="${escapeXml(node.elementId)}"`,
-      `name="${escapeXml(node.name)}"`,
+      `name="${escapeXml(liveNodeName)}"`,
     ];
 
     if (engineProfile !== 'camunda8') {
@@ -1085,8 +1107,21 @@ export function exportBpmnXml(
 
 export function exportDmnXml(
   dmnModel: DmnModel,
-  engineProfile: EngineTargetProfile = 'operaton'
+  engineProfile: EngineTargetProfile = 'operaton',
+  schema?: ProcessSchema,
+  databaseSources?: DatabaseSource[]
 ): string {
+  const dbById = new Map((databaseSources || []).map((db) => [db.id, db]));
+  const decisionNamesById = Object.fromEntries(
+    dmnModel.decisions.map((d) => [d.id, d.name])
+  );
+  const varByPath = new Map(
+    schema
+      ? flattenSchemaVariables(schema, databaseSources || [], decisionNamesById).map(
+          (v) => [v.path, v] as const
+        )
+      : []
+  );
   const extPrefix = engineProfile === 'operaton' ? 'operaton' : 'camunda';
   const extNs =
     engineProfile === 'operaton'
@@ -1166,7 +1201,11 @@ export function exportDmnXml(
   }
 
   for (const ks of dmnModel.knowledgeSources) {
-    lines.push(`  <knowledgeSource id="${escapeXml(ks.key)}" name="${escapeXml(ks.name)}">`);
+    const ksName =
+      ks.sourceType === 'database' && ks.databaseSourceId
+        ? dbById.get(ks.databaseSourceId)?.name || ks.name
+        : ks.name;
+    lines.push(`  <knowledgeSource id="${escapeXml(ks.key)}" name="${escapeXml(ksName)}">`);
     if (ks.description) {
       lines.push(`    <description>${escapeXml(ks.description)}</description>`);
     }
@@ -1230,10 +1269,12 @@ export function exportDmnXml(
     emitRequirementsForTarget(dec.id);
 
     if (dec.decisionKind === 'literalExpression') {
-      const varAttrs =
-        dec.outputs[0]?.name
-          ? ` name="${escapeXml(dec.outputs[0].name)}" typeRef="${escapeXml(dec.outputs[0].typeRef || 'string')}"`
-          : '';
+      const out0 = dec.outputs[0];
+      const out0Var = out0?.schemaPath ? varByPath.get(out0.schemaPath) : undefined;
+      const out0Type = out0Var?.camundaType || out0?.typeRef || 'string';
+      const varAttrs = out0?.name
+        ? ` name="${escapeXml(out0.name)}" typeRef="${escapeXml(out0Type)}"`
+        : '';
       lines.push(`    <variable id="Var_${escapeXml(dec.decisionKey)}"${varAttrs} />`);
       lines.push(`    <literalExpression id="LiteralExpression_${escapeXml(dec.decisionKey)}" expressionLanguage="${escapeXml(dec.expressionLanguage || 'feel')}">`);
       lines.push(`      <text>${escapeXml(dec.expressionText || '')}</text>`);
@@ -1253,6 +1294,12 @@ export function exportDmnXml(
         col.inputMode === 'expression'
           ? col.inputExpression || ''
           : col.schemaPath;
+      const boundVar =
+        col.inputMode !== 'expression' && col.schemaPath
+          ? varByPath.get(col.schemaPath)
+          : undefined;
+      const resolvedLabel = boundVar?.friendlyName?.trim() || col.label;
+      const resolvedTypeRef = boundVar?.camundaType || col.typeRef;
       const inputVarName =
         col.inputVariable ||
         (col.inputMode === 'expression' ? col.id : col.schemaPath);
@@ -1260,16 +1307,19 @@ export function exportDmnXml(
         engineProfile !== 'camunda8'
           ? ` ${extPrefix}:inputVariable="${escapeXml(inputVarName)}"`
           : '';
-      lines.push(`      <input id="${escapeXml(col.id)}" label="${escapeXml(col.label)}"${inputVarAttr}>`);
-      lines.push(`        <inputExpression id="InputExpr_${escapeXml(col.id)}" typeRef="${escapeXml(col.typeRef)}">`);
+      lines.push(`      <input id="${escapeXml(col.id)}" label="${escapeXml(resolvedLabel)}"${inputVarAttr}>`);
+      lines.push(`        <inputExpression id="InputExpr_${escapeXml(col.id)}" typeRef="${escapeXml(resolvedTypeRef)}">`);
       lines.push(`          <text>${escapeXml(exprText)}</text>`);
       lines.push('        </inputExpression>');
       lines.push('      </input>');
     }
 
     for (const col of dec.outputs) {
+      const boundVar = col.schemaPath ? varByPath.get(col.schemaPath) : undefined;
+      const resolvedLabel = boundVar?.friendlyName?.trim() || col.label;
+      const resolvedTypeRef = boundVar?.camundaType || col.typeRef;
       lines.push(
-        `      <output id="${escapeXml(col.id)}" label="${escapeXml(col.label)}" name="${escapeXml(col.name)}" typeRef="${escapeXml(col.typeRef)}" />`
+        `      <output id="${escapeXml(col.id)}" label="${escapeXml(resolvedLabel)}" name="${escapeXml(col.name)}" typeRef="${escapeXml(resolvedTypeRef)}" />`
       );
     }
 

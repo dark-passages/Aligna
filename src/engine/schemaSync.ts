@@ -5,6 +5,7 @@ import {
   DatabaseSampleRow,
   DatabaseSource,
   DmnDecisionTable,
+  DmnModel,
   FlattenedSchemaVariable,
   ProcessSchema,
   SchemaField,
@@ -54,13 +55,22 @@ export function flattenSchemaVariables(
   const getSourceLabel = (field: SchemaField): string => {
     if (field.sourceKind === 'database') {
       const db = databaseSources.find((d) => d.id === field.sourceRef);
-      return db ? `DB · ${db.tableName}` : 'Database';
+      return db ? `DB · ${db.name || db.tableName}` : 'Database';
     }
     if (field.sourceKind === 'dmnOutput') {
       const decName = field.sourceRef ? decisionNamesById[field.sourceRef] : undefined;
       return decName ? `DMN · ${decName}` : 'DMN Output';
     }
     return 'Process';
+  };
+
+  const getLinkedDbColumn = (field: SchemaField): DatabaseColumn | undefined => {
+    if (field.sourceKind !== 'database' || !field.sourceRef) return undefined;
+    const db = databaseSources.find((d) => d.id === field.sourceRef);
+    if (!db) return undefined;
+    const colKey = field.dbColumn || field.name;
+    const { columns } = deriveDatabaseTableData(db);
+    return columns.find((c) => c.name === colKey);
   };
 
   const walk = (
@@ -75,6 +85,8 @@ export function flattenSchemaVariables(
       const path = prefix ? `${prefix}.${field.name.trim()}` : field.name.trim();
       const sourceKind = prefix && inheritedSourceKind ? inheritedSourceKind : field.sourceKind;
       const sourceLabel = prefix && inheritedLabel ? inheritedLabel : getSourceLabel(field);
+      const linkedDbCol = getLinkedDbColumn(field);
+      const effectiveType = linkedDbCol ? linkedDbCol.type : field.type;
       const ownFriendly =
         (!prefix &&
           field.sourceKind === 'dmnOutput' &&
@@ -82,6 +94,7 @@ export function flattenSchemaVariables(
           isGeneratedOutputObject(field) &&
           decisionNamesById[field.sourceRef]) ||
         field.friendlyName?.trim() ||
+        linkedDbCol?.friendlyName?.trim() ||
         '';
       const friendlyName = ownFriendly
         ? parentFriendly
@@ -113,11 +126,11 @@ export function flattenSchemaVariables(
           path,
           friendlyName,
           field,
-          type: field.type,
-          camundaType: toCamundaTypeRef(field.type),
+          type: effectiveType,
+          camundaType: toCamundaTypeRef(effectiveType),
           sourceKind,
           sourceLabel,
-          enumValues: field.enumValues,
+          enumValues: effectiveType === 'enum' ? field.enumValues : undefined,
           required: field.required,
           defaultValue: field.defaultValue,
         });
@@ -173,7 +186,7 @@ export function flattenSchemaVariables(
         type: col.type,
         camundaType: toCamundaTypeRef(col.type),
         sourceKind: 'database',
-        sourceLabel: `DB · ${tableKey}`,
+        sourceLabel: `DB · ${db.name || tableKey}`,
         required: true,
         defaultValue,
       });
@@ -1048,4 +1061,103 @@ export function removeDecisionOutputObject(
     ),
   };
 }
+
+function stringArraysEqual(a?: string[], b?: string[]): boolean {
+  if (!a && !b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Keeps bound DMN input/output column types, allowed enum values, labels, and DB-backed
+ * Knowledge Source names continuously aligned with their canonical Schema & Database definitions.
+ */
+export function syncDmnColumnsWithSchema(
+  dmnModel: DmnModel,
+  schema: ProcessSchema,
+  databaseSources: DatabaseSource[]
+): DmnModel {
+  const decisionNamesById = Object.fromEntries(
+    dmnModel.decisions.map((d) => [d.id, d.name])
+  );
+  const flatVars = flattenSchemaVariables(schema, databaseSources, decisionNamesById);
+  const varByPath = new Map(flatVars.map((v) => [v.path, v]));
+  const dbById = new Map(databaseSources.map((db) => [db.id, db]));
+
+  let decisionsChanged = false;
+  const nextDecisions = dmnModel.decisions.map((dec) => {
+    let inputsChanged = false;
+    const nextInputs = dec.inputs.map((inp) => {
+      if (inp.inputMode === 'expression' || !inp.schemaPath) return inp;
+      const boundVar = varByPath.get(inp.schemaPath);
+      if (!boundVar) return inp;
+      const nextTypeRef = boundVar.camundaType;
+      const nextLabel = boundVar.friendlyName?.trim() || inp.label;
+      if (inp.typeRef === nextTypeRef && inp.label === nextLabel) {
+        return inp;
+      }
+      inputsChanged = true;
+      return {
+        ...inp,
+        typeRef: nextTypeRef,
+        label: nextLabel,
+      };
+    });
+
+    let outputsChanged = false;
+    const nextOutputs = dec.outputs.map((out) => {
+      if (!out.schemaPath) return out;
+      const boundVar = varByPath.get(out.schemaPath);
+      if (!boundVar) return out;
+      const nextTypeRef = boundVar.camundaType;
+      const nextAllowed = boundVar.type === 'enum' ? boundVar.enumValues : undefined;
+      const nextLabel = boundVar.friendlyName?.trim() || out.label;
+      if (
+        out.typeRef === nextTypeRef &&
+        out.label === nextLabel &&
+        stringArraysEqual(out.allowedValues, nextAllowed)
+      ) {
+        return out;
+      }
+      outputsChanged = true;
+      return {
+        ...out,
+        typeRef: nextTypeRef,
+        label: nextLabel,
+        allowedValues: nextAllowed,
+      };
+    });
+
+    if (!inputsChanged && !outputsChanged) return dec;
+    decisionsChanged = true;
+    return {
+      ...dec,
+      inputs: inputsChanged ? nextInputs : dec.inputs,
+      outputs: outputsChanged ? nextOutputs : dec.outputs,
+    };
+  });
+
+  let ksChanged = false;
+  const nextKnowledgeSources = dmnModel.knowledgeSources.map((ks) => {
+    if (ks.sourceType !== 'database' || !ks.databaseSourceId) return ks;
+    const db = dbById.get(ks.databaseSourceId);
+    if (!db || !db.name.trim() || ks.name === db.name) return ks;
+    ksChanged = true;
+    return {
+      ...ks,
+      name: db.name,
+    };
+  });
+
+  if (!decisionsChanged && !ksChanged) return dmnModel;
+  return {
+    ...dmnModel,
+    decisions: decisionsChanged ? nextDecisions : dmnModel.decisions,
+    knowledgeSources: ksChanged ? nextKnowledgeSources : dmnModel.knowledgeSources,
+  };
+}
+
 

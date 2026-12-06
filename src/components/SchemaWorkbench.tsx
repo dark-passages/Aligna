@@ -1012,48 +1012,61 @@ export function SchemaWorkbench({
                           </span>
                         )
                       ) : field.sourceKind === 'database' ? (
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="inline-block text-[11px] font-medium text-slate-700">
-                              Database Param
-                            </span>
-                            {field.sourceRef &&
-                              databaseSources.some((db) => db.id === field.sourceRef) && (
+                        (() => {
+                          const linkedDb = field.sourceRef
+                            ? databaseSources.find((db) => db.id === field.sourceRef)
+                            : undefined;
+                          return (
+                            <div className="space-y-1">
+                              {linkedDb ? (
                                 <button
                                   type="button"
                                   onClick={() => setSubTab('databases')}
-                                  title="Open Database Sources"
-                                  className="inline-flex items-center gap-0.5 text-[10px] text-blue-600 hover:text-blue-700 cursor-pointer"
+                                  title={`Open Database Source: ${linkedDb.name} (${linkedDb.tableName})`}
+                                  className="group w-full max-w-[210px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded transition-colors cursor-pointer"
                                 >
-                                  <span>Open</span>
-                                  <ArrowUpRight className="w-2.5 h-2.5" />
+                                  <Database className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
+                                  <span className="flex-1 min-w-0 leading-tight">
+                                    <span className="block font-semibold truncate">
+                                      {linkedDb.name || linkedDb.tableName}
+                                    </span>
+                                    <span className="block text-[10px] text-amber-700/85 truncate">
+                                      DB · {linkedDb.tableName}
+                                    </span>
+                                  </span>
+                                  <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
                                 </button>
+                              ) : (
+                                <span className="inline-block text-[11px] font-medium text-slate-700">
+                                  Database Param
+                                </span>
                               )}
-                          </div>
-                          <select
-                            value={field.sourceRef || ''}
-                            onChange={(e) =>
-                              onChangeSchema({
-                                ...schema,
-                                fields: updateFieldInTree(schema.fields, field.id, (f) => ({
-                                  ...f,
-                                  sourceRef: e.target.value,
-                                })),
-                              })
-                            }
-                            className="w-full px-1.5 py-1 text-[11px] bg-white border border-slate-200 rounded text-slate-700"
-                          >
-                            <option value="">Select DB...</option>
-                            {sortByAlpha(
-                              databaseSources,
-                              (db) => db.name || db.tableName
-                            ).map((db) => (
-                              <option key={db.id} value={db.id}>
-                                {db.name || db.tableName}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                              <select
+                                value={field.sourceRef || ''}
+                                onChange={(e) =>
+                                  onChangeSchema({
+                                    ...schema,
+                                    fields: updateFieldInTree(schema.fields, field.id, (f) => ({
+                                      ...f,
+                                      sourceRef: e.target.value,
+                                    })),
+                                  })
+                                }
+                                className="w-full max-w-[210px] px-1.5 py-1 text-[11px] bg-white border border-slate-200 rounded text-slate-700"
+                              >
+                                <option value="">Select DB...</option>
+                                {sortByAlpha(
+                                  databaseSources,
+                                  (db) => db.name || db.tableName
+                                ).map((db) => (
+                                  <option key={db.id} value={db.id}>
+                                    {db.name || db.tableName}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          );
+                        })()
                       ) : linkedProcessTarget && onOpenProcess ? (
                         <button
                           type="button"

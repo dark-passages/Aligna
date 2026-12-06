@@ -148,6 +148,7 @@ interface DmnDrdWorkbenchProps {
   ) => void;
   onSyncVariableFriendlyName?: (schemaPath: string, nextFriendlyName: string) => void;
   onFixDiagnostic?: (diag: ValidationDiagnostic) => void;
+  onOpenDatabaseSources?: () => void;
 }
 
 const HIT_POLICIES: DmnHitPolicy[] = [
@@ -272,6 +273,7 @@ export function DmnDrdWorkbench({
   onRenameLinkedDecision,
   onSyncVariableFriendlyName,
   onFixDiagnostic,
+  onOpenDatabaseSources,
 }: DmnDrdWorkbenchProps) {
   const [viewMode, setViewMode] = useState<'table' | 'drd'>('table');
   const [drdSelected, setDrdSelected] = useState<DrdSelectedItem>({
@@ -3301,6 +3303,10 @@ export function DmnDrdWorkbench({
                     ) : (
                       activeDecision.inputs.map((col, colIdx) => {
                         const isExprMode = col.inputMode === 'expression';
+                        const boundVar = isExprMode
+                          ? undefined
+                          : varByPath.get(col.schemaPath);
+                        const liveType = boundVar?.camundaType || col.typeRef;
                         const token = isExprMode
                           ? col.inputVariable || col.label || `expr${colIdx + 1}`
                           : col.schemaPath || col.inputVariable;
@@ -3310,14 +3316,24 @@ export function DmnDrdWorkbench({
                             className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2"
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <button
-                                type="button"
-                                onClick={() => insertTokenIntoExpression(token)}
-                                title={`Insert "${token}" into FEEL expression at cursor`}
-                                className="px-2 py-0.5 text-[11px] font-mono font-semibold text-blue-800 bg-blue-100/80 hover:bg-blue-200 border border-blue-300 rounded cursor-pointer truncate max-w-[180px]"
-                              >
-                                + Insert: {token || '(unbound)'}
-                              </button>
+                              <div className="min-w-0 flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => insertTokenIntoExpression(token)}
+                                  title={`Insert "${token}" into FEEL expression at cursor`}
+                                  className="px-2 py-0.5 text-[11px] font-mono font-semibold text-blue-800 bg-blue-100/80 hover:bg-blue-200 border border-blue-300 rounded cursor-pointer truncate max-w-[160px]"
+                                >
+                                  + Insert: {token || '(unbound)'}
+                                </button>
+                                <span className="px-1 py-0.5 text-[9px] font-mono bg-slate-200/80 text-slate-700 rounded shrink-0">
+                                  {liveType}
+                                </span>
+                                {(boundVar?.friendlyName || col.label) && (
+                                  <span className="text-[10px] font-medium text-slate-600 truncate">
+                                    {boundVar?.friendlyName || col.label}
+                                  </span>
+                                )}
+                              </div>
                               <div className="flex items-center gap-1 shrink-0">
                                 <div className="inline-flex rounded border border-slate-300 bg-white overflow-hidden text-[10px] font-semibold">
                                   <button
@@ -3525,6 +3541,8 @@ export function DmnDrdWorkbench({
                   </div>
                   <div className="p-3 space-y-2.5">
                     {activeDecision.outputs.map((col) => {
+                      const boundVar = varByPath.get(col.schemaPath);
+                      const liveType = boundVar?.camundaType || col.typeRef;
                       const token =
                         (col.name || col.schemaPath || '').split('.').pop() ||
                         col.name ||
@@ -3535,14 +3553,24 @@ export function DmnDrdWorkbench({
                           className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => insertTokenIntoExpression(token)}
-                              title={`Insert "${token}" into FEEL expression at cursor`}
-                              className="px-2 py-0.5 text-[11px] font-mono font-semibold text-emerald-800 bg-emerald-100/80 hover:bg-emerald-200 border border-emerald-300 rounded cursor-pointer truncate max-w-[230px]"
-                            >
-                              + Insert: {token}
-                            </button>
+                            <div className="min-w-0 flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => insertTokenIntoExpression(token)}
+                                title={`Insert "${token}" into FEEL expression at cursor`}
+                                className="px-2 py-0.5 text-[11px] font-mono font-semibold text-emerald-800 bg-emerald-100/80 hover:bg-emerald-200 border border-emerald-300 rounded cursor-pointer truncate max-w-[175px]"
+                              >
+                                + Insert: {token}
+                              </button>
+                              <span className="px-1 py-0.5 text-[9px] font-mono bg-emerald-100 text-emerald-800 rounded shrink-0">
+                                {liveType}
+                              </span>
+                              {(boundVar?.friendlyName || col.label) && (
+                                <span className="text-[10px] font-medium text-slate-600 truncate">
+                                  {boundVar?.friendlyName || col.label}
+                                </span>
+                              )}
+                            </div>
                             <div className="flex items-center gap-1 shrink-0">
                               <button
                                 type="button"
@@ -3936,7 +3964,7 @@ export function DmnDrdWorkbench({
                                   </div>
                                 ) : (
                                   <span className="text-[11px] font-bold text-blue-900 truncate">
-                                    INPUT · {col.typeRef}
+                                    INPUT · {boundVar?.camundaType || col.typeRef}
                                     {col.requiredDecisionId ? ' · Chained DMN' : ''}
                                     {col.sourceKind === 'database' ? ' · DB' : ''}
                                   </span>
@@ -4134,7 +4162,7 @@ export function DmnDrdWorkbench({
                             <div className="flex-1 min-w-0 p-2.5">
                               <div className="flex items-center justify-between gap-1.5 mb-1.5">
                                 <span className="text-[11px] font-bold text-emerald-900 truncate">
-                                  OUTPUT · {col.typeRef}
+                                  OUTPUT · {boundVar?.camundaType || col.typeRef}
                                 </span>
                                 <div className="flex items-center gap-1 shrink-0">
                                   <button
@@ -4304,10 +4332,11 @@ export function DmnDrdWorkbench({
                           const schemaVar = isExprMode
                             ? undefined
                             : varByPath.get(col.schemaPath);
+                          const effectiveType = schemaVar?.camundaType || col.typeRef;
                           const cellVal = rule.inputEntries[col.id] ?? '';
                           const check = validateUnaryTest(
                             cellVal,
-                            col.typeRef,
+                            effectiveType,
                             schemaVar?.enumValues
                           );
                           const isLastInput = colIdx === activeDecision.inputs.length - 1;
@@ -4342,10 +4371,10 @@ export function DmnDrdWorkbench({
                                   }))
                                 }
                                 onBlur={(e) => {
-                                  if (col.typeRef !== 'boolean') return;
+                                  if (effectiveType !== 'boolean') return;
                                   const normalized = normalizeDmnBooleanCell(
                                     e.target.value,
-                                    col.typeRef
+                                    effectiveType
                                   );
                                   if (normalized !== cellVal) {
                                     updateDecision(activeDecision.id, (d) => ({
@@ -4416,6 +4445,7 @@ export function DmnDrdWorkbench({
 
                         {activeDecision.outputs.map((col, colIdx) => {
                           const schemaVar = varByPath.get(col.schemaPath);
+                          const effectiveType = schemaVar?.camundaType || col.typeRef;
                           const enumOpts = schemaVar?.enumValues || col.allowedValues;
                           const cellVal = rule.outputEntries[col.id] ?? '';
                           const isLastOutput = colIdx === activeDecision.outputs.length - 1;
@@ -4479,10 +4509,10 @@ export function DmnDrdWorkbench({
                                     }))
                                   }
                                   onBlur={(e) => {
-                                    if (col.typeRef !== 'boolean') return;
+                                    if (effectiveType !== 'boolean') return;
                                     const normalized = normalizeDmnBooleanCell(
                                       e.target.value,
-                                      col.typeRef
+                                      effectiveType
                                     );
                                     if (normalized !== cellVal) {
                                       updateDecision(activeDecision.id, (d) => ({
@@ -5723,9 +5753,14 @@ export function DmnDrdWorkbench({
                       : hasWarn
                       ? '#d97706'
                       : '#64748b';
+                    const linkedDb =
+                      ks.sourceType === 'database' && ks.databaseSourceId
+                        ? databaseSources.find((d) => d.id === ks.databaseSourceId)
+                        : undefined;
+                    const displayKsTitle = linkedDb?.name || ks.name;
                     const maxLines = Math.max(1, Math.floor((h - 15 - 31) / 13) + 1);
                     const titleLines = wrapSvgTextLines(
-                      ks.name,
+                      displayKsTitle,
                       Math.max(48, w - 24),
                       6.5,
                       maxLines
@@ -5768,7 +5803,11 @@ export function DmnDrdWorkbench({
                         />
                         <text x={12} y={17.5} className="text-[10px] font-semibold fill-slate-500">
                           {clampSvgSingleLine(
-                            ks.sourceType === 'database' ? 'DB KNOWLEDGE' : 'KNOWLEDGE SOURCE',
+                            linkedDb?.tableName
+                              ? `DB · ${linkedDb.tableName}`
+                              : ks.sourceType === 'database'
+                              ? 'DB KNOWLEDGE'
+                              : 'KNOWLEDGE SOURCE',
                             Math.max(40, w - 24),
                             5.8
                           )}
@@ -7176,43 +7215,66 @@ export function DmnDrdWorkbench({
                     <div className="space-y-1.5">
                       {sortByAlpha(
                         activeDecision.inputs,
-                        (inp) => inp.label || inp.inputVariable || inp.inputExpression || inp.schemaPath
-                      ).map((inp) => (
-                        <div
-                          key={inp.id}
-                          className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded flex items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <p className="font-medium text-slate-900 truncate">
-                              {inp.label || inp.inputVariable || inp.inputExpression || '(input)'}
-                            </p>
-                            <p className="text-[10px] font-mono text-slate-500 truncate">
-                              {inp.inputMode === 'expression'
-                                ? `${inp.inputExpression || '(empty expression)'} · Expr · ${inp.typeRef}`
-                                : `${inp.schemaPath || '(unbound)'} · ${inp.typeRef}`}
-                            </p>
+                        (inp) => {
+                          const vMeta =
+                            inp.inputMode !== 'expression' && inp.schemaPath
+                              ? varByPath.get(inp.schemaPath)
+                              : undefined;
+                          return (
+                            vMeta?.friendlyName ||
+                            inp.label ||
+                            inp.inputVariable ||
+                            inp.inputExpression ||
+                            inp.schemaPath
+                          );
+                        }
+                      ).map((inp) => {
+                        const vMeta =
+                          inp.inputMode !== 'expression' && inp.schemaPath
+                            ? varByPath.get(inp.schemaPath)
+                            : undefined;
+                        const effectiveType = vMeta?.camundaType || inp.typeRef;
+                        return (
+                          <div
+                            key={inp.id}
+                            className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-medium text-slate-900 truncate">
+                                {vMeta?.friendlyName ||
+                                  inp.label ||
+                                  inp.inputVariable ||
+                                  inp.inputExpression ||
+                                  '(input)'}
+                              </p>
+                              <p className="text-[10px] font-mono text-slate-500 truncate">
+                                {inp.inputMode === 'expression'
+                                  ? `${inp.inputExpression || '(empty expression)'} · Expr · ${inp.typeRef}`
+                                  : `${inp.schemaPath || '(unbound)'} · ${effectiveType}`}
+                              </p>
+                            </div>
+                            {inp.inputMode === 'expression' ? (
+                              <button
+                                type="button"
+                                onClick={() => setViewMode('table')}
+                                className="px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded cursor-pointer shrink-0"
+                                title="Edit FEEL expression in decision editor"
+                              >
+                                Expr
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openEditParamModal('input', inp.id)}
+                                className="p-1 text-slate-400 hover:text-blue-600 cursor-pointer shrink-0"
+                                title="Edit parameter properties"
+                              >
+                                <SlidersHorizontal className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
-                          {inp.inputMode === 'expression' ? (
-                            <button
-                              type="button"
-                              onClick={() => setViewMode('table')}
-                              className="px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded cursor-pointer shrink-0"
-                              title="Edit FEEL expression in decision editor"
-                            >
-                              Expr
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => openEditParamModal('input', inp.id)}
-                              className="p-1 text-slate-400 hover:text-blue-600 cursor-pointer shrink-0"
-                              title="Edit parameter properties"
-                            >
-                              <SlidersHorizontal className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -7232,30 +7294,41 @@ export function DmnDrdWorkbench({
                     <div className="space-y-1.5">
                       {sortByAlpha(
                         activeDecision.outputs,
-                        (out) => out.label || out.name || out.schemaPath
-                      ).map((out) => (
-                        <div
-                          key={out.id}
-                          className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded flex items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <p className="font-medium text-slate-900 truncate">
-                              {out.label || out.name}
-                            </p>
-                            <p className="text-[10px] font-mono text-slate-500 truncate">
-                              {out.schemaPath || out.name} · {out.typeRef}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => openEditParamModal('output', out.id)}
-                            className="p-1 text-slate-400 hover:text-emerald-700 cursor-pointer shrink-0"
-                            title="Edit parameter properties"
+                        (out) => {
+                          const vMeta = out.schemaPath
+                            ? varByPath.get(out.schemaPath)
+                            : undefined;
+                          return vMeta?.friendlyName || out.label || out.name || out.schemaPath;
+                        }
+                      ).map((out) => {
+                        const vMeta = out.schemaPath
+                          ? varByPath.get(out.schemaPath)
+                          : undefined;
+                        const effectiveType = vMeta?.camundaType || out.typeRef;
+                        return (
+                          <div
+                            key={out.id}
+                            className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded flex items-center justify-between gap-2 text-xs"
                           >
-                            <SlidersHorizontal className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))}
+                            <div className="min-w-0">
+                              <p className="font-medium text-slate-900 truncate">
+                                {vMeta?.friendlyName || out.label || out.name}
+                              </p>
+                              <p className="text-[10px] font-mono text-slate-500 truncate">
+                                {out.schemaPath || out.name} · {effectiveType}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openEditParamModal('output', out.id)}
+                              className="p-1 text-slate-400 hover:text-emerald-700 cursor-pointer shrink-0"
+                              title="Edit parameter properties"
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -7672,11 +7745,23 @@ export function DmnDrdWorkbench({
               </>
             )}
 
-            {selectedKnowledgeSource && (
+            {selectedKnowledgeSource && (() => {
+              const linkedDb =
+                selectedKnowledgeSource.sourceType === 'database' &&
+                selectedKnowledgeSource.databaseSourceId
+                  ? databaseSources.find(
+                      (d) => d.id === selectedKnowledgeSource.databaseSourceId
+                    )
+                  : undefined;
+              return (
               <>
                 <EditablePanelTitle
-                  value={selectedKnowledgeSource.name}
-                  subtitle="DRD Knowledge Source"
+                  value={linkedDb?.name || selectedKnowledgeSource.name}
+                  subtitle={
+                    linkedDb
+                      ? `DRD Knowledge Source · DB (${linkedDb.tableName})`
+                      : 'DRD Knowledge Source'
+                  }
                   ariaLabel="Knowledge Source Name"
                   onChange={(nextName) => {
                     const trimmed = nextName.trim() || selectedKnowledgeSource.name;
@@ -7923,24 +8008,43 @@ export function DmnDrdWorkbench({
                 </div>
 
                 {selectedKnowledgeSource.sourceType === 'database' && (
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Linked Database Source
-                    </label>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-[11px] font-medium text-slate-700">
+                        Linked Database Source
+                      </label>
+                      {linkedDb && onOpenDatabaseSources && (
+                        <button
+                          type="button"
+                          onClick={onOpenDatabaseSources}
+                          className="text-[11px] font-medium text-blue-600 hover:underline cursor-pointer"
+                        >
+                          Open DB Sources
+                        </button>
+                      )}
+                    </div>
                     <div className="flex items-center gap-2">
                       <Database className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       <select
                         value={selectedKnowledgeSource.databaseSourceId || ''}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const nextDbId = e.target.value;
+                          const chosenDb = databaseSources.find(
+                            (d) => d.id === nextDbId
+                          );
                           onChangeDmnModel({
                             ...dmnModel,
                             knowledgeSources: dmnModel.knowledgeSources.map((k) =>
                               k.id === selectedKnowledgeSource.id
-                                ? { ...k, databaseSourceId: e.target.value }
+                                ? {
+                                    ...k,
+                                    databaseSourceId: nextDbId,
+                                    ...(chosenDb?.name ? { name: chosenDb.name } : {}),
+                                  }
                                 : k
                             ),
-                          })
-                        }
+                          });
+                        }}
                         className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
                       >
                         <option value="">Select DB source...</option>
@@ -8054,7 +8158,8 @@ export function DmnDrdWorkbench({
                   />
                 </div>
               </>
-            )}
+              );
+            })()}
 
             {selectedBkm && (
               <div className="space-y-3">

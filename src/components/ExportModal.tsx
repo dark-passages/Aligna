@@ -74,13 +74,18 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
       for (const proc of project.processes) {
         procFolder?.file(
           `${proc.processKey}.bpmn`,
-          exportBpmnXml(proc, engineProfile)
+          exportBpmnXml(proc, engineProfile, project.dmnModel, project.processes)
         );
       }
       const dmnFolder = zip.folder('decisions');
       dmnFolder?.file(
         `${project.dmnModel.id}.dmn`,
-        exportDmnXml(project.dmnModel, engineProfile)
+        exportDmnXml(
+          project.dmnModel,
+          engineProfile,
+          project.schema,
+          project.databaseSources
+        )
       );
       zip.file(
         `${project.schema.title || 'process'}.schema.json`,
@@ -160,7 +165,7 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
                 onClick={() =>
                   downloadFile(
                     `${proc.processKey}.bpmn`,
-                    exportBpmnXml(proc, engineProfile)
+                    exportBpmnXml(proc, engineProfile, project.dmnModel, project.processes)
                   )
                 }
                 className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md flex items-center gap-1 cursor-pointer shrink-0"
@@ -200,7 +205,12 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
               onClick={() =>
                 downloadFile(
                   `${project.dmnModel.id}.dmn`,
-                  exportDmnXml(project.dmnModel, engineProfile)
+                  exportDmnXml(
+                    project.dmnModel,
+                    engineProfile,
+                    project.schema,
+                    project.databaseSources
+                  )
                 )
               }
               className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md flex items-center gap-1 cursor-pointer shrink-0"

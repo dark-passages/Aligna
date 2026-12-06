@@ -123,6 +123,25 @@ export function SimulatorWorkbench({
     setCurrentNodeId(startNode?.id || null);
   };
 
+  const resolveLiveNodeName = (node: BpmnNode): string => {
+    if (
+      (node.type === 'businessRuleTask' || node.type === 'expressionTask') &&
+      node.decisionRef
+    ) {
+      const dec = project.dmnModel.decisions.find(
+        (d) => d.decisionKey === node.decisionRef || d.id === node.decisionRef
+      );
+      if (dec?.name) return dec.name;
+    }
+    if (node.type === 'callActivity' && node.calledElement) {
+      const target = project.processes.find(
+        (p) => p.processKey === node.calledElement
+      );
+      if (target?.name) return target.name;
+    }
+    return node.name;
+  };
+
   const executeOneNode = (
     node: BpmnNode,
     vars: Record<string, unknown>,
@@ -136,7 +155,8 @@ export function SimulatorWorkbench({
   } => {
     let nextVars = structuredClone(vars);
     const changedKeys: string[] = [];
-    let actionSummary = `Executed ${node.name}`;
+    const liveNodeName = resolveLiveNodeName(node);
+    let actionSummary = `Executed ${liveNodeName}`;
     let dmnEvaluations: DmnEvaluationResult[] | undefined;
     let evaluatedCondition: string | undefined;
 
@@ -162,7 +182,12 @@ export function SimulatorWorkbench({
     } else if (node.type === 'scriptTask') {
       actionSummary = `Executed script (${node.scriptFormat || 'groovy'})`;
     } else if (node.type === 'callActivity') {
-      actionSummary = `Invoked subprocess (${node.calledElement || 'unlinked'})`;
+      const calledProc = node.calledElement
+        ? project.processes.find((p) => p.processKey === node.calledElement)
+        : undefined;
+      actionSummary = calledProc
+        ? `Invoked process "${calledProc.name}" (${calledProc.processKey})`
+        : `Invoked subprocess (${node.calledElement || 'unlinked'})`;
     } else if (node.type === 'subProcess') {
       const innerStart = activeProcess.nodes.find(
         (n) => n.parentSubProcessId === node.id && n.type === 'startEvent'
@@ -175,9 +200,9 @@ export function SimulatorWorkbench({
             stepIndex,
             nodeId: node.id,
             elementId: node.elementId,
-            nodeName: node.name,
+            nodeName: liveNodeName,
             nodeType: node.type,
-            actionSummary: `Entered embedded subprocess "${node.name}"`,
+            actionSummary: `Entered embedded subprocess "${liveNodeName}"`,
             variablesSnapshot: nextVars,
             changedKeys,
           },
@@ -195,7 +220,7 @@ export function SimulatorWorkbench({
             stepIndex,
             nodeId: node.id,
             elementId: node.elementId,
-            nodeName: node.name,
+            nodeName: liveNodeName,
             nodeType: node.type,
             actionSummary: 'Missing decisionRef',
             variablesSnapshot: nextVars,
@@ -204,7 +229,7 @@ export function SimulatorWorkbench({
           finished: true,
           error: `${
             node.type === 'expressionTask' ? 'Expression Task' : 'Business Rule Task'
-          } "${node.name}" has no linked DMN decisionRef.`,
+          } "${liveNodeName}" has no linked DMN decisionRef.`,
         };
       }
 
@@ -227,7 +252,7 @@ export function SimulatorWorkbench({
             stepIndex,
             nodeId: node.id,
             elementId: node.elementId,
-            nodeName: node.name,
+            nodeName: liveNodeName,
             nodeType: node.type,
             actionSummary: res.errors[0],
             dmnEvaluations,
@@ -298,7 +323,7 @@ export function SimulatorWorkbench({
               stepIndex,
               nodeId: node.id,
               elementId: node.elementId,
-              nodeName: node.name,
+              nodeName: liveNodeName,
               nodeType: node.type,
               actionSummary: 'Completed subprocess',
               variablesSnapshot: nextVars,
@@ -315,7 +340,7 @@ export function SimulatorWorkbench({
           stepIndex,
           nodeId: node.id,
           elementId: node.elementId,
-          nodeName: node.name,
+          nodeName: liveNodeName,
           nodeType: node.type,
           actionSummary: 'Process instance completed',
           variablesSnapshot: nextVars,
@@ -335,7 +360,7 @@ export function SimulatorWorkbench({
           stepIndex,
           nodeId: node.id,
           elementId: node.elementId,
-          nodeName: node.name,
+          nodeName: liveNodeName,
           nodeType: node.type,
           actionSummary: 'No outgoing flow',
           variablesSnapshot: nextVars,
@@ -375,7 +400,7 @@ export function SimulatorWorkbench({
         stepIndex,
         nodeId: node.id,
         elementId: node.elementId,
-        nodeName: node.name,
+        nodeName: liveNodeName,
         nodeType: node.type,
         actionSummary,
         dmnEvaluations,
@@ -729,7 +754,7 @@ export function SimulatorWorkbench({
                               : 'border-slate-200 bg-slate-50 text-slate-500'
                           }`}
                         >
-                          {n.name}
+                          {resolveLiveNodeName(n)}
                         </div>
                       );
                     })}

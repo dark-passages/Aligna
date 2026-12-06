@@ -25,6 +25,7 @@ import {
   createEmptyOutputColumn,
   ensureDmnDrds,
 } from '../engine/dmnDefaults';
+import { syncInputBindingToDrd } from '../engine/drdSync';
 import {
   clearModelerDrag,
   getActiveModelerDragPayload,
@@ -63,7 +64,11 @@ import {
   projectPointToPolylineT,
   rebaseOrthogonalWaypointsForMove,
 } from '../engine/orthogonalRouting';
-import { syncDecisionOutputObject } from '../engine/schemaSync';
+import {
+  addVariableToSchema,
+  syncDecisionOutputObject,
+  toCamundaTypeRef,
+} from '../engine/schemaSync';
 import { compareAlpha, sortByAlpha } from '../engine/sortUtils';
 import { clampSvgSingleLine, wrapSvgTextLines } from '../engine/svgTextWrap';
 import { autoMapBusinessRuleTask } from '../engine/validator';
@@ -130,6 +135,12 @@ interface BpmnWorkbenchProps {
   onChangeActiveSubProcessId?: (subProcessId: string | null) => void;
   onChangeProcess: (next: BpmnProcess) => void;
   onChangeDmnModel: (next: DmnModel) => void;
+  onChangeDmnAndSchema?: (nextDmn: DmnModel, nextSchema: ProcessSchema) => void;
+  onSyncVariableFriendlyName?: (
+    schemaPath: string,
+    nextFriendlyName: string,
+    nextSchemaOverride?: ProcessSchema
+  ) => void;
   onCreateTaskWithDecision: (
     nextProcess: BpmnProcess,
     nextDmn: DmnModel,
@@ -804,6 +815,8 @@ export function BpmnWorkbench({
   onChangeActiveSubProcessId,
   onChangeProcess,
   onChangeDmnModel,
+  onChangeDmnAndSchema,
+  onSyncVariableFriendlyName,
   onCreateTaskWithDecision,
   onCreateVariable,
   onJumpToDecision,
@@ -848,6 +861,44 @@ export function BpmnWorkbench({
     maxWidth: 640,
     side: 'right',
   });
+
+  const varByPath = useMemo(() => {
+    const map = new Map<string, FlattenedSchemaVariable>();
+    for (const v of schemaVariables) map.set(v.path, v);
+    return map;
+  }, [schemaVariables]);
+
+  const decisionByRef = useMemo(() => {
+    const map = new Map<string, DmnModel['decisions'][number]>();
+    for (const d of dmnModel.decisions) {
+      if (d.decisionKey) map.set(d.decisionKey, d);
+      map.set(d.id, d);
+    }
+    return map;
+  }, [dmnModel.decisions]);
+
+  const processByKey = useMemo(() => {
+    const map = new Map<string, BpmnProcess>();
+    for (const p of allProcesses) {
+      if (p.processKey) map.set(p.processKey, p);
+    }
+    return map;
+  }, [allProcesses]);
+
+  const resolveLiveNodeName = (node: BpmnNode): string => {
+    if (
+      (node.type === 'businessRuleTask' || node.type === 'expressionTask') &&
+      node.decisionRef
+    ) {
+      const linked = decisionByRef.get(node.decisionRef);
+      if (linked?.name) return linked.name;
+    }
+    if (node.type === 'callActivity' && node.calledElement) {
+      const target = processByKey.get(node.calledElement);
+      if (target?.name) return target.name;
+    }
+    return node.name;
+  };
 
   useEffect(() => {
     if (!selectedElementId) {
@@ -4663,7 +4714,7 @@ export function BpmnWorkbench({
                               Math.floor(availableTitleHeight / lineHeight)
                             );
                             const titleLines = wrapSvgTextLines(
-                              node.name,
+                              resolveLiveNodeName(node),
                               Math.max(48, box.w - 20),
                               6.6,
                               maxTitleLines
@@ -6311,7 +6362,7 @@ export function BpmnWorkbench({
               <div className="flex items-start gap-2">
                 <div className="min-w-0 flex-1">
                   <EditablePanelTitle
-                    value={selectedNode.name}
+                    value={resolveLiveNodeName(selectedNode)}
                     placeholder="Unnamed Element"
                     subtitle={
                       selectedNode.type === 'expressionTask'
@@ -6625,7 +6676,7 @@ export function BpmnWorkbench({
                             kind: 'bpmnElementId',
                             oldValue: baseline,
                             newValue: selectedNode.elementId,
-                            label: selectedNode.name,
+                            label: resolveLiveNodeName(selectedNode),
                             onRevert: () =>
                               updateNode(selectedNode.id, (n) => ({
                                 ...n,
@@ -6646,7 +6697,7 @@ export function BpmnWorkbench({
                           .map((n) => n.elementId);
                         const nextElId = generatePrefixedId(
                           getBpmnNodeIdPrefix(selectedNode.type),
-                          selectedNode.name || selectedNode.type,
+                          resolveLiveNodeName(selectedNode) || selectedNode.type,
                           siblingIds
                         );
                         if (nextElId === oldElId) return;
@@ -6659,7 +6710,7 @@ export function BpmnWorkbench({
                             kind: 'bpmnElementId',
                             oldValue: oldElId,
                             newValue: nextElId,
-                            label: selectedNode.name,
+                            label: resolveLiveNodeName(selectedNode),
                             onRevert: () =>
                               updateNode(selectedNode.id, (n) => ({
                                 ...n,
@@ -7132,19 +7183,61 @@ export function BpmnWorkbench({
                         </span>
                       </div>
                       {selectedNode.type === 'callActivity' && (
-                        <div>
-                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                            Called Element (Process Key)
+                        <div className="space-y-1.5">
+                          <label className="block text-[11px] font-medium text-slate-700">
+                            Target Process (calledElement)
                           </label>
+                          <select
+                            value={
+                              calledTarget
+                                ? calledTarget.processKey
+                                : selectedNode.calledElement
+                                ? '__custom__'
+                                : ''
+                            }
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === '__custom__') return;
+                              const target = allProcesses.find(
+                                (p) => p.processKey === val
+                              );
+                              updateNode(selectedNode.id, (n) => ({
+                                ...n,
+                                calledElement: val,
+                                ...(target?.name ? { name: target.name } : {}),
+                              }));
+                            }}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                          >
+                            <option value="">-- Select Workspace Process --</option>
+                            {sortByAlpha(
+                              allProcesses.filter((p) => p.id !== process.id),
+                              (p) => p.name || p.processKey
+                            ).map((p) => (
+                              <option key={p.id} value={p.processKey}>
+                                {p.name || p.processKey} ({p.processKey})
+                              </option>
+                            ))}
+                            {selectedNode.calledElement && !calledTarget && (
+                              <option value="__custom__">
+                                External / Custom ({selectedNode.calledElement})
+                              </option>
+                            )}
+                          </select>
                           <input
                             type="text"
                             value={selectedNode.calledElement || ''}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              const nextKey = e.target.value;
+                              const matched = allProcesses.find(
+                                (p) => p.processKey === nextKey
+                              );
                               updateNode(selectedNode.id, (n) => ({
                                 ...n,
-                                calledElement: e.target.value,
-                              }))
-                            }
+                                calledElement: nextKey,
+                                ...(matched?.name ? { name: matched.name } : {}),
+                              }));
+                            }}
                             placeholder="subProcessKey"
                             className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                           />
@@ -7457,6 +7550,69 @@ export function BpmnWorkbench({
                       ),
                     });
                   };
+                  const updateLinkedDecisionOutputs = (
+                    fn: (
+                      d: NonNullable<typeof linkedDec>
+                    ) => NonNullable<typeof linkedDec>,
+                    schemaBase: ProcessSchema = schema
+                  ) => {
+                    const updatedDec = fn(linkedDec);
+                    const { schema: nextSchema, decision: syncedDec } =
+                      syncDecisionOutputObject(schemaBase, updatedDec);
+                    const nextDmn: DmnModel = {
+                      ...dmnModel,
+                      decisions: dmnModel.decisions.map((d) =>
+                        d.id === linkedDec.id ? syncedDec : d
+                      ),
+                    };
+                    if (onChangeDmnAndSchema) {
+                      onChangeDmnAndSchema(nextDmn, nextSchema);
+                    } else {
+                      onChangeDmnModel(nextDmn);
+                    }
+                  };
+                  const bindLinkedInput = (
+                    colId: string,
+                    path: string,
+                    pickedVar?: FlattenedSchemaVariable
+                  ) => {
+                    const variable = pickedVar || varByPath.get(path);
+                    const prevCol = linkedDec.inputs.find((c) => c.id === colId);
+                    if (!prevCol) return;
+                    const updatedCol = {
+                      ...prevCol,
+                      schemaPath: path,
+                      inputVariable: path.split('.').pop() || prevCol.inputVariable,
+                      label: variable?.friendlyName || prevCol.label,
+                      typeRef: variable?.camundaType || prevCol.typeRef,
+                      sourceKind: variable?.sourceKind || prevCol.sourceKind,
+                    };
+                    const nextDmnBase: DmnModel = {
+                      ...dmnModel,
+                      decisions: dmnModel.decisions.map((d) =>
+                        d.id === linkedDec.id
+                          ? {
+                              ...d,
+                              inputs: d.inputs.map((c) =>
+                                c.id === colId ? updatedCol : c
+                              ),
+                            }
+                          : d
+                      ),
+                    };
+                    const nextVars =
+                      pickedVar && !varByPath.has(path)
+                        ? [...schemaVariables, pickedVar]
+                        : schemaVariables;
+                    const syncedDmn = syncInputBindingToDrd(
+                      nextDmnBase,
+                      linkedDec.id,
+                      updatedCol,
+                      nextVars,
+                      databaseSources
+                    );
+                    onChangeDmnModel(syncedDmn);
+                  };
                   return (
                     <div className="pt-3 border-t border-slate-200 space-y-4">
                       <div>
@@ -7481,12 +7637,39 @@ export function BpmnWorkbench({
                           </button>
                         </div>
                         <div className="space-y-2">
-                          {linkedDec.inputs.map((inp) => (
-                            <div
-                              key={inp.id}
-                              className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-2">
+                          {linkedDec.inputs.map((inp) => {
+                            const vMeta =
+                              inp.inputMode !== 'expression' && inp.schemaPath
+                                ? varByPath.get(inp.schemaPath)
+                                : undefined;
+                            const effectiveType = vMeta?.camundaType || inp.typeRef;
+                            return (
+                              <div
+                                key={inp.id}
+                                className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                                    <span className="text-[11px] font-semibold text-slate-800 truncate">
+                                      {vMeta?.friendlyName || inp.label || inp.inputVariable || 'Input'}
+                                    </span>
+                                    <span className="px-1 py-0.5 text-[9px] font-mono bg-slate-200/80 text-slate-700 rounded shrink-0">
+                                      {effectiveType}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateLinkedDecision((d) => ({
+                                        ...d,
+                                        inputs: d.inputs.filter((c) => c.id !== inp.id),
+                                      }))
+                                    }
+                                    className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                                 <input
                                   type="text"
                                   value={inp.inputVariable}
@@ -7500,67 +7683,45 @@ export function BpmnWorkbench({
                                       ),
                                     }))
                                   }
-                                  className="flex-1 px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
+                                  className="w-full px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
                                   placeholder="inputVar"
                                 />
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    updateLinkedDecision((d) => ({
-                                      ...d,
-                                      inputs: d.inputs.filter((c) => c.id !== inp.id),
-                                    }))
-                                  }
-                                  className="text-slate-400 hover:text-red-600 cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                <VariablePicker
+                                  value={inp.schemaPath}
+                                  variables={schemaVariables}
+                                  databaseSources={databaseSources}
+                                  decisions={dmnModel.decisions}
+                                  suggestedItems={nodeSuggestionContext?.inputPickerItems}
+                                  suggestedGroupTitle="Related Schema Inputs"
+                                  onSelect={(path, v) => bindLinkedInput(inp.id, path, v)}
+                                  onCreateVariable={(newVar) => {
+                                    onCreateVariable(newVar);
+                                    const fakeVar: FlattenedSchemaVariable = {
+                                      path: newVar.path,
+                                      friendlyName: newVar.friendlyName,
+                                      field: {
+                                        id: 'tmp',
+                                        name: newVar.path.split('.').pop() || newVar.path,
+                                        friendlyName: newVar.friendlyName,
+                                        type: newVar.type,
+                                        sourceKind: newVar.sourceKind || 'process',
+                                        required: true,
+                                        enumValues: newVar.enumValues,
+                                      },
+                                      type: newVar.type,
+                                      camundaType: toCamundaTypeRef(newVar.type),
+                                      sourceKind: newVar.sourceKind || 'process',
+                                      sourceLabel: 'Process Var',
+                                      enumValues: newVar.enumValues,
+                                      required: true,
+                                    };
+                                    bindLinkedInput(inp.id, newVar.path, fakeVar);
+                                  }}
+                                  compact
+                                />
                               </div>
-                              <VariablePicker
-                                value={inp.schemaPath}
-                                variables={schemaVariables}
-                                databaseSources={databaseSources}
-                                decisions={dmnModel.decisions}
-                                suggestedItems={nodeSuggestionContext?.inputPickerItems}
-                                suggestedGroupTitle="Related Schema Inputs"
-                                onSelect={(path, v) =>
-                                  updateLinkedDecision((d) => ({
-                                    ...d,
-                                    inputs: d.inputs.map((c) =>
-                                      c.id === inp.id
-                                        ? {
-                                            ...c,
-                                            schemaPath: path,
-                                            inputVariable:
-                                              path.split('.').pop() || c.inputVariable,
-                                            label: v?.friendlyName || c.label,
-                                            typeRef: v?.camundaType || c.typeRef,
-                                          }
-                                        : c
-                                    ),
-                                  }))
-                                }
-                                onCreateVariable={(newVar) => {
-                                  onCreateVariable(newVar);
-                                  updateLinkedDecision((d) => ({
-                                    ...d,
-                                    inputs: d.inputs.map((c) =>
-                                      c.id === inp.id
-                                        ? {
-                                            ...c,
-                                            schemaPath: newVar.path,
-                                            inputVariable:
-                                              newVar.path.split('.').pop() || c.inputVariable,
-                                            label: newVar.friendlyName || c.label,
-                                          }
-                                        : c
-                                    ),
-                                  }))
-                                }}
-                                compact
-                              />
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
 
@@ -7572,7 +7733,7 @@ export function BpmnWorkbench({
                           <button
                             type="button"
                             onClick={() =>
-                              updateLinkedDecision((d) => ({
+                              updateLinkedDecisionOutputs((d) => ({
                                 ...d,
                                 outputs: [
                                   ...d.outputs,
@@ -7586,83 +7747,125 @@ export function BpmnWorkbench({
                           </button>
                         </div>
                         <div className="space-y-2">
-                          {linkedDec.outputs.map((out) => (
-                            <div
-                              key={out.id}
-                              className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-2">
+                          {linkedDec.outputs.map((out) => {
+                            const vMeta = out.schemaPath
+                              ? varByPath.get(out.schemaPath)
+                              : undefined;
+                            const effectiveType = vMeta?.camundaType || out.typeRef;
+                            return (
+                              <div
+                                key={out.id}
+                                className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                                    <span className="text-[11px] font-semibold text-slate-800 truncate">
+                                      {vMeta?.friendlyName || out.label || out.name || 'Output'}
+                                    </span>
+                                    <span className="px-1 py-0.5 text-[9px] font-mono bg-emerald-100 text-emerald-800 rounded shrink-0">
+                                      {effectiveType}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={linkedDec.outputs.length <= 1}
+                                    onClick={() =>
+                                      updateLinkedDecisionOutputs((d) => ({
+                                        ...d,
+                                        outputs: d.outputs.filter((c) => c.id !== out.id),
+                                      }))
+                                    }
+                                    className="text-slate-400 hover:text-red-600 disabled:opacity-35 cursor-pointer shrink-0"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                                 <input
                                   type="text"
                                   value={out.name}
-                                  onChange={(e) =>
-                                    updateLinkedDecision((d) => ({
+                                  onChange={(e) => {
+                                    const nextName = e.target.value;
+                                    updateLinkedDecisionOutputs((d) => ({
                                       ...d,
                                       outputs: d.outputs.map((c) =>
-                                        c.id === out.id ? { ...c, name: e.target.value } : c
+                                        c.id === out.id ? { ...c, name: nextName } : c
+                                      ),
+                                    }));
+                                  }}
+                                  className="w-full px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
+                                  placeholder="outputName"
+                                />
+                                <VariablePicker
+                                  value={out.schemaPath}
+                                  variables={schemaVariables}
+                                  databaseSources={databaseSources}
+                                  decisions={dmnModel.decisions}
+                                  suggestedItems={nodeSuggestionContext?.outputPickerItems}
+                                  suggestedGroupTitle="Expected Schema Outputs"
+                                  allowCreateDmnOutput
+                                  onSelect={(path, v) =>
+                                    updateLinkedDecisionOutputs((d) => ({
+                                      ...d,
+                                      outputs: d.outputs.map((c) =>
+                                        c.id === out.id
+                                          ? {
+                                              ...c,
+                                              schemaPath: path,
+                                              name: path.split('.').pop() || c.name,
+                                              label: v?.friendlyName || c.label,
+                                              typeRef: v?.camundaType || c.typeRef,
+                                              allowedValues: v?.enumValues,
+                                            }
+                                          : c
                                       ),
                                     }))
                                   }
-                                  className="flex-1 px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
-                                  placeholder="outputName"
+                                  onCreateVariable={(newVar) => {
+                                    const outVar = {
+                                      ...newVar,
+                                      sourceKind: 'dmnOutput' as const,
+                                      sourceRef: linkedDec.id,
+                                    };
+                                    onCreateVariable(outVar);
+                                    const nextSchemaWithVar = addVariableToSchema(
+                                      schema,
+                                      outVar.path,
+                                      {
+                                        friendlyName: outVar.friendlyName,
+                                        type: outVar.type,
+                                        sourceKind: outVar.sourceKind,
+                                        sourceRef: outVar.sourceRef,
+                                        dbColumn: outVar.dbColumn,
+                                        enumValues: outVar.enumValues,
+                                        defaultValue: outVar.defaultValue,
+                                        description: outVar.description,
+                                        required: true,
+                                      }
+                                    );
+                                    updateLinkedDecisionOutputs(
+                                      (d) => ({
+                                        ...d,
+                                        outputs: d.outputs.map((c) =>
+                                          c.id === out.id
+                                            ? {
+                                                ...c,
+                                                schemaPath: newVar.path,
+                                                name: newVar.path.split('.').pop() || c.name,
+                                                label: newVar.friendlyName || c.label,
+                                                typeRef: toCamundaTypeRef(newVar.type),
+                                                allowedValues: newVar.enumValues,
+                                              }
+                                            : c
+                                        ),
+                                      }),
+                                      nextSchemaWithVar
+                                    );
+                                  }}
+                                  compact
                                 />
-                                <button
-                                  type="button"
-                                  disabled={linkedDec.outputs.length <= 1}
-                                  onClick={() =>
-                                    updateLinkedDecision((d) => ({
-                                      ...d,
-                                      outputs: d.outputs.filter((c) => c.id !== out.id),
-                                    }))
-                                  }
-                                  className="text-slate-400 hover:text-red-600 disabled:opacity-35 cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
                               </div>
-                              <VariablePicker
-                                value={out.schemaPath}
-                                variables={schemaVariables}
-                                databaseSources={databaseSources}
-                                decisions={dmnModel.decisions}
-                                suggestedItems={nodeSuggestionContext?.outputPickerItems}
-                                suggestedGroupTitle="Expected Schema Outputs"
-                                onSelect={(path, v) =>
-                                  updateLinkedDecision((d) => ({
-                                    ...d,
-                                    outputs: d.outputs.map((c) =>
-                                      c.id === out.id
-                                        ? {
-                                            ...c,
-                                            schemaPath: path,
-                                            name: path.split('.').pop() || c.name,
-                                            label: v?.friendlyName || c.label,
-                                            typeRef: v?.camundaType || c.typeRef,
-                                          }
-                                        : c
-                                    ),
-                                  }))
-                                }
-                                onCreateVariable={(newVar) => {
-                                  onCreateVariable(newVar);
-                                  updateLinkedDecision((d) => ({
-                                    ...d,
-                                    outputs: d.outputs.map((c) =>
-                                      c.id === out.id
-                                        ? {
-                                            ...c,
-                                            schemaPath: newVar.path,
-                                            name: newVar.path.split('.').pop() || c.name,
-                                            label: newVar.friendlyName || c.label,
-                                          }
-                                        : c
-                                    ),
-                                  }))
-                                }}
-                                compact
-                              />
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
@@ -8080,15 +8283,23 @@ export function BpmnWorkbench({
               />
 
               <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 flex items-center gap-1.5">
-                <span className="font-medium text-slate-800 truncate">
-                  {process.nodes.find((n) => n.id === selectedEdge.sourceId)?.name ||
-                    selectedEdge.sourceId}
-                </span>
-                <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
-                <span className="font-medium text-slate-800 truncate">
-                  {process.nodes.find((n) => n.id === selectedEdge.targetId)?.name ||
-                    selectedEdge.targetId}
-                </span>
+                {(() => {
+                  const sNode = process.nodes.find((n) => n.id === selectedEdge.sourceId);
+                  const tNode = process.nodes.find((n) => n.id === selectedEdge.targetId);
+                  return (
+                    <>
+                      <span className="font-medium text-slate-800 truncate">
+                        {(sNode ? resolveLiveNodeName(sNode) : undefined) ||
+                          selectedEdge.sourceId}
+                      </span>
+                      <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                      <span className="font-medium text-slate-800 truncate">
+                        {(tNode ? resolveLiveNodeName(tNode) : undefined) ||
+                          selectedEdge.targetId}
+                      </span>
+                    </>
+                  );
+                })()}
               </div>
 
               <div>

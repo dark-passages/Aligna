@@ -104,10 +104,28 @@ export function BottomDrawer({
 
   const xmlPreview = useMemo(() => {
     if (xmlTarget === 'bpmn' && activeProcess) {
-      return exportBpmnXml(activeProcess, engineProfile);
+      return exportBpmnXml(
+        activeProcess,
+        engineProfile,
+        project.dmnModel,
+        project.processes
+      );
     }
-    return exportDmnXml(project.dmnModel, engineProfile);
-  }, [xmlTarget, activeProcess, project.dmnModel, engineProfile]);
+    return exportDmnXml(
+      project.dmnModel,
+      engineProfile,
+      project.schema,
+      project.databaseSources
+    );
+  }, [
+    xmlTarget,
+    activeProcess,
+    project.dmnModel,
+    project.processes,
+    project.schema,
+    project.databaseSources,
+    engineProfile,
+  ]);
 
   useEffect(() => {
     if (!open || tab !== 'xml') return;

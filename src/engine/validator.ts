@@ -189,6 +189,33 @@ export function syncAllBpmnDecisionTasksWithDmn(
   return anyProcessChanged ? nextProcesses : processes;
 }
 
+/**
+ * Keeps all Call Activity node names continuously aligned with the referenced target process name.
+ */
+export function syncAllBpmnCallActivitiesWithProcesses(
+  processes: BpmnProcess[]
+): BpmnProcess[] {
+  const byKey = new Map<string, BpmnProcess>();
+  for (const p of processes) {
+    if (p.processKey) byKey.set(p.processKey, p);
+  }
+  let anyChanged = false;
+  const nextProcesses = processes.map((proc) => {
+    let procChanged = false;
+    const nextNodes = proc.nodes.map((node) => {
+      if (node.type !== 'callActivity' || !node.calledElement) return node;
+      const target = byKey.get(node.calledElement);
+      if (!target || !target.name || node.name === target.name) return node;
+      procChanged = true;
+      return { ...node, name: target.name };
+    });
+    if (!procChanged) return proc;
+    anyChanged = true;
+    return { ...proc, nodes: nextNodes };
+  });
+  return anyChanged ? nextProcesses : processes;
+}
+
 export function validateProject(project: WorkspaceProject): ValidationDiagnostic[] {
   const diagnostics: ValidationDiagnostic[] = [];
   const engineProfile: EngineTargetProfile = project.engineProfile || 'operaton';

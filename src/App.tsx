@@ -69,9 +69,11 @@ import {
   addVariableToSchema,
   flattenSchemaVariables,
   syncDecisionOutputObject,
+  syncDmnColumnsWithSchema,
 } from './engine/schemaSync';
 import {
   autoMapBusinessRuleTask,
+  syncAllBpmnCallActivitiesWithProcesses,
   syncAllBpmnDecisionTasksWithDmn,
   validateProject,
 } from './engine/validator';
@@ -225,6 +227,19 @@ export default function App() {
         if (!prev) return prev;
         let next = updater(prev);
         if (next === prev) return prev;
+        if (
+          next.schema !== prev.schema ||
+          next.databaseSources !== prev.databaseSources
+        ) {
+          const syncedDmn = syncDmnColumnsWithSchema(
+            next.dmnModel,
+            next.schema,
+            next.databaseSources
+          );
+          if (syncedDmn !== next.dmnModel) {
+            next = { ...next, dmnModel: syncedDmn };
+          }
+        }
         if (next.dmnModel !== prev.dmnModel) {
           const syncedProcesses = syncAllBpmnDecisionTasksWithDmn(
             next.processes,
@@ -232,6 +247,14 @@ export default function App() {
           );
           if (syncedProcesses !== next.processes) {
             next = { ...next, processes: syncedProcesses };
+          }
+        }
+        if (next.processes !== prev.processes) {
+          const syncedCallActivities = syncAllBpmnCallActivitiesWithProcesses(
+            next.processes
+          );
+          if (syncedCallActivities !== next.processes) {
+            next = { ...next, processes: syncedCallActivities };
           }
         }
         if (recordHistory) {
@@ -1651,6 +1674,10 @@ export default function App() {
               onCreateVariable={handleCreateVariableInline}
               onRequestReferenceCheck={handleRequestReferenceCheck}
               onFixDiagnostic={handleFixDiagnostic}
+              onOpenDatabaseSources={() => {
+                setSchemaSubTab('databases');
+                setActiveMode('schema');
+              }}
             />
           )}
 
@@ -1685,6 +1712,14 @@ export default function App() {
               onChangeDmnModel={(nextDmn) =>
                 commitProjectUpdate((prev) => ({ ...prev, dmnModel: nextDmn }))
               }
+              onChangeDmnAndSchema={(nextDmn, nextSchema) =>
+                commitProjectUpdate((prev) => ({
+                  ...prev,
+                  dmnModel: nextDmn,
+                  schema: nextSchema,
+                }))
+              }
+              onSyncVariableFriendlyName={handleSyncLinkedVariableFriendlyName}
               onCreateTaskWithDecision={(nextProc, nextDmn, nextSchema, newNodeId) => {
                 commitProjectUpdate((prev) => ({
                   ...prev,
