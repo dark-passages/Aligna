@@ -54,10 +54,10 @@ import { getObjectColorPreset } from '../engine/objectColors';
 import {
   CanvasViewportBox,
   clampPopupToViewport,
-  findPolylinePointAtT,
   intersectRayWithShapePerimeter,
   movePolylineJoint,
   PerimeterShape,
+  placeConnectionPopupMenu,
 } from '../engine/orthogonalRouting';
 import {
   addVariableToSchema,
@@ -6685,11 +6685,17 @@ export function DmnDrdWorkbench({
                       pts.waypoints && pts.waypoints.length >= 2
                         ? pts.waypoints
                         : [pts.p1, pts.p2];
-                    const midRes = findPolylinePointAtT(fullPts, 0.5);
-                    const { left, top } = clampPopupToViewport(
-                      { x: midRes.point.x - 4, y: midRes.point.y - 16, w: 8, h: 32 },
+                    const gripBoxes = fullPts.slice(1, -1).map((p) => ({
+                      x: p.x - 10,
+                      y: p.y - 10,
+                      w: 20,
+                      h: 20,
+                    }));
+                    const { left, top } = placeConnectionPopupMenu(
+                      fullPts,
                       { w: 40, h: 36 },
-                      canvasViewport
+                      canvasViewport,
+                      { gripBoxes }
                     );
                     return (
                       <div
@@ -6728,11 +6734,17 @@ export function DmnDrdWorkbench({
                   (() => {
                     const pts = computeDrdAssocPts(selectedAssociation);
                     if (!pts || pts.length < 2) return null;
-                    const midRes = findPolylinePointAtT(pts, 0.5);
-                    const { left, top } = clampPopupToViewport(
-                      { x: midRes.point.x - 4, y: midRes.point.y - 16, w: 8, h: 32 },
+                    const gripBoxes = pts.slice(1, -1).map((p) => ({
+                      x: p.x - 10,
+                      y: p.y - 10,
+                      w: 20,
+                      h: 20,
+                    }));
+                    const { left, top } = placeConnectionPopupMenu(
+                      pts,
                       { w: 40, h: 36 },
-                      canvasViewport
+                      canvasViewport,
+                      { gripBoxes }
                     );
                     return (
                       <div

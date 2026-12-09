@@ -53,16 +53,20 @@ import {
   CanvasViewportBox,
   clampPopupToViewport,
   computeEdgeLabelLayout,
+  dragOrthogonalSegment,
   findNonOverlappingDefaultSlashPos,
-  findPolylineMidpointWithSegment,
   getBpmnShapeKind,
   getEdgeOrthogonalPoints,
+  getEdgeSegments,
   intersectRayWithShapePerimeter,
   movePolylineJoint,
   NodeRect,
   PerimeterShape,
+  placeConnectionPopupMenu,
   projectPointToPolylineT,
   rebaseOrthogonalWaypointsForMove,
+  simplifyOrthogonalPoints,
+  snapEndpointsToShapePerimeter,
 } from '../engine/orthogonalRouting';
 import {
   addVariableToSchema,
@@ -1008,8 +1012,19 @@ export function BpmnWorkbench({
       assocStartRoutes?: Record<string, DiagramPoint[]>;
     }) | null
   >(null);
+  const [draggingEdgeSegment, setDraggingEdgeSegment] = useState<{
+    edgeId: string;
+    segIndex: number;
+    orientation: 'horizontal' | 'vertical';
+    startX: number;
+    startY: number;
+    moved: boolean;
+    basePts: DiagramPoint[];
+    srcRect: NodeRect;
+    tgtRect: NodeRect;
+  } | null>(null);
   const [draggingEdgeJoint, setDraggingEdgeJoint] = useState<{
-    kind: 'edge' | 'association';
+    kind: 'association';
     id: string;
     jointIndex: number;
     basePts: DiagramPoint[];
@@ -1019,7 +1034,7 @@ export function BpmnWorkbench({
     tgtIsAnn?: boolean;
   } | null>(null);
   const [pendingEdgeLineJoint, setPendingEdgeLineJoint] = useState<{
-    kind: 'edge' | 'association';
+    kind: 'association';
     id: string;
     segIndex: number;
     startX: number;
@@ -2654,6 +2669,39 @@ export function BpmnWorkbench({
       return;
     }
 
+    if (draggingEdgeSegment) {
+      const rect = svgRef.current.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      if (
+        !draggingEdgeSegment.moved &&
+        Math.hypot(mx - draggingEdgeSegment.startX, my - draggingEdgeSegment.startY) < 2
+      ) {
+        return;
+      }
+      didDragRef.current = true;
+      if (!draggingEdgeSegment.moved) {
+        onSelectElement(draggingEdgeSegment.edgeId);
+        setDraggingEdgeSegment((prev) => (prev ? { ...prev, moved: true } : prev));
+      }
+      const targetCoord = draggingEdgeSegment.orientation === 'horizontal' ? my : mx;
+      const nextPts = dragOrthogonalSegment(
+        draggingEdgeSegment.basePts,
+        draggingEdgeSegment.segIndex,
+        draggingEdgeSegment.orientation,
+        targetCoord,
+        draggingEdgeSegment.srcRect,
+        draggingEdgeSegment.tgtRect
+      );
+      onChangeProcess({
+        ...process,
+        edges: process.edges.map((ed) =>
+          ed.id === draggingEdgeSegment.edgeId ? { ...ed, waypoints: nextPts } : ed
+        ),
+      });
+      return;
+    }
+
     if (pendingEdgeLineJoint) {
       const rect = svgRef.current.getBoundingClientRect();
       const mx = e.clientX - rect.left;
@@ -2684,21 +2732,12 @@ export function BpmnWorkbench({
           tgtIsAnn: pendingEdgeLineJoint.tgtIsAnn,
         });
         setPendingEdgeLineJoint(null);
-        if (pendingEdgeLineJoint.kind === 'edge') {
-          onChangeProcess({
-            ...process,
-            edges: process.edges.map((ed) =>
-              ed.id === pendingEdgeLineJoint.id ? { ...ed, waypoints: nextPts } : ed
-            ),
-          });
-        } else {
-          onChangeProcess({
-            ...process,
-            associations: (process.associations || []).map((a) =>
-              a.id === pendingEdgeLineJoint.id ? { ...a, waypoints: nextPts } : a
-            ),
-          });
-        }
+        onChangeProcess({
+          ...process,
+          associations: (process.associations || []).map((a) =>
+            a.id === pendingEdgeLineJoint.id ? { ...a, waypoints: nextPts } : a
+          ),
+        });
       }
       return;
     }
@@ -2717,21 +2756,12 @@ export function BpmnWorkbench({
         draggingEdgeJoint.srcIsAnn,
         draggingEdgeJoint.tgtIsAnn
       );
-      if (draggingEdgeJoint.kind === 'edge') {
-        onChangeProcess({
-          ...process,
-          edges: process.edges.map((ed) =>
-            ed.id === draggingEdgeJoint.id ? { ...ed, waypoints: nextPts } : ed
-          ),
-        });
-      } else {
-        onChangeProcess({
-          ...process,
-          associations: (process.associations || []).map((a) =>
-            a.id === draggingEdgeJoint.id ? { ...a, waypoints: nextPts } : a
-          ),
-        });
-      }
+      onChangeProcess({
+        ...process,
+        associations: (process.associations || []).map((a) =>
+          a.id === draggingEdgeJoint.id ? { ...a, waypoints: nextPts } : a
+        ),
+      });
       return;
     }
 
@@ -3014,6 +3044,25 @@ export function BpmnWorkbench({
         onSelectElement(hits[0] || null);
       }
       setMarquee(null);
+    }
+    if (draggingEdgeSegment) {
+      if (draggingEdgeSegment.moved) {
+        const draggedEdge = process.edges.find((ed) => ed.id === draggingEdgeSegment.edgeId);
+        if (draggedEdge?.waypoints && draggedEdge.waypoints.length >= 2) {
+          const cleaned = snapEndpointsToShapePerimeter(
+            simplifyOrthogonalPoints(draggedEdge.waypoints),
+            draggingEdgeSegment.srcRect,
+            draggingEdgeSegment.tgtRect
+          );
+          onChangeProcess({
+            ...process,
+            edges: process.edges.map((ed) =>
+              ed.id === draggingEdgeSegment.edgeId ? { ...ed, waypoints: cleaned } : ed
+            ),
+          });
+        }
+      }
+      setDraggingEdgeSegment(null);
     }
     if (pendingEdgeLineJoint) {
       setPendingEdgeLineJoint(null);
@@ -3580,7 +3629,15 @@ export function BpmnWorkbench({
                 ref={svgRef}
                 width={canvasWidth}
                 height={canvasHeight}
-                className={`block ${draggingEdgeJoint ? 'cursor-move' : ''}`}
+                className={`block ${
+                  draggingEdgeSegment
+                    ? draggingEdgeSegment.orientation === 'horizontal'
+                      ? 'cursor-ns-resize'
+                      : 'cursor-ew-resize'
+                    : draggingEdgeJoint
+                    ? 'cursor-move'
+                    : ''
+                }`}
                 onMouseDown={(e) => {
                   didDragRef.current = false;
                   if (e.target === svgRef.current && !isConnectMode) {
@@ -5117,7 +5174,7 @@ export function BpmnWorkbench({
                     );
                   })}
 
-                {/* Layer 5b: Orthogonal Rounded Sequence Flows with Draggable Joints */}
+                {/* Layer 5b: Orthogonal Rounded Sequence Flows with Draggable Segments */}
                 {(() => {
                   const computedEdges = visibleEdges
                     .map((edge) => {
@@ -5143,32 +5200,6 @@ export function BpmnWorkbench({
                         isGateway: isGatewayType(tgt.type),
                         shape: getBpmnShapeKind(tgt.type),
                       };
-                      const srcShape: PerimeterShape = {
-                        x: srcRect.x,
-                        y: srcRect.y,
-                        w: srcRect.w,
-                        h: srcRect.h,
-                        shape: srcRect.shape || 'rect',
-                        cornerRadius:
-                          srcRect.shape === 'rect'
-                            ? src.type === 'subProcess'
-                              ? 10
-                              : 8
-                            : undefined,
-                      };
-                      const tgtShape: PerimeterShape = {
-                        x: tgtRect.x,
-                        y: tgtRect.y,
-                        w: tgtRect.w,
-                        h: tgtRect.h,
-                        shape: tgtRect.shape || 'rect',
-                        cornerRadius:
-                          tgtRect.shape === 'rect'
-                            ? tgt.type === 'subProcess'
-                              ? 10
-                              : 8
-                            : undefined,
-                      };
 
                       const pts = getEdgeOrthogonalPoints(
                         edge.waypoints,
@@ -5177,14 +5208,15 @@ export function BpmnWorkbench({
                         buildEdgeObstacles(new Set([src.id, tgt.id]))
                       );
                       if (pts.length < 2) return null;
-                      return { edge, srcShape, tgtShape, pts };
+                      return { edge, srcRect, tgtRect, pts };
                     })
                     .filter((item): item is NonNullable<typeof item> => Boolean(item));
 
-                  return computedEdges.map(({ edge, srcShape, tgtShape, pts }) => {
+                  return computedEdges.map(({ edge, srcRect, tgtRect, pts }) => {
                     const pathD = buildRoundedOrthogonalPath(pts, 10);
                     const startPt = pts[0];
                     const endPt = pts[pts.length - 1];
+                    const segments = getEdgeSegments(pts);
 
                     const isSel = selectedElementId === edge.id;
                     const edgeErrors = (diagnosticsByTarget.get(edge.id) || []).filter(
@@ -5227,6 +5259,29 @@ export function BpmnWorkbench({
                     });
                   };
 
+                  const startEdgeSegmentDrag = (
+                    e: React.MouseEvent,
+                    segIndex: number,
+                    orientation: 'horizontal' | 'vertical'
+                  ) => {
+                    if (e.button !== 0 || isConnectMode) return;
+                    e.stopPropagation();
+                    if (!svgRef.current) return;
+                    const rect = svgRef.current.getBoundingClientRect();
+                    didDragRef.current = false;
+                    setDraggingEdgeSegment({
+                      edgeId: edge.id,
+                      segIndex,
+                      orientation,
+                      startX: e.clientX - rect.left,
+                      startY: e.clientY - rect.top,
+                      moved: false,
+                      basePts: pts.map((p) => ({ ...p })),
+                      srcRect,
+                      tgtRect,
+                    });
+                  };
+
                   return (
                     <g
                       key={edge.id}
@@ -5251,88 +5306,76 @@ export function BpmnWorkbench({
                         }
                       />
 
-                      {/* Per-segment hit targets: drag on line creates a new movable joint */}
-                      {pts.slice(0, -1).map((segStart, segIdx) => {
-                        const segEnd = pts[segIdx + 1];
-                        return (
-                          <line
-                            key={`${edge.id}_seg_${segIdx}`}
-                            x1={segStart.x}
-                            y1={segStart.y}
-                            x2={segEnd.x}
-                            y2={segEnd.y}
-                            stroke="transparent"
-                            strokeWidth={14}
-                            className="cursor-crosshair"
-                            onMouseDown={(e) => {
-                              if (e.button !== 0 || isConnectMode) return;
-                              e.stopPropagation();
-                              if (!svgRef.current) return;
-                              const rect = svgRef.current.getBoundingClientRect();
-                              didDragRef.current = false;
-                              setPendingEdgeLineJoint({
-                                kind: 'edge',
-                                id: edge.id,
-                                segIndex: segIdx,
-                                startX: e.clientX - rect.left,
-                                startY: e.clientY - rect.top,
-                                basePts: pts.map((p) => ({ ...p })),
-                                srcShape,
-                                tgtShape,
-                              });
-                            }}
-                          />
-                        );
-                      })}
+                      {/* Per-segment hit targets: drag horizontally/vertically while keeping strict orthogonality */}
+                      {segments.map((seg) => (
+                        <line
+                          key={`${edge.id}_seg_${seg.index}`}
+                          x1={seg.p1.x}
+                          y1={seg.p1.y}
+                          x2={seg.p2.x}
+                          y2={seg.p2.y}
+                          stroke="transparent"
+                          strokeWidth={14}
+                          className={
+                            isConnectMode
+                              ? 'cursor-pointer'
+                              : seg.orientation === 'horizontal'
+                              ? 'cursor-ns-resize'
+                              : 'cursor-ew-resize'
+                          }
+                          onMouseDown={(e) =>
+                            startEdgeSegmentDrag(e, seg.index, seg.orientation)
+                          }
+                        />
+                      ))}
 
-                      {/* Movable Joint Dots + Reconnectable Start & End Handles */}
+                      {/* Orthogonal Segment Drag Grips + Reconnectable Start & End Handles */}
                       {isSel && !isConnectMode && (
                         <>
-                          {pts.slice(1, -1).map((jointPt, jOffset) => {
-                            const jointIdx = jOffset + 1;
-                            return (
-                              <circle
-                                key={`${edge.id}_joint_${jointIdx}`}
-                                cx={jointPt.x}
-                                cy={jointPt.y}
-                                r={5.5}
-                                fill="#2563eb"
-                                stroke="#ffffff"
-                                strokeWidth={1.75}
-                                className="cursor-move"
-                                onClick={(e) => e.stopPropagation()}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  const remaining = pts.filter((_, idx) => idx !== jointIdx);
-                                  onChangeProcess({
-                                    ...process,
-                                    edges: process.edges.map((ed) =>
-                                      ed.id === edge.id
-                                        ? {
-                                            ...ed,
-                                            waypoints:
-                                              remaining.length > 2 ? remaining : undefined,
-                                          }
-                                        : ed
-                                    ),
-                                  });
-                                }}
-                                onMouseDown={(e) => {
-                                  if (e.button !== 0) return;
-                                  e.stopPropagation();
-                                  didDragRef.current = false;
-                                  setDraggingEdgeJoint({
-                                    kind: 'edge',
-                                    id: edge.id,
-                                    jointIndex: jointIdx,
-                                    basePts: pts.map((p) => ({ ...p })),
-                                    srcShape,
-                                    tgtShape,
-                                  });
-                                }}
-                              />
-                            );
-                          })}
+                          {segments
+                            .filter((seg) => {
+                              const isTerminal =
+                                seg.index === 0 || seg.index === pts.length - 2;
+                              return isTerminal ? seg.length >= 22 : seg.length >= 12;
+                            })
+                            .map((seg) => {
+                              const mx = (seg.p1.x + seg.p2.x) / 2;
+                              const my = (seg.p1.y + seg.p2.y) / 2;
+                              const isHoriz = seg.orientation === 'horizontal';
+                              const rw = isHoriz ? 16 : 6;
+                              const rh = isHoriz ? 6 : 16;
+                              return (
+                                <rect
+                                  key={`${edge.id}_seghandle_${seg.index}`}
+                                  x={mx - rw / 2}
+                                  y={my - rh / 2}
+                                  width={rw}
+                                  height={rh}
+                                  rx={3}
+                                  fill="#2563eb"
+                                  stroke="#ffffff"
+                                  strokeWidth={1.5}
+                                  className={
+                                    isHoriz ? 'cursor-ns-resize' : 'cursor-ew-resize'
+                                  }
+                                  onClick={(e) => e.stopPropagation()}
+                                  onDoubleClick={(e) => {
+                                    e.stopPropagation();
+                                    onChangeProcess({
+                                      ...process,
+                                      edges: process.edges.map((ed) =>
+                                        ed.id === edge.id
+                                          ? { ...ed, waypoints: undefined }
+                                          : ed
+                                      ),
+                                    });
+                                  }}
+                                  onMouseDown={(e) =>
+                                    startEdgeSegmentDrag(e, seg.index, seg.orientation)
+                                  }
+                                />
+                              );
+                            })}
                           <circle
                             cx={startPt.x}
                             cy={startPt.y}
@@ -5626,6 +5669,7 @@ export function BpmnWorkbench({
                 !draggingPool &&
                 !draggingAnnotation &&
                 !resizingBox &&
+                !draggingEdgeSegment &&
                 !draggingEdgeJoint &&
                 !draggingEdgeLabel &&
                 !draggingEdgeEnd &&
@@ -5744,6 +5788,7 @@ export function BpmnWorkbench({
                 !draggingPool &&
                 !draggingAnnotation &&
                 !resizingBox &&
+                !draggingEdgeSegment &&
                 !draggingEdgeJoint &&
                 !draggingEdgeLabel &&
                 !draggingEdgeEnd &&
@@ -5775,7 +5820,19 @@ export function BpmnWorkbench({
                     },
                     buildEdgeObstacles(new Set([src.id, tgt.id]))
                   );
-                  const mid = findPolylineMidpointWithSegment(pts).point;
+                  const segments = getEdgeSegments(pts);
+                  const gripBoxes = segments.map((seg) => {
+                    const mx = (seg.p1.x + seg.p2.x) / 2;
+                    const my = (seg.p1.y + seg.p2.y) / 2;
+                    const rw = seg.orientation === 'horizontal' ? 16 : 6;
+                    const rh = seg.orientation === 'horizontal' ? 6 : 16;
+                    return {
+                      x: mx - rw / 2 - 4,
+                      y: my - rh / 2 - 4,
+                      w: rw + 8,
+                      h: rh + 8,
+                    };
+                  });
                   const rawLabel = (
                     selectedEdge.name ||
                     (selectedEdge.isDefault
@@ -5785,18 +5842,19 @@ export function BpmnWorkbench({
                   const labelLayout = rawLabel
                     ? computeEdgeLabelLayout(rawLabel, pts, selectedEdge.labelT ?? 0.5)
                     : null;
-                  const anchorBox = labelLayout
+                  const labelBox = labelLayout
                     ? {
                         x: labelLayout.x - labelLayout.boxW / 2,
                         y: labelLayout.y - labelLayout.boxH / 2,
                         w: labelLayout.boxW,
                         h: labelLayout.boxH,
                       }
-                    : { x: mid.x - 4, y: mid.y - 16, w: 8, h: 32 };
-                  const { left: menuX, top: menuY } = clampPopupToViewport(
-                    anchorBox,
+                    : null;
+                  const { left: menuX, top: menuY } = placeConnectionPopupMenu(
+                    pts,
                     { w: 40, h: 36 },
-                    canvasViewport
+                    canvasViewport,
+                    { labelBox, gripBoxes }
                   );
                   return (
                     <div
@@ -5822,6 +5880,7 @@ export function BpmnWorkbench({
                 !draggingPool &&
                 !draggingAnnotation &&
                 !resizingBox &&
+                !draggingEdgeSegment &&
                 !draggingEdgeJoint &&
                 !draggingEdgeLabel &&
                 !draggingEdgeEnd &&
@@ -5830,11 +5889,17 @@ export function BpmnWorkbench({
                 (() => {
                   const pts = computeAssociationPoints(selectedAssociation);
                   if (!pts || pts.length < 2) return null;
-                  const mid = polylineMidpoint(pts);
-                  const { left: menuX, top: menuY } = clampPopupToViewport(
-                    { x: mid.x - 4, y: mid.y - 16, w: 8, h: 32 },
+                  const gripBoxes = pts.slice(1, -1).map((p) => ({
+                    x: p.x - 10,
+                    y: p.y - 10,
+                    w: 20,
+                    h: 20,
+                  }));
+                  const { left: menuX, top: menuY } = placeConnectionPopupMenu(
+                    pts,
                     { w: 40, h: 36 },
-                    canvasViewport
+                    canvasViewport,
+                    { gripBoxes }
                   );
                   return (
                     <div
@@ -5860,6 +5925,7 @@ export function BpmnWorkbench({
                 !draggingPool &&
                 !draggingAnnotation &&
                 !resizingBox &&
+                !draggingEdgeSegment &&
                 !draggingEdgeJoint &&
                 !draggingEdgeLabel &&
                 !draggingEdgeEnd &&
@@ -5919,6 +5985,7 @@ export function BpmnWorkbench({
                 !draggingPool &&
                 !draggingAnnotation &&
                 !resizingBox &&
+                !draggingEdgeSegment &&
                 !draggingEdgeJoint &&
                 !draggingEdgeLabel &&
                 !draggingEdgeEnd &&
@@ -5972,6 +6039,7 @@ export function BpmnWorkbench({
                 !draggingPool &&
                 !draggingAnnotation &&
                 !resizingBox &&
+                !draggingEdgeSegment &&
                 !draggingEdgeJoint &&
                 !draggingEdgeLabel &&
                 !draggingEdgeEnd &&

@@ -1194,21 +1194,8 @@ export function getEdgeOrthogonalPoints(
   obstacles: NodeRect[] = []
 ): DiagramPoint[] {
   if (waypoints && waypoints.length >= 2) {
-    if (isOrthogonalPolyline(waypoints)) {
-      const ortho = ensureOrthogonalPoints(waypoints);
-      return snapEndpointsToShapePerimeter(ortho, src, tgt);
-    }
-    const next = waypoints.map((p) => ({ x: roundCoord(p.x), y: roundCoord(p.y) }));
-    const n = next.length;
-    next[0] = intersectRayWithShapePerimeter(
-      src,
-      n === 2 ? { x: tgt.x + tgt.w / 2, y: tgt.y + tgt.h / 2 } : next[1]
-    );
-    next[n - 1] = intersectRayWithShapePerimeter(
-      tgt,
-      n === 2 ? { x: src.x + src.w / 2, y: src.y + src.h / 2 } : next[n - 2]
-    );
-    return next;
+    const ortho = ensureOrthogonalPoints(waypoints);
+    return snapEndpointsToShapePerimeter(ortho, src, tgt);
   }
   return computeDefaultOrthogonalWaypoints(src, tgt, obstacles);
 }
@@ -1245,25 +1232,9 @@ export function rebaseOrthogonalWaypointsForMove(
     }));
   }
 
-  let pts = basePts.map((p) => ({ ...p }));
-
-  // Preserve custom angled polylines without forcing 90-degree bends
-  if (!isOrthogonalPolyline(pts)) {
-    if (srcMoved) {
-      pts[0] = intersectRayWithShapePerimeter(
-        srcRect,
-        pts.length === 2 ? { x: tgtRect.x + tgtRect.w / 2, y: tgtRect.y + tgtRect.h / 2 } : pts[1]
-      );
-    }
-    if (tgtMoved) {
-      const last = pts.length - 1;
-      pts[last] = intersectRayWithShapePerimeter(
-        tgtRect,
-        pts.length === 2 ? { x: srcRect.x + srcRect.w / 2, y: srcRect.y + srcRect.h / 2 } : pts[last - 1]
-      );
-    }
-    return pts;
-  }
+  let pts = isOrthogonalPolyline(basePts)
+    ? basePts.map((p) => ({ ...p }))
+    : ensureOrthogonalPoints(basePts);
 
   // Handle single straight segment (2 points) moved at one end: preserve exit/entry direction
   if (pts.length === 2) {
@@ -1922,6 +1893,185 @@ export function clampPopupToViewport(
     left: Math.round(clamp(preferredLeft, visLeft, visRight)),
     top: Math.round(clamp(preferredTop, visTop, visBottom)),
   };
+}
+
+export interface ConnectionPopupAvoidBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function segmentIntersectsRect(
+  a: DiagramPoint,
+  b: DiagramPoint,
+  rx1: number,
+  ry1: number,
+  rx2: number,
+  ry2: number
+): boolean {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  let t0 = 0;
+  let t1 = 1;
+  const checks: [number, number][] = [
+    [-dx, a.x - rx1],
+    [dx, rx2 - a.x],
+    [-dy, a.y - ry1],
+    [dy, ry2 - a.y],
+  ];
+  for (const [p, q] of checks) {
+    if (Math.abs(p) < 1e-8) {
+      if (q < 0) return false;
+    } else {
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  return t0 <= t1;
+}
+
+/**
+ * Place a connection's floating mini-menu close to its midpoint/label while
+ * guaranteeing it does not cover endpoint handles, segment/joint grips, labels,
+ * or the connection line segments themselves.
+ */
+export function placeConnectionPopupMenu(
+  pts: DiagramPoint[],
+  menuSize: { w: number; h: number },
+  viewport: CanvasViewportBox | null,
+  options?: {
+    labelBox?: ConnectionPopupAvoidBox | null;
+    gripBoxes?: ConnectionPopupAvoidBox[];
+  }
+): { left: number; top: number } {
+  if (pts.length === 0) return { left: 8, top: 8 };
+  const midRes = findPolylinePointAtT(pts, 0.5);
+  const labelBox = options?.labelBox ?? null;
+  const anchorCenter: DiagramPoint = labelBox
+    ? { x: labelBox.x + labelBox.w / 2, y: labelBox.y + labelBox.h / 2 }
+    : midRes.point;
+
+  const avoidBoxes: ConnectionPopupAvoidBox[] = [];
+  const startPt = pts[0];
+  const endPt = pts[pts.length - 1];
+  avoidBoxes.push({ x: startPt.x - 10, y: startPt.y - 10, w: 20, h: 20 });
+  avoidBoxes.push({ x: endPt.x - 10, y: endPt.y - 10, w: 20, h: 20 });
+  for (const g of options?.gripBoxes || []) {
+    avoidBoxes.push(g);
+  }
+  if (labelBox) {
+    avoidBoxes.push(labelBox);
+  }
+
+  const visLeft = viewport && viewport.clientWidth > 0 ? viewport.scrollLeft + 8 : 8;
+  const visRight =
+    viewport && viewport.clientWidth > 0
+      ? Math.max(visLeft, viewport.scrollLeft + viewport.clientWidth - menuSize.w - 8)
+      : Infinity;
+  const visTop = viewport && viewport.clientHeight > 0 ? viewport.scrollTop + 8 : 8;
+  const visBottom =
+    viewport && viewport.clientHeight > 0
+      ? Math.max(visTop, viewport.scrollTop + viewport.clientHeight - menuSize.h - 8)
+      : Infinity;
+
+  const baseClearX = labelBox ? labelBox.w / 2 + 12 : 16;
+  const baseClearY = labelBox ? labelBox.h / 2 + 12 : 16;
+
+  const candidates: { x: number; y: number }[] = [];
+  if (midRes.segOrientation === 'horizontal') {
+    for (const dY of [baseClearY, baseClearY + 18, baseClearY + 38]) {
+      for (const dx of [0, -34, 34, -68, 68]) {
+        candidates.push({
+          x: anchorCenter.x + dx - menuSize.w / 2,
+          y: anchorCenter.y - dY - menuSize.h,
+        });
+        candidates.push({
+          x: anchorCenter.x + dx - menuSize.w / 2,
+          y: anchorCenter.y + dY,
+        });
+      }
+    }
+    candidates.push(
+      { x: anchorCenter.x + baseClearX, y: anchorCenter.y - menuSize.h / 2 },
+      { x: anchorCenter.x - baseClearX - menuSize.w, y: anchorCenter.y - menuSize.h / 2 }
+    );
+  } else {
+    for (const dX of [baseClearX, baseClearX + 18, baseClearX + 38]) {
+      for (const dy of [0, -32, 32, -64, 64]) {
+        candidates.push({
+          x: anchorCenter.x + dX,
+          y: anchorCenter.y + dy - menuSize.h / 2,
+        });
+        candidates.push({
+          x: anchorCenter.x - dX - menuSize.w,
+          y: anchorCenter.y + dy - menuSize.h / 2,
+        });
+      }
+    }
+    candidates.push(
+      { x: anchorCenter.x - menuSize.w / 2, y: anchorCenter.y - baseClearY - menuSize.h },
+      { x: anchorCenter.x - menuSize.w / 2, y: anchorCenter.y + baseClearY }
+    );
+  }
+
+  candidates.push(
+    { x: anchorCenter.x + baseClearX, y: anchorCenter.y - baseClearY - menuSize.h },
+    { x: anchorCenter.x - baseClearX - menuSize.w, y: anchorCenter.y - baseClearY - menuSize.h },
+    { x: anchorCenter.x + baseClearX, y: anchorCenter.y + baseClearY },
+    { x: anchorCenter.x - baseClearX - menuSize.w, y: anchorCenter.y + baseClearY }
+  );
+
+  let bestLeft = Math.round(clamp(anchorCenter.x - menuSize.w / 2, visLeft, visRight));
+  let bestTop = Math.round(clamp(anchorCenter.y - baseClearY - menuSize.h, visTop, visBottom));
+  let bestScore = Infinity;
+
+  candidates.forEach((cand, idx) => {
+    const left = Math.round(clamp(cand.x, visLeft, visRight));
+    const top = Math.round(clamp(cand.y, visTop, visBottom));
+    const mx1 = left - 4;
+    const my1 = top - 4;
+    const mx2 = left + menuSize.w + 4;
+    const my2 = top + menuSize.h + 4;
+
+    let penalty = 0;
+    for (const box of avoidBoxes) {
+      const bx1 = box.x;
+      const by1 = box.y;
+      const bx2 = box.x + box.w;
+      const by2 = box.y + box.h;
+      const ox = Math.min(mx2, bx2) - Math.max(mx1, bx1);
+      const oy = Math.min(my2, by2) - Math.max(my1, by1);
+      if (ox > 0 && oy > 0) {
+        penalty += 1_000_000 + ox * oy * 100;
+      }
+    }
+
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (segmentIntersectsRect(pts[i], pts[i + 1], mx1, my1, mx2, my2)) {
+        penalty += 10_000;
+        break;
+      }
+    }
+
+    const cx = left + menuSize.w / 2;
+    const cy = top + menuSize.h / 2;
+    const dist = Math.hypot(cx - anchorCenter.x, cy - anchorCenter.y);
+    const totalScore = penalty + dist + idx * 0.5;
+    if (totalScore < bestScore) {
+      bestScore = totalScore;
+      bestLeft = left;
+      bestTop = top;
+    }
+  });
+
+  return { left: bestLeft, top: bestTop };
 }
 
 function distPointToSegment(
