@@ -85,10 +85,19 @@ export function autoMapBusinessRuleTask(
     autoMapped: true,
   }));
 
-  const isCollect = decision.hitPolicy === 'COLLECT' || decision.hitPolicy === 'RULE ORDER';
+  const isExpression = decision.decisionKind === 'literalExpression';
+  const expectedType: BpmnNode['type'] = isExpression
+    ? 'expressionTask'
+    : 'businessRuleTask';
+
+  const isCollect =
+    !isExpression &&
+    (decision.hitPolicy === 'COLLECT' || decision.hitPolicy === 'RULE ORDER');
   const mapDecisionResult =
     decision.mapDecisionResult ||
-    (isCollect
+    (isExpression
+      ? 'singleEntry'
+      : isCollect
       ? 'resultList'
       : decision.outputs.length <= 1
       ? 'singleEntry'
@@ -124,6 +133,7 @@ export function autoMapBusinessRuleTask(
 
   return {
     ...node,
+    type: expectedType,
     name: decision.name || node.name,
     decisionRef: decision.decisionKey,
     resultVariable,
@@ -170,7 +180,8 @@ export function syncAllBpmnDecisionTasksWithDmn(
       const synced = autoMapBusinessRuleTask(node, dmnModel);
       if (
         synced === node ||
-        (synced.name === node.name &&
+        (synced.type === node.type &&
+          synced.name === node.name &&
           synced.decisionRef === node.decisionRef &&
           synced.resultVariable === node.resultVariable &&
           synced.mapDecisionResult === node.mapDecisionResult &&
@@ -1159,43 +1170,70 @@ function validateBpmnProcess(
             processId: process.id,
           },
         });
-      } else if (!isFunctionalDesign) {
-        const requiredInputs = getTransitiveDmnInputs(dmnModel, linkedDecision.id);
-        const mappedSchemas = new Set(node.inputMappings.map((m) => m.schemaPath));
-        const missingInputs = requiredInputs.filter((req) => !mappedSchemas.has(req.schemaPath));
-
-        if (missingInputs.length > 0) {
+      } else {
+        const expectedType: BpmnNode['type'] =
+          linkedDecision.decisionKind === 'literalExpression'
+            ? 'expressionTask'
+            : 'businessRuleTask';
+        if (node.type !== expectedType) {
           diagnostics.push({
-            id: `diag_bpmn_brt_in_${node.id}`,
+            id: `diag_bpmn_brt_kind_${node.id}`,
             severity: 'error',
             scope: 'bpmn',
             targetId: node.id,
             processId: process.id,
-            title: `Missing DMN input mappings on "${node.name}"`,
-            message: `Decision "${linkedDecision.name}" requires ${missingInputs.map((m) => m.schemaPath).join(', ')}.`,
+            title: `Task type out of sync with "${linkedDecision.name}"`,
+            message: `"${linkedDecision.name}" is defined on the DRD as a ${
+              linkedDecision.decisionKind === 'literalExpression'
+                ? 'FEEL Expression'
+                : 'DMN Decision Table'
+            }.`,
             fixAction: {
-              label: 'Sync from DMN',
+              label: 'Sync from DRD',
               kind: 'autoMapBpmn',
               nodeId: node.id,
             },
           });
         }
 
-        if (!node.resultVariable) {
-          diagnostics.push({
-            id: `diag_bpmn_brt_res_${node.id}`,
-            severity: 'error',
-            scope: 'bpmn',
-            targetId: node.id,
-            processId: process.id,
-            title: `Missing resultVariable on "${node.name}"`,
-            message: 'Specify resultVariable or sync outputs from the linked DMN decision.',
-            fixAction: {
-              label: 'Sync from DMN',
-              kind: 'autoMapBpmn',
-              nodeId: node.id,
-            },
-          });
+        if (!isFunctionalDesign) {
+          const requiredInputs = getTransitiveDmnInputs(dmnModel, linkedDecision.id);
+          const mappedSchemas = new Set(node.inputMappings.map((m) => m.schemaPath));
+          const missingInputs = requiredInputs.filter((req) => !mappedSchemas.has(req.schemaPath));
+
+          if (missingInputs.length > 0) {
+            diagnostics.push({
+              id: `diag_bpmn_brt_in_${node.id}`,
+              severity: 'error',
+              scope: 'bpmn',
+              targetId: node.id,
+              processId: process.id,
+              title: `Missing DMN input mappings on "${node.name}"`,
+              message: `Decision "${linkedDecision.name}" requires ${missingInputs.map((m) => m.schemaPath).join(', ')}.`,
+              fixAction: {
+                label: 'Sync from DMN',
+                kind: 'autoMapBpmn',
+                nodeId: node.id,
+              },
+            });
+          }
+
+          if (!node.resultVariable) {
+            diagnostics.push({
+              id: `diag_bpmn_brt_res_${node.id}`,
+              severity: 'error',
+              scope: 'bpmn',
+              targetId: node.id,
+              processId: process.id,
+              title: `Missing resultVariable on "${node.name}"`,
+              message: 'Specify resultVariable or sync outputs from the linked DMN decision.',
+              fixAction: {
+                label: 'Sync from DMN',
+                kind: 'autoMapBpmn',
+                nodeId: node.id,
+              },
+            });
+          }
         }
       }
 

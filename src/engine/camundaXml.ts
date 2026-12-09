@@ -3142,10 +3142,12 @@ export function importCamundaFiles(
           const jobRetryTimeCycle = retryEl?.textContent?.trim() || undefined;
 
           const decisionRef = getCamundaAttr(el, 'decisionRef');
+          const linkedDec = decisionRef
+            ? decisions.find((d) => d.decisionKey === decisionRef)
+            : undefined;
           const resultVariable = getCamundaAttr(el, 'resultVariable');
           const mapDecisionResult = getCamundaAttr(el, 'mapDecisionResult') as CamundaMapDecisionResult | undefined;
           if (resultVariable) {
-            const linkedDec = decisions.find((d) => d.decisionKey === decisionRef);
             const alreadyHasDmnOutput = Boolean(
               linkedDec &&
                 schema.fields.some(
@@ -3164,13 +3166,18 @@ export function importCamundaFiles(
           }
 
           const docText = getDirectChildElements(el, 'documentation')[0]?.textContent?.trim();
-          const isExpressionTask =
+          const hasExpressionTaskExt =
             mappedType === 'businessRuleTask' &&
             extEls.some((ext) =>
               getElementsByLocalName(ext, 'property').some(
                 (p) => p.getAttribute('name') === 'taskKind' && p.getAttribute('value') === 'expressionTask'
               )
             );
+          const isExpressionTask =
+            mappedType === 'businessRuleTask' &&
+            (linkedDec
+              ? linkedDec.decisionKind === 'literalExpression'
+              : hasExpressionTaskExt);
           const resolvedType: BpmnNodeType = isExpressionTask ? 'expressionTask' : mappedType;
 
           const eventDefinition =

@@ -240,7 +240,7 @@ export default function App() {
             next = { ...next, dmnModel: syncedDmn };
           }
         }
-        if (next.dmnModel !== prev.dmnModel) {
+        if (next.dmnModel !== prev.dmnModel || next.processes !== prev.processes) {
           const syncedProcesses = syncAllBpmnDecisionTasksWithDmn(
             next.processes,
             next.dmnModel
@@ -390,7 +390,15 @@ export default function App() {
 
   const handleOpenProject = useCallback(
     (project: WorkspaceProject, summary?: ImportedFilesSummary) => {
-      const normalized = migrateInlineAnnotationsToObjects(project);
+      const migrated = migrateInlineAnnotationsToObjects(project);
+      const syncedProcesses = syncAllBpmnDecisionTasksWithDmn(
+        migrated.processes,
+        migrated.dmnModel
+      );
+      const normalized =
+        syncedProcesses !== migrated.processes
+          ? { ...migrated, processes: syncedProcesses }
+          : migrated;
       setActiveProject(normalized);
       setUndoStack([]);
       setRedoStack([]);

@@ -904,6 +904,21 @@ export function BpmnWorkbench({
     return node.name;
   };
 
+  const resolveEffectiveNodeType = (node: BpmnNode): BpmnNodeType => {
+    if (
+      (node.type === 'businessRuleTask' || node.type === 'expressionTask') &&
+      node.decisionRef
+    ) {
+      const linked = decisionByRef.get(node.decisionRef);
+      if (linked) {
+        return linked.decisionKind === 'literalExpression'
+          ? 'expressionTask'
+          : 'businessRuleTask';
+      }
+    }
+    return node.type;
+  };
+
   useEffect(() => {
     if (!selectedElementId) {
       setSelectedIds([]);
@@ -1272,6 +1287,7 @@ export function BpmnWorkbench({
     }
     for (const n of visibleNodes) {
       const box = getNodeBox(n);
+      const effType = resolveEffectiveNodeType(n);
       items.push({
         x: n.x,
         y: n.y,
@@ -1279,15 +1295,15 @@ export function BpmnWorkbench({
         height: box.h,
         hasError: hasTargetError(n.id),
         kind:
-          n.type === 'subProcess'
+          effType === 'subProcess'
             ? 'container'
-            : isEventType(n.type)
+            : isEventType(effType)
             ? 'event'
-            : isGatewayType(n.type)
+            : isGatewayType(effType)
             ? 'gateway'
-            : n.type === 'businessRuleTask'
+            : effType === 'businessRuleTask'
             ? 'decision'
-            : n.type === 'expressionTask'
+            : effType === 'expressionTask'
             ? 'expression'
             : 'node',
       });
@@ -4441,7 +4457,7 @@ export function BpmnWorkbench({
                     const strokeColor = hasErr
                       ? '#dc2626'
                       : isSel
-                      ? node.type === 'expressionTask'
+                      ? resolveEffectiveNodeType(node) === 'expressionTask'
                         ? '#6d28d9'
                         : '#2563eb'
                       : hasWarn
@@ -4783,13 +4799,22 @@ export function BpmnWorkbench({
                               topBound + 8,
                               Math.round(midY - titleBlockOffset)
                             );
+                            const linkedDecForNode =
+                              (node.type === 'businessRuleTask' ||
+                                node.type === 'expressionTask') &&
+                              node.decisionRef
+                                ? decisionByRef.get(node.decisionRef)
+                                : undefined;
+                            const isExprNode = linkedDecForNode
+                              ? linkedDecForNode.decisionKind === 'literalExpression'
+                              : node.type === 'expressionTask';
                             const compactBadge = box.w < 122;
                             const headerMaxWidth = Math.max(36, box.w - 34);
                             const rawFooterText =
                               node.type === 'businessRuleTask' ||
                               node.type === 'expressionTask'
                                 ? node.decisionRef ||
-                                  (node.type === 'expressionTask'
+                                  (isExprNode
                                     ? 'Unlinked FEEL'
                                     : 'Unlinked DMN')
                                 : node.type === 'callActivity'
@@ -4824,12 +4849,8 @@ export function BpmnWorkbench({
                                 {node.type === 'businessRuleTask' ||
                                 node.type === 'expressionTask' ? (
                                   (() => {
-                                    const linkedDec = dmnModel.decisions.find(
-                                      (d) =>
-                                        d.decisionKey === node.decisionRef ||
-                                        d.id === node.decisionRef
-                                    );
-                                    const isExpr = node.type === 'expressionTask';
+                                    const linkedDec = linkedDecForNode;
+                                    const isExpr = isExprNode;
                                     const badgeText = clampSvgSingleLine(
                                       isExpr
                                         ? compactBadge
@@ -6425,7 +6446,9 @@ export function BpmnWorkbench({
             </div>
           ))}
 
-          {selectedNode && (
+          {selectedNode && (() => {
+            const effectiveSelectedType = resolveEffectiveNodeType(selectedNode);
+            return (
             <div className="space-y-4">
               <div className="flex items-start gap-2">
                 <div className="min-w-0 flex-1">
@@ -6433,19 +6456,21 @@ export function BpmnWorkbench({
                     value={resolveLiveNodeName(selectedNode)}
                     placeholder="Unnamed Element"
                     subtitle={
-                      selectedNode.type === 'expressionTask'
+                      effectiveSelectedType === 'expressionTask'
                         ? 'Expression Task (FEEL)'
-                        : selectedNode.type === 'subProcess'
+                        : effectiveSelectedType === 'businessRuleTask'
+                        ? 'Business Rule Task (DMN)'
+                        : effectiveSelectedType === 'subProcess'
                         ? 'Sub-Process'
-                        : selectedNode.type === 'callActivity'
+                        : effectiveSelectedType === 'callActivity'
                         ? 'Call Activity'
-                        : selectedNode.type
+                        : effectiveSelectedType
                     }
                     ariaLabel="Rename BPMN element"
                     rightSlot={
-                      selectedNode.type === 'businessRuleTask' ? (
+                      effectiveSelectedType === 'businessRuleTask' ? (
                         <DmnTableIcon size={14} />
-                      ) : selectedNode.type === 'expressionTask' ? (
+                      ) : effectiveSelectedType === 'expressionTask' ? (
                         <ExpressionBracesIcon size={14} />
                       ) : undefined
                     }
@@ -6651,19 +6676,35 @@ export function BpmnWorkbench({
 
                 {!isEventType(selectedNode.type) &&
                   !isGatewayType(selectedNode.type) &&
-                  !isArtifactType(selectedNode.type) && (
+                  !isArtifactType(selectedNode.type) && (() => {
+                    const linkedDrdTask =
+                      (selectedNode.type === 'businessRuleTask' ||
+                        selectedNode.type === 'expressionTask') &&
+                      selectedNode.decisionRef
+                        ? decisionByRef.get(selectedNode.decisionRef)
+                        : undefined;
+                    return (
                     <div>
                       <label className="block text-[11px] font-medium text-slate-700 mb-1">
                         Task / Activity Type
                       </label>
                       <select
-                        value={selectedNode.type}
+                        value={effectiveSelectedType}
                         onChange={(e) => {
                           const nextType = e.target.value as BpmnNodeType;
                           updateNode(selectedNode.id, (n) => {
+                            const isDecisionNode =
+                              nextType === 'businessRuleTask' ||
+                              nextType === 'expressionTask';
                             const base: BpmnNode = {
                               ...n,
                               type: nextType,
+                              ...(isDecisionNode
+                                ? {}
+                                : {
+                                    decisionRef: undefined,
+                                    resultVariable: undefined,
+                                  }),
                               mapDecisionResult:
                                 nextType === 'businessRuleTask'
                                   ? n.mapDecisionResult || 'singleResult'
@@ -6679,11 +6720,7 @@ export function BpmnWorkbench({
                                   ? n.isExpanded ?? true
                                   : n.isExpanded,
                             };
-                            if (
-                              (nextType === 'businessRuleTask' ||
-                                nextType === 'expressionTask') &&
-                              base.decisionRef
-                            ) {
+                            if (isDecisionNode && base.decisionRef) {
                               return autoMapBusinessRuleTask(base, dmnModel);
                             }
                             return base;
@@ -6691,14 +6728,41 @@ export function BpmnWorkbench({
                         }}
                         className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
                       >
-                        {TASK_TYPE_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
+                        {TASK_TYPE_OPTIONS.map((opt) => {
+                          const conflictingDrdKind =
+                            Boolean(linkedDrdTask) &&
+                            (opt.value === 'businessRuleTask' ||
+                              opt.value === 'expressionTask') &&
+                            opt.value !== effectiveSelectedType;
+                          return (
+                            <option
+                              key={opt.value}
+                              value={opt.value}
+                              disabled={conflictingDrdKind}
+                            >
+                              {opt.label}
+                            </option>
+                          );
+                        })}
                       </select>
+                      {linkedDrdTask && (
+                        <p className="mt-1 text-[10px] text-slate-500">
+                          Type fetched from DRD definition{' '}
+                          <button
+                            type="button"
+                            onClick={() => onJumpToDecision(linkedDrdTask.id)}
+                            className="text-blue-600 hover:underline font-medium cursor-pointer"
+                          >
+                            {linkedDrdTask.name || linkedDrdTask.decisionKey}
+                          </button>{' '}
+                          ({linkedDrdTask.decisionKind === 'literalExpression'
+                            ? 'FEEL Expression'
+                            : 'DMN Decision Table'}).
+                        </p>
+                      )}
                     </div>
-                  )}
+                    );
+                  })()}
 
                 {isArtifactType(selectedNode.type) && (
                   <div>
@@ -6801,16 +6865,40 @@ export function BpmnWorkbench({
               {(selectedNode.type === 'businessRuleTask' ||
                 selectedNode.type === 'expressionTask') &&
                 (() => {
-                  const linkedDec = dmnModel.decisions.find(
-                    (d) =>
-                      d.decisionKey === selectedNode.decisionRef ||
-                      d.id === selectedNode.decisionRef
-                  );
-                  const isExpr =
-                    linkedDec?.decisionKind === 'literalExpression' ||
-                    selectedNode.type === 'expressionTask';
+                  const linkedDec = selectedNode.decisionRef
+                    ? decisionByRef.get(selectedNode.decisionRef)
+                    : undefined;
+                  const isExpr = linkedDec
+                    ? linkedDec.decisionKind === 'literalExpression'
+                    : selectedNode.type === 'expressionTask';
+                  const { drds } = ensureDmnDrds(dmnModel);
+                  const linkedDrd = linkedDec
+                    ? drds.find((g) => g.id === (linkedDec.drdId || drds[0]?.id)) || drds[0]
+                    : undefined;
+                  const extPrefix =
+                    engineProfile === 'camunda8'
+                      ? 'zeebe'
+                      : engineProfile === 'camunda7'
+                      ? 'camunda'
+                      : 'operaton';
+                  const drdDependencies = linkedDec
+                    ? sortByAlpha(
+                        dmnModel.requirements.filter(
+                          (r) => r.targetDecisionId === linkedDec.id
+                        ),
+                        (req) =>
+                          dmnModel.decisions.find((d) => d.id === req.sourceId)?.name ||
+                          dmnModel.inputData.find((i) => i.id === req.sourceId)?.name ||
+                          dmnModel.knowledgeSources.find((k) => k.id === req.sourceId)
+                            ?.name ||
+                          (dmnModel.businessKnowledgeModels || []).find(
+                            (b) => b.id === req.sourceId
+                          )?.name ||
+                          req.sourceId
+                      )
+                    : [];
                   const updateLinkedDecision = (
-                    fn: (d: typeof linkedDec & {}) => typeof linkedDec & {}
+                    fn: (d: NonNullable<typeof linkedDec>) => NonNullable<typeof linkedDec>
                   ) => {
                     if (!linkedDec) return;
                     onChangeDmnModel({
@@ -6850,13 +6938,27 @@ export function BpmnWorkbench({
                         <DecisionRefPicker
                           value={selectedNode.decisionRef || ''}
                           decisions={dmnModel.decisions}
-                          drds={ensureDmnDrds(dmnModel).drds}
+                          drds={drds}
                           placeholder={
                             isExpr
                               ? 'Select FEEL Expression...'
                               : 'Select DMN Decision Table...'
                           }
                           onSelect={(nextRef) => {
+                            if (!nextRef) {
+                              updateNode(selectedNode.id, (n) => ({
+                                ...n,
+                                decisionRef: undefined,
+                                resultVariable: undefined,
+                                inputMappings: n.inputMappings.filter(
+                                  (m) => !m.autoMapped
+                                ),
+                                outputMappings: n.outputMappings.filter(
+                                  (m) => !m.autoMapped
+                                ),
+                              }));
+                              return;
+                            }
                             const matchedDec = dmnModel.decisions.find(
                               (d) => d.decisionKey === nextRef || d.id === nextRef
                             );
@@ -6866,12 +6968,31 @@ export function BpmnWorkbench({
                                 decisionRef: nextRef,
                                 name: matchedDec ? matchedDec.name : selectedNode.name,
                                 resultVariable: undefined,
+                                mapDecisionResult: matchedDec?.mapDecisionResult,
                               },
                               dmnModel
                             );
                             updateNode(selectedNode.id, () => updated);
                           }}
                         />
+                        {linkedDec && linkedDrd && (
+                          <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                            <span className="truncate font-mono">
+                              ID: {linkedDec.decisionKey}
+                            </span>
+                            {onJumpToDrd ? (
+                              <button
+                                type="button"
+                                onClick={() => onJumpToDrd(linkedDrd.id, linkedDec.id)}
+                                className="text-blue-600 hover:underline shrink-0 cursor-pointer"
+                              >
+                                DRD: {linkedDrd.name}
+                              </button>
+                            ) : (
+                              <span className="shrink-0">DRD: {linkedDrd.name}</span>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       {linkedDec ? (
@@ -6895,13 +7016,33 @@ export function BpmnWorkbench({
                           </div>
 
                           {linkedDec.decisionKind === 'literalExpression' ? (
-                            <div className="p-2.5 bg-violet-50/60 border border-violet-200 rounded-md space-y-1">
-                              <p className="text-[10px] font-semibold text-violet-700">
-                                Language: FEEL
-                              </p>
-                              <p className="text-[11px] font-mono text-slate-800 truncate">
-                                {linkedDec.expressionText || '(empty expression)'}
-                              </p>
+                            <div className="p-2.5 bg-violet-50/60 border border-violet-200 rounded-md space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-semibold text-violet-700">
+                                  Language: {(linkedDec.expressionLanguage || 'feel').toUpperCase()}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => onJumpToDecision(linkedDec.id)}
+                                  className="text-[10px] font-medium text-violet-700 hover:underline cursor-pointer"
+                                >
+                                  Open FEEL Editor
+                                </button>
+                              </div>
+                              <textarea
+                                rows={3}
+                                value={linkedDec.expressionText || ''}
+                                onChange={(e) =>
+                                  updateLinkedDecision((d) => ({
+                                    ...d,
+                                    expressionLanguage: d.expressionLanguage || 'feel',
+                                    expressionText: e.target.value,
+                                  }))
+                                }
+                                spellCheck={false}
+                                placeholder="Enter FEEL expression..."
+                                className="w-full px-2 py-1.5 text-[11px] font-mono text-slate-900 bg-white border border-violet-200 rounded focus:outline-none focus:ring-2 focus:ring-violet-600"
+                              />
                             </div>
                           ) : (
                             <div className="grid grid-cols-2 gap-2">
@@ -6955,11 +7096,11 @@ export function BpmnWorkbench({
                           <div className="grid grid-cols-2 gap-2">
                             <div>
                               <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                                {linkedDec.outputs.length <= 1
+                                {isExpr || linkedDec.outputs.length <= 1
                                   ? 'Output Variable'
                                   : 'Result Object Variable'}
                               </label>
-                              {linkedDec.outputs.length <= 1 ? (
+                              {isExpr || linkedDec.outputs.length <= 1 ? (
                                 <div
                                   title="Derived from Output Parameter below"
                                   className="w-full px-2 py-1.5 text-xs font-mono text-emerald-800 bg-emerald-50/70 border border-emerald-200 rounded-md truncate"
@@ -6990,7 +7131,9 @@ export function BpmnWorkbench({
                               <select
                                 value={
                                   linkedDec.mapDecisionResult ||
-                                  (linkedDec.outputs.length <= 1 ? 'singleEntry' : 'singleResult')
+                                  (isExpr || linkedDec.outputs.length <= 1
+                                    ? 'singleEntry'
+                                    : 'singleResult')
                                 }
                                 onChange={(e) =>
                                   updateLinkedDecision((d) => ({
@@ -7012,7 +7155,7 @@ export function BpmnWorkbench({
                             <div className="grid grid-cols-2 gap-2">
                               <div>
                                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                                  historyTimeToLive
+                                  {extPrefix}:historyTimeToLive
                                 </label>
                                 <input
                                   type="text"
@@ -7029,7 +7172,7 @@ export function BpmnWorkbench({
                               </div>
                               <div>
                                 <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                                  versionTag
+                                  {extPrefix}:versionTag
                                 </label>
                                 <input
                                   type="text"
@@ -7043,6 +7186,71 @@ export function BpmnWorkbench({
                                   placeholder="v1.0.0"
                                   className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                                 />
+                              </div>
+                            </div>
+                          )}
+
+                          {drdDependencies.length > 0 && (
+                            <div className="space-y-1.5">
+                              <p className="text-[11px] font-medium text-slate-700">
+                                DRD Dependencies ({drdDependencies.length})
+                              </p>
+                              <div className="space-y-1">
+                                {drdDependencies.map((req) => {
+                                  const upDec = dmnModel.decisions.find(
+                                    (d) => d.id === req.sourceId
+                                  );
+                                  const upInp = dmnModel.inputData.find(
+                                    (i) => i.id === req.sourceId
+                                  );
+                                  const upKs = dmnModel.knowledgeSources.find(
+                                    (k) => k.id === req.sourceId
+                                  );
+                                  const upBkm = (
+                                    dmnModel.businessKnowledgeModels || []
+                                  ).find((b) => b.id === req.sourceId);
+                                  const depLabel =
+                                    upDec?.name ||
+                                    upInp?.name ||
+                                    upKs?.name ||
+                                    upBkm?.name ||
+                                    req.sourceId;
+                                  const depKind = upDec
+                                    ? upDec.decisionKind === 'literalExpression'
+                                      ? 'Expression'
+                                      : 'Decision'
+                                    : upInp
+                                    ? 'Input Data'
+                                    : upBkm
+                                    ? 'BKM'
+                                    : upKs
+                                    ? 'Knowledge'
+                                    : 'DRD';
+                                  return (
+                                    <div
+                                      key={req.id}
+                                      className="px-2 py-1 bg-slate-50 border border-slate-200 rounded flex items-center justify-between gap-2 text-[11px]"
+                                    >
+                                      <span className="truncate text-slate-800">
+                                        {depLabel}
+                                      </span>
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <span className="px-1 py-0.5 text-[9px] font-semibold uppercase bg-slate-200/80 text-slate-600 rounded">
+                                          {depKind}
+                                        </span>
+                                        {upDec && (
+                                          <button
+                                            type="button"
+                                            onClick={() => onJumpToDecision(upDec.id)}
+                                            className="text-[10px] text-blue-600 hover:underline cursor-pointer"
+                                          >
+                                            Open
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
                               </div>
                             </div>
                           )}
@@ -7681,12 +7889,13 @@ export function BpmnWorkbench({
                     );
                     onChangeDmnModel(syncedDmn);
                   };
+                  const isExpr = linkedDec.decisionKind === 'literalExpression';
                   return (
                     <div className="pt-3 border-t border-slate-200 space-y-4">
                       <div>
                         <div className="flex items-center justify-between mb-2">
                           <span className="text-xs font-semibold text-slate-800">
-                            DMN Input Parameters ({linkedDec.inputs.length})
+                            {isExpr ? 'Expression Input Parameters' : 'DMN Input Parameters'} ({linkedDec.inputs.length})
                           </span>
                           <button
                             type="button"
@@ -7706,8 +7915,9 @@ export function BpmnWorkbench({
                         </div>
                         <div className="space-y-2">
                           {linkedDec.inputs.map((inp) => {
+                            const isExprInput = inp.inputMode === 'expression';
                             const vMeta =
-                              inp.inputMode !== 'expression' && inp.schemaPath
+                              !isExprInput && inp.schemaPath
                                 ? varByPath.get(inp.schemaPath)
                                 : undefined;
                             const effectiveType = vMeta?.camundaType || inp.typeRef;
@@ -7721,6 +7931,11 @@ export function BpmnWorkbench({
                                     <span className="text-[11px] font-semibold text-slate-800 truncate">
                                       {vMeta?.friendlyName || inp.label || inp.inputVariable || 'Input'}
                                     </span>
+                                    {isExprInput && (
+                                      <span className="px-1 py-0.5 text-[9px] font-semibold bg-violet-100 text-violet-700 rounded shrink-0">
+                                        Expr
+                                      </span>
+                                    )}
                                     <span className="px-1 py-0.5 text-[9px] font-mono bg-slate-200/80 text-slate-700 rounded shrink-0">
                                       {effectiveType}
                                     </span>
@@ -7754,39 +7969,58 @@ export function BpmnWorkbench({
                                   className="w-full px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
                                   placeholder="inputVar"
                                 />
-                                <VariablePicker
-                                  value={inp.schemaPath}
-                                  variables={schemaVariables}
-                                  databaseSources={databaseSources}
-                                  decisions={dmnModel.decisions}
-                                  suggestedItems={nodeSuggestionContext?.inputPickerItems}
-                                  suggestedGroupTitle="Related Schema Inputs"
-                                  onSelect={(path, v) => bindLinkedInput(inp.id, path, v)}
-                                  onCreateVariable={(newVar) => {
-                                    onCreateVariable(newVar);
-                                    const fakeVar: FlattenedSchemaVariable = {
-                                      path: newVar.path,
-                                      friendlyName: newVar.friendlyName,
-                                      field: {
-                                        id: 'tmp',
-                                        name: newVar.path.split('.').pop() || newVar.path,
+                                {isExprInput ? (
+                                  <input
+                                    type="text"
+                                    value={inp.inputExpression || ''}
+                                    onChange={(e) =>
+                                      updateLinkedDecision((d) => ({
+                                        ...d,
+                                        inputs: d.inputs.map((c) =>
+                                          c.id === inp.id
+                                            ? { ...c, inputExpression: e.target.value }
+                                            : c
+                                        ),
+                                      }))
+                                    }
+                                    className="w-full px-2 py-1 text-xs font-mono bg-white border border-violet-200 rounded"
+                                    placeholder="FEEL input expression"
+                                  />
+                                ) : (
+                                  <VariablePicker
+                                    value={inp.schemaPath}
+                                    variables={schemaVariables}
+                                    databaseSources={databaseSources}
+                                    decisions={dmnModel.decisions}
+                                    suggestedItems={nodeSuggestionContext?.inputPickerItems}
+                                    suggestedGroupTitle="Related Schema Inputs"
+                                    onSelect={(path, v) => bindLinkedInput(inp.id, path, v)}
+                                    onCreateVariable={(newVar) => {
+                                      onCreateVariable(newVar);
+                                      const fakeVar: FlattenedSchemaVariable = {
+                                        path: newVar.path,
                                         friendlyName: newVar.friendlyName,
+                                        field: {
+                                          id: 'tmp',
+                                          name: newVar.path.split('.').pop() || newVar.path,
+                                          friendlyName: newVar.friendlyName,
+                                          type: newVar.type,
+                                          sourceKind: newVar.sourceKind || 'process',
+                                          required: true,
+                                          enumValues: newVar.enumValues,
+                                        },
                                         type: newVar.type,
+                                        camundaType: toCamundaTypeRef(newVar.type),
                                         sourceKind: newVar.sourceKind || 'process',
-                                        required: true,
+                                        sourceLabel: 'Process Var',
                                         enumValues: newVar.enumValues,
-                                      },
-                                      type: newVar.type,
-                                      camundaType: toCamundaTypeRef(newVar.type),
-                                      sourceKind: newVar.sourceKind || 'process',
-                                      sourceLabel: 'Process Var',
-                                      enumValues: newVar.enumValues,
-                                      required: true,
-                                    };
-                                    bindLinkedInput(inp.id, newVar.path, fakeVar);
-                                  }}
-                                  compact
-                                />
+                                        required: true,
+                                      };
+                                      bindLinkedInput(inp.id, newVar.path, fakeVar);
+                                    }}
+                                    compact
+                                  />
+                                )}
                               </div>
                             );
                           })}
@@ -7796,7 +8030,7 @@ export function BpmnWorkbench({
                       <div>
                         <div className="flex items-center justify-between mb-2">
                           <span className="text-xs font-semibold text-slate-800">
-                            DMN Output Parameters ({linkedDec.outputs.length})
+                            {isExpr ? 'Expression Output Parameters' : 'DMN Output Parameters'} ({linkedDec.outputs.length})
                           </span>
                           <button
                             type="button"
@@ -8302,7 +8536,8 @@ export function BpmnWorkbench({
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {selectedEdge && (
             <div className="space-y-4">
