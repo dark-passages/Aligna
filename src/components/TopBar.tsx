@@ -1,6 +1,7 @@
 import { FolderOpen, Redo2, Undo2, Upload } from 'lucide-react';
 import alignaLogo from '../assets/images/aligna_smart_girl_logo_1796035693223.jpg';
 import { EngineTargetProfile, WorkspaceMode } from '../types/model';
+import { APP_DISPLAY_NAME } from '../version';
 
 interface TopBarProps {
   projectName: string;
@@ -62,7 +63,7 @@ export function TopBar({
               hideHeaderLogo ? 'opacity-0' : 'opacity-100'
             }`}
           />
-          <span>Aligna v0.9</span>
+          <span>{APP_DISPLAY_NAME}</span>
         </button>
 
         <span className="h-5 w-px bg-slate-200 shrink-0" aria-hidden="true" />

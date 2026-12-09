@@ -16,6 +16,7 @@ import { BrowserStorageEstimate, formatByteSize } from '../engine/projectStorage
 import { sortByAlpha } from '../engine/sortUtils';
 import { readUploadedModelFiles } from '../engine/zipUpload';
 import { WorkspaceProject } from '../types/model';
+import { APP_DISPLAY_NAME } from '../version';
 
 interface LaunchHubProps {
   savedProjects: WorkspaceProject[];
@@ -98,7 +99,7 @@ export function LaunchHub({
             }`}
           />
           <span className="font-display text-base font-bold tracking-tight text-slate-900">
-            Aligna v0.9
+            {APP_DISPLAY_NAME}
           </span>
         </div>
         <span className="text-xs text-slate-500">
