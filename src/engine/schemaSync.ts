@@ -1,4 +1,5 @@
 import {
+  CamundaMapDecisionResult,
   CamundaTypeRef,
   DatabaseColumn,
   DatabaseColumnType,
@@ -13,6 +14,7 @@ import {
   VariableSourceKind,
 } from '../types/model';
 import { generateMeaningfulId } from './idGenerator';
+import { normalizeDmnBooleanCell } from './juel';
 
 export function toCamundaTypeRef(type: SchemaFieldType): CamundaTypeRef {
   switch (type) {
@@ -91,10 +93,16 @@ export function flattenSchemaVariables(
         (!prefix &&
           field.sourceKind === 'dmnOutput' &&
           field.sourceRef &&
+          field.type === 'object' &&
           isGeneratedOutputObject(field) &&
           decisionNamesById[field.sourceRef]) ||
         field.friendlyName?.trim() ||
         linkedDbCol?.friendlyName?.trim() ||
+        (!prefix &&
+          field.sourceKind === 'dmnOutput' &&
+          field.sourceRef &&
+          isGeneratedOutputObject(field) &&
+          decisionNamesById[field.sourceRef]) ||
         '';
       const friendlyName = ownFriendly
         ? parentFriendly
@@ -804,28 +812,49 @@ function findFieldByPathInFields(
 /**
  * Ensures a DMN Decision Table or Expression has a corresponding output representation
  * in ProcessSchema:
- * - Single-result literalExpression produces a scalar field (unless bound to an existing custom variable).
- * - Multi-output decisions/decisionTables produce an Output Object container whose ID is linked to decisionKey.
+ * - Any DMN (Decision Table or literalExpression) with 1 output produces a scalar field
+ *   (unless bound to an existing custom variable).
+ * - Multi-output decisions (> 1 output) produce an Output Object container whose ID is linked to decisionKey.
  */
 export function syncDecisionOutputObject(
   schema: ProcessSchema,
   decision: DmnDecisionTable
 ): { schema: ProcessSchema; decision: DmnDecisionTable } {
-  const isScalarExpression =
-    decision.decisionKind === 'literalExpression' && decision.outputs.length <= 1;
+  const isSingleOutputDecision = decision.outputs.length <= 1;
 
-  if (isScalarExpression) {
+  if (isSingleOutputDecision) {
     const out = decision.outputs[0];
     const existingGenIdx = schema.fields.findIndex(
-      (f) => f.sourceKind === 'dmnOutput' && f.sourceRef === decision.id && f.generatedOutput
+      (f) => f.sourceKind === 'dmnOutput' && f.sourceRef === decision.id && isGeneratedOutputObject(f)
     );
     const existingGen = existingGenIdx >= 0 ? schema.fields[existingGenIdx] : undefined;
 
-    // If the user explicitly bound this Expression's output to a custom / nested variable
+    const isCollectList =
+      decision.decisionKind !== 'literalExpression' &&
+      ((decision.hitPolicy === 'COLLECT' && (!decision.aggregation || decision.aggregation === 'NONE')) ||
+        decision.hitPolicy === 'RULE ORDER');
+    const nextMapDecisionResult: CamundaMapDecisionResult =
+      decision.mapDecisionResult && decision.mapDecisionResult !== 'singleResult'
+        ? decision.mapDecisionResult
+        : isCollectList
+        ? 'collectEntries'
+        : 'singleEntry';
+
+    // If the user explicitly bound this DMN's single output to a custom / nested variable
     // (e.g. "applicant.creditScore" or an existing non-generated field), keep it intact!
     if (out?.schemaPath) {
       const boundField = findFieldByPathInFields(schema.fields, out.schemaPath);
-      if (boundField && (!boundField.generatedOutput || boundField.sourceRef !== decision.id)) {
+      const isLegacyGeneratedChild = Boolean(
+        existingGen?.type === 'object' &&
+          out.schemaPath.startsWith(`${existingGen.name}.`) &&
+          boundField?.sourceKind === 'dmnOutput' &&
+          boundField?.sourceRef === decision.id
+      );
+      if (
+        boundField &&
+        !isLegacyGeneratedChild &&
+        (!boundField.generatedOutput || boundField.sourceRef !== decision.id)
+      ) {
         const nextFields =
           existingGenIdx >= 0
             ? schema.fields.filter((_, i) => i !== existingGenIdx)
@@ -836,6 +865,7 @@ export function syncDecisionOutputObject(
           decision: {
             ...decision,
             resultVariable: out.schemaPath,
+            mapDecisionResult: nextMapDecisionResult,
             outputs: decision.outputs.map((o, i) =>
               i === 0 ? { ...o, name: o.name || leaf } : o
             ),
@@ -848,22 +878,31 @@ export function syncDecisionOutputObject(
       .filter((f) => f.id !== existingGen?.id)
       .map((f) => f.name);
 
+    const fallbackPrefix =
+      decision.decisionKind === 'literalExpression' ? 'expressionResult' : 'decisionResult';
     const varName = decision.decisionKey?.trim()
       ? toLinkedOutputIdentifier(
           decision.decisionKey,
           siblingTopNames,
-          decision.name ? generateMeaningfulId(decision.name, siblingTopNames, 'expressionResult') : 'expressionResult'
+          decision.name ? generateMeaningfulId(decision.name, siblingTopNames, fallbackPrefix) : fallbackPrefix
         )
       : existingGen && existingGen.type !== 'object'
       ? existingGen.name
       : toLinkedOutputIdentifier(
           decision.decisionKey,
           siblingTopNames,
-          decision.name ? generateMeaningfulId(decision.name, siblingTopNames, 'expressionResult') : 'expressionResult'
+          decision.name ? generateMeaningfulId(decision.name, siblingTopNames, fallbackPrefix) : fallbackPrefix
         );
 
     const existingLeaf =
-      existingGen?.type === 'object' ? existingGen.children?.[0] : existingGen;
+      existingGen?.type === 'object'
+        ? existingGen.children?.find(
+            (c) =>
+              c.id === `fld_out_${out?.id}` ||
+              (out?.schemaPath && `${existingGen.name}.${c.name}` === out.schemaPath) ||
+              c.name === out?.name
+          ) || existingGen.children?.[0]
+        : existingGen;
     const resolvedType: SchemaFieldType =
       existingLeaf?.type === 'enum' || (out?.allowedValues && out.allowedValues.length > 0)
         ? 'enum'
@@ -871,16 +910,30 @@ export function syncDecisionOutputObject(
         ? existingLeaf.type
         : camundaTypeToSchemaType(out?.typeRef || 'string', out?.allowedValues);
 
+    const existingLeafFriendly = existingLeaf?.friendlyName?.trim() || '';
+    const existingLeafIsGeneric =
+      !existingLeafFriendly ||
+      existingLeafFriendly === existingLeaf?.name ||
+      /^Output\s*\d+$/i.test(existingLeafFriendly) ||
+      existingLeafFriendly === 'Result';
+    const existingGenFriendly = existingGen?.friendlyName?.trim() || '';
+    const existingScalarFriendly =
+      (!existingLeafIsGeneric ? existingLeafFriendly : '') || existingGenFriendly || '';
+    const explicitOutLabel =
+      out?.label &&
+      out.label.trim() &&
+      out.label.trim() !== varName &&
+      out.label.trim() !== 'Result' &&
+      !/^Output\s*\d+$/i.test(out.label.trim())
+        ? out.label.trim()
+        : '';
+    const resolvedFriendlyName =
+      existingScalarFriendly || explicitOutLabel || decision.name || '';
+
     const nextScalarField: SchemaField = {
       id: existingGen?.id || `fld_out_${decision.id}`,
       name: varName,
-      friendlyName:
-        decision.name ||
-        existingLeaf?.friendlyName ||
-        existingGen?.friendlyName ||
-        (out?.label && out.label.trim() && out.label.trim() !== varName && out.label.trim() !== 'Result'
-          ? out.label.trim()
-          : ''),
+      friendlyName: resolvedFriendlyName,
       type: resolvedType,
       sourceKind: 'dmnOutput',
       sourceRef: decision.id,
@@ -894,7 +947,9 @@ export function syncDecisionOutputObject(
       description:
         existingLeaf?.description ||
         existingGen?.description ||
-        `Single result returned by Expression "${decision.name}"`,
+        `Single result returned by ${
+          decision.decisionKind === 'literalExpression' ? 'Expression' : 'DMN'
+        } "${decision.name}"`,
     };
 
     const nextFields =
@@ -907,7 +962,12 @@ export function syncDecisionOutputObject(
         ? {
             ...o,
             name: varName,
-            label: o.label || nextScalarField.friendlyName || varName,
+            label:
+              resolvedFriendlyName ||
+              (o.label && o.label.trim() !== 'Result' && !/^Output\s*\d+$/i.test(o.label.trim())
+                ? o.label.trim()
+                : '') ||
+              varName,
             schemaPath: varName,
             allowedValues: nextScalarField.enumValues,
           }
@@ -919,13 +979,14 @@ export function syncDecisionOutputObject(
       decision: {
         ...decision,
         resultVariable: varName,
+        mapDecisionResult: nextMapDecisionResult,
         outputs: updatedOutputs,
       },
     };
   }
 
   const existingIdx = schema.fields.findIndex(
-    (f) => f.sourceKind === 'dmnOutput' && f.sourceRef === decision.id
+    (f) => f.sourceKind === 'dmnOutput' && f.sourceRef === decision.id && isGeneratedOutputObject(f)
   );
 
   const existingField = existingIdx >= 0 ? schema.fields[existingIdx] : undefined;
@@ -960,15 +1021,21 @@ export function syncDecisionOutputObject(
         boundExistingField.sourceRef !== decision.id
     );
 
-    const childKey =
+    const rawOutName =
       (out.name && out.name.trim()) ||
-      (out.schemaPath ? out.schemaPath.split('.').pop() || '' : '') ||
-      `output${idx + 1}`;
+      (out.schemaPath ? out.schemaPath.split('.').pop() || '' : '');
+    const childKey =
+      !isCustomExternalBinding && (!rawOutName || rawOutName === objectName)
+        ? `output${idx + 1}`
+        : rawOutName || `output${idx + 1}`;
     const targetPath = isCustomExternalBinding
       ? out.schemaPath
       : `${objectName}.${childKey}`;
     const matchChild = existingChildren.find(
-      (c) => c.name === childKey || c.id === `fld_out_${out.id}`
+      (c) =>
+        c.name === childKey ||
+        c.id === `fld_out_${out.id}` ||
+        (idx === 0 && c.id === `fld_out_${decision.id}`)
     );
 
     const resolvedType: SchemaFieldType = isCustomExternalBinding && boundExistingField
@@ -986,7 +1053,7 @@ export function syncDecisionOutputObject(
 
     if (!isCustomExternalBinding) {
       const childField: SchemaField = {
-        id: matchChild?.id || `fld_out_${out.id}`,
+        id: matchChild?.id === `fld_out_${decision.id}` ? `fld_out_${out.id}` : matchChild?.id || `fld_out_${out.id}`,
         name: childKey,
         friendlyName:
           matchChild?.friendlyName !== undefined ? matchChild.friendlyName : fallbackOutLabel,
@@ -1041,10 +1108,23 @@ export function syncDecisionOutputObject(
       ? schema.fields.map((f, i) => (i === existingIdx ? nextObj : f))
       : [...schema.fields, nextObj];
 
+  const nextMapDecisionResult: CamundaMapDecisionResult =
+    !decision.mapDecisionResult || decision.mapDecisionResult === 'singleEntry'
+      ? 'singleResult'
+      : decision.mapDecisionResult;
+
   return {
     schema: { ...schema, fields: nextFields },
     decision: {
       ...decision,
+      resultVariable:
+        !decision.resultVariable ||
+        decision.resultVariable === existingField?.name ||
+        decision.resultVariable === 'result' ||
+        decision.resultVariable === 'output1'
+          ? objectName
+          : decision.resultVariable,
+      mapDecisionResult: nextMapDecisionResult,
       outputs: updatedOutputs,
     },
   };
@@ -1131,12 +1211,62 @@ export function syncDmnColumnsWithSchema(
       };
     });
 
-    if (!inputsChanged && !outputsChanged) return dec;
+    let rulesChanged = false;
+    const boolInIds = nextInputs
+      .filter((inp) => inp.typeRef === 'boolean')
+      .map((inp) => inp.id);
+    const boolOutIds = nextOutputs
+      .filter((out) => out.typeRef === 'boolean')
+      .map((out) => out.id);
+
+    const nextRules =
+      boolInIds.length > 0 || boolOutIds.length > 0
+        ? dec.rules.map((r) => {
+            let nextIn = r.inputEntries;
+            let inDirty = false;
+            for (const colId of boolInIds) {
+              const cur = r.inputEntries[colId] ?? '';
+              const norm = normalizeDmnBooleanCell(cur, 'boolean');
+              if (norm !== cur) {
+                if (!inDirty) {
+                  nextIn = { ...r.inputEntries };
+                  inDirty = true;
+                }
+                nextIn[colId] = norm;
+              }
+            }
+
+            let nextOut = r.outputEntries;
+            let outDirty = false;
+            for (const colId of boolOutIds) {
+              const cur = r.outputEntries[colId] ?? '';
+              const norm = normalizeDmnBooleanCell(cur, 'boolean');
+              if (norm !== cur) {
+                if (!outDirty) {
+                  nextOut = { ...r.outputEntries };
+                  outDirty = true;
+                }
+                nextOut[colId] = norm;
+              }
+            }
+
+            if (!inDirty && !outDirty) return r;
+            rulesChanged = true;
+            return {
+              ...r,
+              inputEntries: nextIn,
+              outputEntries: nextOut,
+            };
+          })
+        : dec.rules;
+
+    if (!inputsChanged && !outputsChanged && !rulesChanged) return dec;
     decisionsChanged = true;
     return {
       ...dec,
       inputs: inputsChanged ? nextInputs : dec.inputs,
       outputs: outputsChanged ? nextOutputs : dec.outputs,
+      rules: rulesChanged ? nextRules : dec.rules,
     };
   });
 

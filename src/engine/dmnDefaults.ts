@@ -155,7 +155,7 @@ export function createDecisionItem(params: {
     expressionLanguage: isExpr ? 'feel' : undefined,
     expressionText: isExpr ? '' : undefined,
     hitPolicy: 'UNIQUE',
-    mapDecisionResult: isExpr ? 'singleEntry' : 'singleResult',
+    mapDecisionResult: 'singleEntry',
     resultVariable: baseOutput.name,
     historyTimeToLive: 'P180D',
     inputs: isExpr ? [] : [createEmptyInputColumn(1)],

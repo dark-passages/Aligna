@@ -90,15 +90,18 @@ export function autoMapBusinessRuleTask(
     ? 'expressionTask'
     : 'businessRuleTask';
 
-  const isCollect =
+  const isCollectList =
     !isExpression &&
-    (decision.hitPolicy === 'COLLECT' || decision.hitPolicy === 'RULE ORDER');
+    ((decision.hitPolicy === 'COLLECT' && (!decision.aggregation || decision.aggregation === 'NONE')) ||
+      decision.hitPolicy === 'RULE ORDER');
   const mapDecisionResult =
     decision.mapDecisionResult ||
     (isExpression
       ? 'singleEntry'
-      : isCollect
-      ? 'resultList'
+      : isCollectList
+      ? decision.outputs.length <= 1
+        ? 'collectEntries'
+        : 'resultList'
       : decision.outputs.length <= 1
       ? 'singleEntry'
       : 'singleResult');
@@ -835,8 +838,9 @@ function validateDecisionTable(
     for (const inp of decision.inputs) {
       const schemaVar =
         inp.inputMode === 'expression' ? undefined : varByPath.get(inp.schemaPath);
+      const effectiveType = schemaVar?.camundaType || inp.typeRef;
       const cell = rule.inputEntries[inp.id] ?? '-';
-      const check = validateUnaryTest(cell, inp.typeRef, schemaVar?.enumValues);
+      const check = validateUnaryTest(cell, effectiveType, schemaVar?.enumValues);
       if (!check.valid) {
         diagnostics.push({
           id: `diag_dmn_cell_in_${decision.id}_${rule.id}_${inp.id}`,
@@ -865,6 +869,7 @@ function validateDecisionTable(
         });
         continue;
       }
+      const effectiveOutType = schemaVar?.camundaType || out.typeRef;
       if (schemaVar?.type === 'enum' && schemaVar.enumValues) {
         const clean = cell.replace(/^["']|["']$/g, '');
         if (!schemaVar.enumValues.includes(clean)) {
@@ -878,29 +883,23 @@ function validateDecisionTable(
             message: `"${clean}" is not a valid option for ${out.schemaPath} (${schemaVar.enumValues.join(', ')}).`,
           });
         }
-      } else if (out.typeRef === 'boolean' && cell !== 'true' && cell !== 'false') {
+      } else if (effectiveOutType === 'boolean') {
         const normalizedBool = normalizeDmnBooleanCell(cell, 'boolean');
-        const canFixBool = normalizedBool === 'true' || normalizedBool === 'false';
-        diagnostics.push({
-          id: `diag_dmn_cell_out_bool_${decision.id}_${rule.id}_${out.id}`,
-          severity: 'error',
-          scope: 'dmn',
-          targetId: decision.id,
-          subTargetId: rule.id,
-          title: `Invalid boolean output in "${decision.name}" Row #${rowIdx + 1}`,
-          message: `"${cell}" is not a valid boolean (expected true or false).`,
-          fixAction: canFixBool
-            ? {
-                label: `Row #${rowIdx + 1}: Set "${normalizedBool}"`,
-                kind: 'fixDmnBooleanCell',
-                decisionId: decision.id,
-                subTargetId: rule.id,
-                colId: out.id,
-                targetValue: normalizedBool,
-              }
-            : undefined,
-        });
-      } else if ((out.typeRef === 'integer' || out.typeRef === 'double') && Number.isNaN(Number(cell))) {
+        if (normalizedBool !== 'true' && normalizedBool !== 'false') {
+          diagnostics.push({
+            id: `diag_dmn_cell_out_bool_${decision.id}_${rule.id}_${out.id}`,
+            severity: 'error',
+            scope: 'dmn',
+            targetId: decision.id,
+            subTargetId: rule.id,
+            title: `Invalid boolean output in "${decision.name}" Row #${rowIdx + 1}`,
+            message: `"${cell}" is not a valid boolean (expected true or false).`,
+          });
+        }
+      } else if (
+        (effectiveOutType === 'integer' || effectiveOutType === 'double') &&
+        Number.isNaN(Number(cell))
+      ) {
         diagnostics.push({
           id: `diag_dmn_cell_out_num_${decision.id}_${rule.id}_${out.id}`,
           severity: 'error',
@@ -908,7 +907,7 @@ function validateDecisionTable(
           targetId: decision.id,
           subTargetId: rule.id,
           title: `Invalid numeric output in "${decision.name}" Row #${rowIdx + 1}`,
-          message: `"${cell}" is not a valid ${out.typeRef}.`,
+          message: `"${cell}" is not a valid ${effectiveOutType}.`,
         });
       }
     }

@@ -852,7 +852,8 @@ export function DmnDrdWorkbench({
   const handleBindOutputColumn = (
     colId: string,
     path: string,
-    pickedVar?: FlattenedSchemaVariable
+    pickedVar?: FlattenedSchemaVariable,
+    schemaOverride?: ProcessSchema
   ) => {
     if (!activeDecision) return;
     const variable = pickedVar || varByPath.get(path);
@@ -886,7 +887,7 @@ export function DmnDrdWorkbench({
     };
 
     const { schema: nextSchema, decision: syncedDec } = syncDecisionOutputObject(
-      schema,
+      schemaOverride ?? schema,
       updatedDec
     );
     onChangeDmnAndSchema(
@@ -3321,9 +3322,9 @@ export function DmnDrdWorkbench({
                                   type="button"
                                   onClick={() => insertTokenIntoExpression(token)}
                                   title={`Insert "${token}" into FEEL expression at cursor`}
-                                  className="px-2 py-0.5 text-[11px] font-mono font-semibold text-blue-800 bg-blue-100/80 hover:bg-blue-200 border border-blue-300 rounded cursor-pointer truncate max-w-[160px]"
+                                  className="px-2 py-0.5 text-[11px] font-mono font-semibold text-blue-800 bg-blue-100/80 hover:bg-blue-200 border border-blue-300 rounded cursor-pointer shrink-0"
                                 >
-                                  + Insert: {token || '(unbound)'}
+                                  + Insert
                                 </button>
                                 <span className="px-1 py-0.5 text-[9px] font-mono bg-slate-200/80 text-slate-700 rounded shrink-0">
                                   {liveType}
@@ -3510,6 +3511,7 @@ export function DmnDrdWorkbench({
                                   });
                                 }}
                                 compact
+                                stacked
                               />
                             )}
                           </div>
@@ -3558,18 +3560,13 @@ export function DmnDrdWorkbench({
                                 type="button"
                                 onClick={() => insertTokenIntoExpression(token)}
                                 title={`Insert "${token}" into FEEL expression at cursor`}
-                                className="px-2 py-0.5 text-[11px] font-mono font-semibold text-emerald-800 bg-emerald-100/80 hover:bg-emerald-200 border border-emerald-300 rounded cursor-pointer truncate max-w-[175px]"
+                                className="px-2 py-0.5 text-[11px] font-mono font-semibold text-emerald-800 bg-emerald-100/80 hover:bg-emerald-200 border border-emerald-300 rounded cursor-pointer shrink-0"
                               >
-                                + Insert: {token}
+                                + Insert
                               </button>
                               <span className="px-1 py-0.5 text-[9px] font-mono bg-emerald-100 text-emerald-800 rounded shrink-0">
                                 {liveType}
                               </span>
-                              {(boundVar?.friendlyName || col.label) && (
-                                <span className="text-[10px] font-medium text-slate-600 truncate">
-                                  {boundVar?.friendlyName || col.label}
-                                </span>
-                              )}
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
                               <button
@@ -3620,33 +3617,55 @@ export function DmnDrdWorkbench({
                             allowCreateDmnOutput
                             onSelect={(path, v) => handleBindOutputColumn(col.id, path, v)}
                             onCreateVariable={(newVar) => {
-                              onCreateVariable({
+                              const outVar = {
                                 ...newVar,
-                                sourceKind: 'dmnOutput',
+                                sourceKind: 'dmnOutput' as const,
                                 sourceRef: activeDecision.id,
-                              });
-                              handleBindOutputColumn(col.id, newVar.path, {
-                                path: newVar.path,
-                                friendlyName: newVar.friendlyName,
-                                field: {
-                                  id: 'tmp',
-                                  name: newVar.path.split('.').pop() || newVar.path,
+                              };
+                              onCreateVariable(outVar);
+                              const nextSchemaWithVar = addVariableToSchema(
+                                schema,
+                                outVar.path,
+                                {
+                                  friendlyName: outVar.friendlyName,
+                                  type: outVar.type,
+                                  sourceKind: outVar.sourceKind,
+                                  sourceRef: outVar.sourceRef,
+                                  dbColumn: outVar.dbColumn,
+                                  enumValues: outVar.enumValues,
+                                  defaultValue: outVar.defaultValue,
+                                  description: outVar.description,
+                                  required: true,
+                                }
+                              );
+                              handleBindOutputColumn(
+                                col.id,
+                                newVar.path,
+                                {
+                                  path: newVar.path,
                                   friendlyName: newVar.friendlyName,
+                                  field: {
+                                    id: 'tmp',
+                                    name: newVar.path.split('.').pop() || newVar.path,
+                                    friendlyName: newVar.friendlyName,
+                                    type: newVar.type,
+                                    sourceKind: 'dmnOutput',
+                                    sourceRef: activeDecision.id,
+                                    required: false,
+                                    enumValues: newVar.enumValues,
+                                  },
                                   type: newVar.type,
+                                  camundaType: toCamundaTypeRef(newVar.type),
                                   sourceKind: 'dmnOutput',
-                                  sourceRef: activeDecision.id,
-                                  required: false,
+                                  sourceLabel: `DMN · ${activeDecision.name}`,
                                   enumValues: newVar.enumValues,
+                                  required: false,
                                 },
-                                type: newVar.type,
-                                camundaType: toCamundaTypeRef(newVar.type),
-                                sourceKind: 'dmnOutput',
-                                sourceLabel: `DMN · ${activeDecision.name}`,
-                                enumValues: newVar.enumValues,
-                                required: false,
-                              });
+                                nextSchemaWithVar
+                              );
                             }}
                             compact
+                            stacked
                           />
                         </div>
                       );
@@ -3938,19 +3957,33 @@ export function DmnDrdWorkbench({
                                     </span>
                                     <select
                                       value={col.typeRef}
-                                      onChange={(e) =>
+                                      onChange={(e) => {
+                                        const nextType = e.target.value as CamundaTypeRef;
                                         updateDecision(activeDecision.id, (d) => ({
                                           ...d,
                                           inputs: d.inputs.map((c) =>
                                             c.id === col.id
                                               ? {
                                                   ...c,
-                                                  typeRef: e.target.value as CamundaTypeRef,
+                                                  typeRef: nextType,
                                                 }
                                               : c
                                           ),
-                                        }))
-                                      }
+                                          rules:
+                                            nextType === 'boolean'
+                                              ? d.rules.map((r) => ({
+                                                  ...r,
+                                                  inputEntries: {
+                                                    ...r.inputEntries,
+                                                    [col.id]: normalizeDmnBooleanCell(
+                                                      r.inputEntries[col.id] ?? '',
+                                                      'boolean'
+                                                    ),
+                                                  },
+                                                }))
+                                              : d.rules,
+                                        }));
+                                      }}
                                       aria-label="Expression input return type"
                                       className="px-1 py-0.5 text-[10px] font-mono font-semibold text-violet-900 bg-white/80 border border-violet-300 rounded cursor-pointer"
                                     >
@@ -3973,14 +4006,28 @@ export function DmnDrdWorkbench({
                                   <div className="inline-flex rounded border border-blue-300/80 bg-white overflow-hidden text-[10px] font-semibold">
                                     <button
                                       type="button"
-                                      onClick={() =>
+                                      onClick={() => {
+                                        const v = varByPath.get(col.schemaPath);
+                                        const isBool = (v?.camundaType || col.typeRef) === 'boolean';
                                         updateDecision(activeDecision.id, (d) => ({
                                           ...d,
                                           inputs: d.inputs.map((c) =>
                                             c.id === col.id ? { ...c, inputMode: 'variable' } : c
                                           ),
-                                        }))
-                                      }
+                                          rules: isBool
+                                            ? d.rules.map((r) => ({
+                                                ...r,
+                                                inputEntries: {
+                                                  ...r.inputEntries,
+                                                  [col.id]: normalizeDmnBooleanCell(
+                                                    r.inputEntries[col.id] ?? '',
+                                                    'boolean'
+                                                  ),
+                                                },
+                                              }))
+                                            : d.rules,
+                                        }));
+                                      }}
                                       className={`px-1.5 py-0.5 cursor-pointer ${
                                         !isExprMode
                                           ? 'bg-blue-600 text-white'
@@ -3992,7 +4039,8 @@ export function DmnDrdWorkbench({
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() =>
+                                      onClick={() => {
+                                        const isBool = col.typeRef === 'boolean';
                                         updateDecision(activeDecision.id, (d) => ({
                                           ...d,
                                           inputs: d.inputs.map((c) =>
@@ -4006,8 +4054,20 @@ export function DmnDrdWorkbench({
                                                 }
                                               : c
                                           ),
-                                        }))
-                                      }
+                                          rules: isBool
+                                            ? d.rules.map((r) => ({
+                                                ...r,
+                                                inputEntries: {
+                                                  ...r.inputEntries,
+                                                  [col.id]: normalizeDmnBooleanCell(
+                                                    r.inputEntries[col.id] ?? '',
+                                                    'boolean'
+                                                  ),
+                                                },
+                                              }))
+                                            : d.rules,
+                                        }));
+                                      }}
                                       className={`px-1.5 py-0.5 cursor-pointer border-l border-blue-200 ${
                                         isExprMode
                                           ? 'bg-violet-600 text-white'
@@ -4121,6 +4181,7 @@ export function DmnDrdWorkbench({
                                       handleBindInputColumn(col.id, newVar.path, fakeVar);
                                     }}
                                     compact
+                                    stacked
                                   />
                                   {boundVar?.enumValues && (
                                     <p className="mt-1 text-[10px] font-mono text-blue-800/80 truncate">
@@ -4218,11 +4279,27 @@ export function DmnDrdWorkbench({
                                 allowCreateDmnOutput
                                 onSelect={(path, v) => handleBindOutputColumn(col.id, path, v)}
                                 onCreateVariable={(newVar) => {
-                                  onCreateVariable({
+                                  const outVar = {
                                     ...newVar,
-                                    sourceKind: 'dmnOutput',
+                                    sourceKind: 'dmnOutput' as const,
                                     sourceRef: activeDecision.id,
-                                  });
+                                  };
+                                  onCreateVariable(outVar);
+                                  const nextSchemaWithVar = addVariableToSchema(
+                                    schema,
+                                    outVar.path,
+                                    {
+                                      friendlyName: outVar.friendlyName,
+                                      type: outVar.type,
+                                      sourceKind: outVar.sourceKind,
+                                      sourceRef: outVar.sourceRef,
+                                      dbColumn: outVar.dbColumn,
+                                      enumValues: outVar.enumValues,
+                                      defaultValue: outVar.defaultValue,
+                                      description: outVar.description,
+                                      required: true,
+                                    }
+                                  );
                                   const fakeVar: FlattenedSchemaVariable = {
                                     path: newVar.path,
                                     friendlyName: newVar.friendlyName,
@@ -4232,6 +4309,7 @@ export function DmnDrdWorkbench({
                                       friendlyName: newVar.friendlyName,
                                       type: newVar.type,
                                       sourceKind: 'dmnOutput',
+                                      sourceRef: activeDecision.id,
                                       required: false,
                                       enumValues: newVar.enumValues,
                                     },
@@ -4242,9 +4320,15 @@ export function DmnDrdWorkbench({
                                     enumValues: newVar.enumValues,
                                     required: false,
                                   };
-                                  handleBindOutputColumn(col.id, newVar.path, fakeVar);
+                                  handleBindOutputColumn(
+                                    col.id,
+                                    newVar.path,
+                                    fakeVar,
+                                    nextSchemaWithVar
+                                  );
                                 }}
                                 compact
+                                stacked
                               />
                               {(boundVar?.enumValues || col.allowedValues) && (
                                 <p className="mt-1 text-[10px] font-mono text-emerald-800/80 truncate">
@@ -4353,6 +4437,7 @@ export function DmnDrdWorkbench({
                                 value={cellVal}
                                 schemaVariables={schemaVariables}
                                 extraIdentifiers={feelExtraIdentifiers}
+                                manualOnly={effectiveType === 'boolean'}
                                 placeholder="-"
                                 onChange={(nextVal) =>
                                   updateDecision(activeDecision.id, (d) => ({
@@ -4491,6 +4576,7 @@ export function DmnDrdWorkbench({
                                   value={cellVal}
                                   schemaVariables={schemaVariables}
                                   extraIdentifiers={feelExtraIdentifiers}
+                                  manualOnly={effectiveType === 'boolean'}
                                   placeholder="Value..."
                                   onChange={(nextVal) =>
                                     updateDecision(activeDecision.id, (d) => ({

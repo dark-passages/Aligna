@@ -604,8 +604,13 @@ export function validateUnaryTest(
   const trimmed = cellValue.trim();
   if (!trimmed || trimmed === '-') return { valid: true };
 
-  if (typeRef === 'boolean' && !/\?/.test(trimmed)) {
-    let inner = trimmed;
+  const effectiveCell =
+    typeRef === 'boolean' && !/\?/.test(trimmed)
+      ? normalizeDmnBooleanCell(trimmed, 'boolean')
+      : trimmed;
+
+  if (typeRef === 'boolean' && !/\?/.test(effectiveCell)) {
+    let inner = effectiveCell;
     const notMatch = inner.match(/^not\s*\(([\s\S]*)\)$/i);
     if (notMatch) inner = notMatch[1].trim();
     const parts = inner.split(',').map((p) => p.trim()).filter(Boolean);
@@ -616,25 +621,27 @@ export function validateUnaryTest(
     }
   }
 
-  if ((typeRef === 'integer' || typeRef === 'long') && /^-?\d+\.\d+$/.test(trimmed)) {
+  if ((typeRef === 'integer' || typeRef === 'long') && /^-?\d+\.\d+$/.test(effectiveCell)) {
     return { valid: false, error: `Column is ${typeRef}, but cell contains decimal "${trimmed}".` };
   }
 
-  return validateFeelUnaryTestCell(trimmed, enumValues);
+  return validateFeelUnaryTestCell(effectiveCell, enumValues);
 }
 
 export function evaluateUnaryTest(cellValue: string, inputVal: unknown, typeRef: CamundaTypeRef): boolean {
   const normalizedVal =
     typeRef === 'boolean' && typeof inputVal === 'string'
-      ? inputVal.toLowerCase() === 'true'
+      ? normalizeDmnBooleanCell(inputVal, 'boolean') === 'true'
       : inputVal;
-  return evaluateFeelUnaryTest(cellValue, normalizedVal);
+  const normalizedCell =
+    typeRef === 'boolean' ? normalizeDmnBooleanCell(cellValue, 'boolean') : cellValue;
+  return evaluateFeelUnaryTest(normalizedCell, normalizedVal);
 }
 
 export function parseDmnOutputLiteral(raw: string, typeRef: CamundaTypeRef): unknown {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  if (typeRef === 'boolean') return trimmed === 'true';
+  if (typeRef === 'boolean') return normalizeDmnBooleanCell(trimmed, 'boolean') === 'true';
   if (typeRef === 'integer' || typeRef === 'long') {
     const n = parseInt(trimmed, 10);
     return Number.isNaN(n) ? 0 : n;

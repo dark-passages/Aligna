@@ -1702,7 +1702,10 @@ export function BpmnWorkbench({
         height: defBox.h,
         decisionRef: linkedDec?.decisionKey || payload.decisionKey,
         decisionRefBinding: 'latest',
-        mapDecisionResult: isExpr ? 'singleEntry' : 'singleResult',
+        mapDecisionResult:
+          isExpr || (linkedDec ? linkedDec.outputs.length <= 1 : true)
+            ? 'singleEntry'
+            : 'singleResult',
         ...(activeSubProcessNode ? { parentSubProcessId: activeSubProcessNode.id } : {}),
         inputMappings: [],
         outputMappings: [],
@@ -1746,7 +1749,10 @@ export function BpmnWorkbench({
         width: defBox.w,
         height: defBox.h,
         decisionRef: existingDec?.decisionKey,
-        mapDecisionResult: isExpr ? 'singleEntry' : 'singleResult',
+        mapDecisionResult:
+          isExpr || (existingDec ? existingDec.outputs.length <= 1 : true)
+            ? 'singleEntry'
+            : 'singleResult',
         ...(activeSubProcessNode ? { parentSubProcessId: activeSubProcessNode.id } : {}),
         inputMappings: [],
         outputMappings: [],
@@ -1813,7 +1819,8 @@ export function BpmnWorkbench({
       width: defBox.w,
       height: defBox.h,
       decisionRef: syncedDec.decisionKey,
-      mapDecisionResult: isExpr ? 'singleEntry' : 'singleResult',
+      mapDecisionResult:
+        isExpr || syncedDec.outputs.length <= 1 ? 'singleEntry' : 'singleResult',
       ...(activeSubProcessNode ? { parentSubProcessId: activeSubProcessNode.id } : {}),
       inputMappings: [],
       outputMappings: [],
@@ -6707,7 +6714,7 @@ export function BpmnWorkbench({
                                   }),
                               mapDecisionResult:
                                 nextType === 'businessRuleTask'
-                                  ? n.mapDecisionResult || 'singleResult'
+                                  ? n.mapDecisionResult || 'singleEntry'
                                   : nextType === 'expressionTask'
                                   ? n.mapDecisionResult || 'singleEntry'
                                   : n.mapDecisionResult,

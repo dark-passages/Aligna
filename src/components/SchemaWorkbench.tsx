@@ -708,7 +708,7 @@ export function SchemaWorkbench({
                       <input
                         type="text"
                         value={
-                          depth === 0 && isGeneratedObj && linkedDecision
+                          depth === 0 && isGeneratedObj && field.type === 'object' && linkedDecision
                             ? linkedDecision.name
                             : field.friendlyName || ''
                         }
@@ -722,6 +722,7 @@ export function SchemaWorkbench({
                           if (
                             depth === 0 &&
                             isGeneratedObj &&
+                            field.type === 'object' &&
                             linkedDecision &&
                             onRenameLinkedDecision
                           ) {
@@ -998,7 +999,11 @@ export function SchemaWorkbench({
                                 {linkedDecision.name || linkedDecision.decisionKey}
                               </span>
                               <span className="block text-[10px] text-violet-600/80 truncate">
-                                {field.type === 'object' ? 'Output Object' : 'Expression Output'}
+                                {field.type === 'object'
+                                  ? 'Output Object'
+                                  : linkedDecision.decisionKind === 'literalExpression'
+                                  ? 'Expression Output'
+                                  : 'DMN Output'}
                               </span>
                             </span>
                             <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
@@ -1007,7 +1012,7 @@ export function SchemaWorkbench({
                           <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded">
                             <Lock className="w-3 h-3 shrink-0" />
                             <span>
-                              {field.type === 'object' ? 'Output Object' : 'Expression Output'}
+                              {field.type === 'object' ? 'Output Object' : 'DMN Output'}
                             </span>
                           </span>
                         )

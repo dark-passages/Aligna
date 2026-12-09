@@ -24,6 +24,7 @@ interface FeelAutocompleteInputProps {
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
   ariaLabel?: string;
   spellCheck?: boolean;
+  manualOnly?: boolean;
   onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
   onBlur?: (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
 }
@@ -41,6 +42,7 @@ export function FeelAutocompleteInput({
   textareaRef: externalTextareaRef,
   ariaLabel,
   spellCheck = false,
+  manualOnly = false,
   onKeyDown,
   onBlur,
 }: FeelAutocompleteInputProps) {
@@ -196,12 +198,17 @@ export function FeelAutocompleteInput({
 
   useEffect(() => {
     setSelectedIdx(0);
-    if (suggestions.length > 0 && (forceOpen || tokenContext.query.length >= 1 || tokenContext.dotPrefix.length >= 1)) {
+    if (
+      suggestions.length > 0 &&
+      (forceOpen ||
+        (!manualOnly &&
+          (tokenContext.query.length >= 1 || tokenContext.dotPrefix.length >= 1)))
+    ) {
       setOpen(true);
-    } else if (suggestions.length === 0) {
+    } else if (suggestions.length === 0 || (manualOnly && !forceOpen)) {
       setOpen(false);
     }
-  }, [suggestions.length, forceOpen, tokenContext.query, tokenContext.dotPrefix]);
+  }, [suggestions.length, forceOpen, manualOnly, tokenContext.query, tokenContext.dotPrefix]);
 
   useLayoutEffect(() => {
     if (!open || suggestions.length === 0) {

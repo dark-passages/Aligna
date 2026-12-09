@@ -1,5 +1,9 @@
 import { SchemaField, WorkspaceProject } from '../types/model';
-import { isGeneratedOutputObject, toLinkedOutputIdentifier } from './schemaSync';
+import {
+  isGeneratedOutputObject,
+  syncDecisionOutputObject,
+  toLinkedOutputIdentifier,
+} from './schemaSync';
 
 export type ReferenceTargetKind =
   | 'variablePath'
@@ -466,12 +470,29 @@ export function syncLinkedDecisionName(
   );
   if (!target) return project;
 
+  const oldTargetName = target.name.trim();
   return {
     ...project,
     dmnModel: {
       ...project.dmnModel,
       decisions: project.dmnModel.decisions.map((d) =>
-        d.id === target.id ? { ...d, name: newName } : d
+        d.id === target.id
+          ? {
+              ...d,
+              name: newName,
+              outputs:
+                d.outputs.length === 1
+                  ? d.outputs.map((out) =>
+                      !out.label?.trim() ||
+                      out.label.trim() === 'Result' ||
+                      /^Output\s*\d+$/i.test(out.label.trim()) ||
+                      out.label.trim() === oldTargetName
+                        ? { ...out, label: newName }
+                        : out
+                    )
+                  : d.outputs,
+            }
+          : d
       ),
     },
     processes: project.processes.map((proc) => ({
@@ -485,13 +506,19 @@ export function syncLinkedDecisionName(
     })),
     schema: {
       ...project.schema,
-      fields: project.schema.fields.map((f) =>
-        f.sourceKind === 'dmnOutput' &&
-        f.sourceRef === target.id &&
-        (f.type === 'object' || f.generatedOutput)
-          ? { ...f, friendlyName: newName }
-          : f
-      ),
+      fields: project.schema.fields.map((f) => {
+        if (f.sourceKind !== 'dmnOutput' || f.sourceRef !== target.id) return f;
+        if (f.type === 'object') {
+          return { ...f, friendlyName: newName };
+        }
+        if (
+          f.generatedOutput &&
+          (!f.friendlyName?.trim() || f.friendlyName.trim() === oldTargetName)
+        ) {
+          return { ...f, friendlyName: newName };
+        }
+        return f;
+      }),
     },
   };
 }
@@ -566,5 +593,69 @@ export function syncLinkedVariableFriendlyName(
       })),
     },
   };
+}
+
+/**
+ * Collapses any legacy generated object container in ProcessSchema for a DMN
+ * that only has 1 output variable into a direct scalar result variable and remaps
+ * any references to the legacy child path.
+ */
+export function normalizeSingleOutputDmnSchemas(
+  project: WorkspaceProject
+): WorkspaceProject {
+  let nextProject = project;
+  let changed = false;
+
+  for (const dec of project.dmnModel.decisions) {
+    if (dec.outputs.length > 1) continue;
+    const legacyObj = nextProject.schema.fields.find(
+      (f) =>
+        f.sourceKind === 'dmnOutput' &&
+        f.sourceRef === dec.id &&
+        f.type === 'object' &&
+        isGeneratedOutputObject(f)
+    );
+    if (!legacyObj) continue;
+
+    const oldChildPaths = Array.from(
+      new Set([
+        ...(legacyObj.children || []).map((c) => `${legacyObj.name}.${c.name}`),
+        ...(dec.outputs[0]?.schemaPath &&
+        dec.outputs[0].schemaPath.startsWith(`${legacyObj.name}.`)
+          ? [dec.outputs[0].schemaPath]
+          : []),
+      ])
+    );
+
+    const currentDec =
+      nextProject.dmnModel.decisions.find((d) => d.id === dec.id) || dec;
+    const { schema: nextSchema, decision: syncedDec } = syncDecisionOutputObject(
+      nextProject.schema,
+      currentDec
+    );
+
+    changed = true;
+    nextProject = {
+      ...nextProject,
+      schema: nextSchema,
+      dmnModel: {
+        ...nextProject.dmnModel,
+        decisions: nextProject.dmnModel.decisions.map((d) =>
+          d.id === dec.id ? syncedDec : d
+        ),
+      },
+    };
+
+    const newPath = syncedDec.outputs[0]?.schemaPath;
+    if (newPath) {
+      for (const oldPath of oldChildPaths) {
+        if (oldPath && oldPath !== newPath) {
+          nextProject = replaceReferences(nextProject, 'variablePath', oldPath, newPath);
+        }
+      }
+    }
+  }
+
+  return changed ? nextProject : project;
 }
 

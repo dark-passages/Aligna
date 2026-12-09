@@ -1536,15 +1536,16 @@ function runFeelParser(
         const saved = pos;
         const origTokens = tokens.splice(0, tokens.length, ...domainToks, { type: 'EOF', value: '' });
         pos = 0;
-        const val = evalExpr(s);
-        if (peek().type !== 'EOF') {
-          const trailing = peek().value;
+        let val: unknown;
+        try {
+          val = evalExpr(s);
+          if (peek().type !== 'EOF') {
+            throw new Error(`Unexpected token "${peek().value}" in FEEL for domain`);
+          }
+        } finally {
           tokens.splice(0, tokens.length, ...origTokens);
           pos = saved;
-          throw new Error(`Unexpected token "${trailing}" in FEEL for domain`);
         }
-        tokens.splice(0, tokens.length, ...origTokens);
-        pos = saved;
         if (isDry()) return [];
         return Array.isArray(val) ? val : val === null || val === undefined ? [] : [val];
       };
@@ -1654,9 +1655,16 @@ function runFeelParser(
         const saved = pos;
         const origTokens = tokens.splice(0, tokens.length, ...domainToks, { type: 'EOF', value: '' });
         pos = 0;
-        const val = evalExpr(s);
-        tokens.splice(0, tokens.length, ...origTokens);
-        pos = saved;
+        let val: unknown;
+        try {
+          val = evalExpr(s);
+          if (peek().type !== 'EOF') {
+            throw new Error(`Unexpected token "${peek().value}" in FEEL "${quant}" domain`);
+          }
+        } finally {
+          tokens.splice(0, tokens.length, ...origTokens);
+          pos = saved;
+        }
         if (isDry()) return [];
         return Array.isArray(val) ? val : val === null || val === undefined ? [] : [val];
       };
@@ -1779,7 +1787,17 @@ function runFeelParser(
     let left = evalAnd(scope);
     while (peek().type === 'KW' && peek().value === 'or') {
       consume();
-      left = feelOr(left, () => evalAnd(scope));
+      if (left === true) {
+        dryDepth++;
+        try {
+          evalAnd(scope);
+        } finally {
+          dryDepth--;
+        }
+        left = true;
+      } else {
+        left = feelOr(left, () => evalAnd(scope));
+      }
     }
     return left;
   };
@@ -1788,7 +1806,17 @@ function runFeelParser(
     let left = evalComparison(scope);
     while (peek().type === 'KW' && peek().value === 'and') {
       consume();
-      left = feelAnd(left, () => evalComparison(scope));
+      if (left === false) {
+        dryDepth++;
+        try {
+          evalComparison(scope);
+        } finally {
+          dryDepth--;
+        }
+        left = false;
+      } else {
+        left = feelAnd(left, () => evalComparison(scope));
+      }
     }
     return left;
   };
@@ -2165,6 +2193,16 @@ function runFeelParser(
 
   const evalPrimary = (scope: Record<string, unknown>): unknown => {
     const tok = peek();
+    if (
+      tok.type === 'KW' &&
+      (tok.value === 'if' ||
+        tok.value === 'for' ||
+        tok.value === 'some' ||
+        tok.value === 'every' ||
+        tok.value === 'function')
+    ) {
+      return evalExpr(scope);
+    }
     if (tok.type === 'QUESTION') {
       consume();
       return scope['?'];
@@ -2633,7 +2671,8 @@ export function evaluateSingleDecision(
   }
 
   if (decision.decisionKind === 'literalExpression') {
-    let finalOutput: Record<string, unknown> | unknown[] | unknown = {};
+    let finalOutput: Record<string, unknown> | unknown[] | unknown =
+      decision.outputs.length <= 1 ? null : {};
     try {
       const evaluated = evaluateFeelExpression(decision.expressionText || '', evalScope);
       const unwrapped =
@@ -2645,17 +2684,17 @@ export function evaluateSingleDecision(
         evaluated instanceof FeelRange
           ? evaluated.toJSON()
           : evaluated;
-      if (
+      if (decision.outputs.length <= 1) {
+        finalOutput = unwrapped;
+      } else if (
         unwrapped &&
         typeof unwrapped === 'object' &&
         !Array.isArray(unwrapped)
       ) {
         finalOutput = unwrapped as Record<string, unknown>;
-      } else if (decision.outputs.length >= 1) {
+      } else {
         const outKey = decision.outputs[0].name || decision.outputs[0].schemaPath || 'result';
         finalOutput = { [outKey]: unwrapped };
-      } else {
-        finalOutput = unwrapped;
       }
     } catch (err) {
       errors.push(err instanceof Error ? err.message : 'Invalid FEEL expression');
@@ -2711,27 +2750,43 @@ export function evaluateSingleDecision(
     }
   }
 
-  let finalOutput: Record<string, unknown> | unknown[] | unknown = {};
+  const isSingleOutput = decision.outputs.length === 1;
+  const singleOutKey = isSingleOutput
+    ? decision.outputs[0].name || decision.outputs[0].schemaPath
+    : '';
+  let finalOutput: Record<string, unknown> | unknown[] | unknown = isSingleOutput
+    ? decision.hitPolicy === 'RULE ORDER' ||
+      (decision.hitPolicy === 'COLLECT' && (!decision.aggregation || decision.aggregation === 'NONE'))
+      ? []
+      : null
+    : {};
 
   if (matchedRules.length > 0) {
     if (decision.hitPolicy === 'COLLECT') {
-      if (decision.aggregation && decision.aggregation !== 'NONE' && decision.outputs.length === 1) {
-        const outKey = decision.outputs[0].name || decision.outputs[0].schemaPath;
-        const vals = matchedRules.map((m) => Number(m.outputs[outKey])).filter((n) => !Number.isNaN(n));
+      if (decision.aggregation && decision.aggregation !== 'NONE' && isSingleOutput) {
+        const vals = matchedRules
+          .map((m) => Number(m.outputs[singleOutKey]))
+          .filter((n) => !Number.isNaN(n));
         if (decision.aggregation === 'SUM') {
-          finalOutput = { [outKey]: vals.reduce((a, b) => a + b, 0) };
+          finalOutput = vals.reduce((a, b) => a + b, 0);
         } else if (decision.aggregation === 'COUNT') {
-          finalOutput = { [outKey]: matchedRules.length };
+          finalOutput = matchedRules.length;
         } else if (decision.aggregation === 'MIN') {
-          finalOutput = { [outKey]: vals.length ? Math.min(...vals) : 0 };
+          finalOutput = vals.length ? Math.min(...vals) : 0;
         } else if (decision.aggregation === 'MAX') {
-          finalOutput = { [outKey]: vals.length ? Math.max(...vals) : 0 };
+          finalOutput = vals.length ? Math.max(...vals) : 0;
         }
+      } else if (isSingleOutput) {
+        finalOutput = matchedRules.map((m) => m.outputs[singleOutKey]);
       } else {
         finalOutput = matchedRules.map((m) => m.outputs);
       }
     } else if (decision.hitPolicy === 'RULE ORDER') {
-      finalOutput = matchedRules.map((m) => m.outputs);
+      finalOutput = isSingleOutput
+        ? matchedRules.map((m) => m.outputs[singleOutKey])
+        : matchedRules.map((m) => m.outputs);
+    } else if (isSingleOutput) {
+      finalOutput = matchedRules[0].outputs[singleOutKey];
     } else {
       finalOutput = matchedRules[0].outputs;
     }
@@ -2826,7 +2881,12 @@ export function evaluateDrdChain(
     allErrors.push(...evalRes.errors);
 
     // Write outputs into workingVars at both output schemaPath and output name
-    if (!Array.isArray(evalRes.finalOutput) && evalRes.finalOutput && typeof evalRes.finalOutput === 'object') {
+    if (
+      decision.outputs.length > 1 &&
+      !Array.isArray(evalRes.finalOutput) &&
+      evalRes.finalOutput &&
+      typeof evalRes.finalOutput === 'object'
+    ) {
       const outMap = evalRes.finalOutput as Record<string, unknown>;
       for (const outCol of decision.outputs) {
         const val = outMap[outCol.name || outCol.schemaPath];

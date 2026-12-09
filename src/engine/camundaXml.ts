@@ -2486,8 +2486,11 @@ export function importCamundaFiles(
         }
       }
 
+      const outEls = getDirectChildElements(dtEl, 'output');
+      const isSingleTableOutput = outEls.length <= 1;
+      const sanitizedDecKey = decKey.replace(/[^a-zA-Z0-9_]/g, '_');
       const outputs: DmnOutputColumn[] = [];
-      for (const outEl of getDirectChildElements(dtEl, 'output')) {
+      for (const outEl of outEls) {
         const colId = outEl.getAttribute('id') || `out_${outputs.length + 1}`;
         const name = outEl.getAttribute('name') || colId;
         const label = outEl.getAttribute('label') || name;
@@ -2495,10 +2498,12 @@ export function importCamundaFiles(
         const outMeta = decMeta?.outputs?.find(
           (om) => om.id === colId || om.name === name
         );
-        const schemaPath = outMeta?.schemaPath || `${decKey}.${name}`;
+        const schemaPath =
+          outMeta?.schemaPath ||
+          (isSingleTableOutput ? sanitizedDecKey || name : `${decKey}.${name}`);
         const outFriendly = resolveImportedFriendlyName(
           name,
-          label && label !== colId ? label : undefined
+          label && label !== colId && label !== name ? label : isSingleTableOutput ? decName : undefined
         );
 
         ensureVar(schemaPath, mapCamundaTypeRefToSchema(typeRef), 'dmnOutput', decId, outFriendly, true);
@@ -2506,7 +2511,7 @@ export function importCamundaFiles(
         outputs.push({
           id: colId,
           label: outFriendly || label,
-          name,
+          name: isSingleTableOutput ? schemaPath.split('.').pop() || name : name,
           schemaPath,
           typeRef,
           allowedValues: outMeta?.allowedValues,
@@ -2550,8 +2555,12 @@ export function importCamundaFiles(
         name: decName,
         drdId: decMeta?.drdId || pos.drdId || fileDefaultDrdId,
         decisionKind: decMeta?.decisionKind || 'decisionTable',
-        resultVariable: decMeta?.resultVariable,
-        mapDecisionResult: decMeta?.mapDecisionResult,
+        resultVariable:
+          decMeta?.resultVariable ||
+          (outputs.length <= 1 ? outputs[0]?.schemaPath : undefined),
+        mapDecisionResult:
+          decMeta?.mapDecisionResult ||
+          (outputs.length <= 1 ? 'singleEntry' : 'singleResult'),
         historyTimeToLive: decTtl,
         versionTag: decVersionTag,
         hitPolicy,
@@ -3900,7 +3909,8 @@ export function importCamundaFiles(
           y: 158,
           decisionRef: decisions[0]?.decisionKey,
           resultVariable: decisions[0]?.outputs[0]?.schemaPath || 'decisionResult',
-          mapDecisionResult: 'singleResult',
+          mapDecisionResult:
+            (decisions[0]?.outputs.length ?? 0) <= 1 ? 'singleEntry' : 'singleResult',
           inputMappings: [],
           outputMappings: [],
         },

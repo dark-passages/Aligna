@@ -53,6 +53,7 @@ interface VariablePickerProps {
   allowCreateDmnOutput?: boolean;
   excludeObjectContainers?: boolean;
   compact?: boolean;
+  stacked?: boolean;
 }
 
 const FIELD_TYPES: SchemaFieldType[] = [
@@ -83,7 +84,6 @@ function toCamelPath(label: string): string {
 export function VariablePicker({
   value,
   variables,
-  decisions,
   suggestedItems,
   suggestedGroupTitle,
   onSelect,
@@ -93,6 +93,7 @@ export function VariablePicker({
   allowCreateDmnOutput = false,
   excludeObjectContainers = true,
   compact = false,
+  stacked = false,
 }: VariablePickerProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -104,11 +105,9 @@ export function VariablePicker({
   const [newPath, setNewPath] = useState('');
   const [pathManuallyEdited, setPathManuallyEdited] = useState(false);
   const [newType, setNewType] = useState<SchemaFieldType>('string');
-  const [newSourceKind, setNewSourceKind] = useState<VariableSourceKind>(
+  const defaultSourceKind: VariableSourceKind =
     allowSourceKind?.find((k) => k !== 'database' && (allowCreateDmnOutput || k !== 'dmnOutput')) ||
-      'process'
-  );
-  const [newDecId, setNewDecId] = useState(decisions[0]?.id || '');
+    (allowCreateDmnOutput ? 'dmnOutput' : 'process');
   const [newEnumValues, setNewEnumValues] = useState<string[]>(['OPTION_A', 'OPTION_B']);
   const [newEnumOptionInput, setNewEnumOptionInput] = useState('');
   const [newDefault, setNewDefault] = useState('');
@@ -244,8 +243,7 @@ export function VariablePicker({
       path: cleanPath,
       friendlyName: cleanFriendly,
       type: newType,
-      sourceKind: newSourceKind,
-      sourceRef: newSourceKind === 'dmnOutput' ? newDecId : undefined,
+      sourceKind: defaultSourceKind,
       enumValues,
       defaultValue: normalizedDefault || undefined,
     });
@@ -511,71 +509,31 @@ export function VariablePicker({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Data Type
-                    </label>
-                    <select
-                      value={newType}
-                      onChange={(e) => {
-                        const next = e.target.value as SchemaFieldType;
-                        setNewType(next);
-                        if (next === 'enum' && newEnumValues.length === 0) {
-                          setNewEnumValues(['OPTION_A', 'OPTION_B']);
-                          setNewDefault('OPTION_A');
-                        } else if (next !== 'enum') {
-                          setNewDefault('');
-                        }
-                      }}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-md text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
-                    >
-                      {FIELD_TYPES.map((t) => (
-                        <option key={t} value={t}>
-                          {t}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Variable Origin
-                    </label>
-                    <select
-                      value={newSourceKind}
-                      onChange={(e) => setNewSourceKind(e.target.value as VariableSourceKind)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-md text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
-                    >
-                      {(!allowSourceKind || allowSourceKind.includes('process')) && (
-                        <option value="process">Process Variable</option>
-                      )}
-                      {allowCreateDmnOutput &&
-                        (!allowSourceKind || allowSourceKind.includes('dmnOutput')) && (
-                          <option value="dmnOutput">DMN Output</option>
-                        )}
-                    </select>
-                  </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Data Type
+                  </label>
+                  <select
+                    value={newType}
+                    onChange={(e) => {
+                      const next = e.target.value as SchemaFieldType;
+                      setNewType(next);
+                      if (next === 'enum' && newEnumValues.length === 0) {
+                        setNewEnumValues(['OPTION_A', 'OPTION_B']);
+                        setNewDefault('OPTION_A');
+                      } else if (next !== 'enum') {
+                        setNewDefault('');
+                      }
+                    }}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-md text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  >
+                    {FIELD_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-
-                {allowCreateDmnOutput && newSourceKind === 'dmnOutput' && decisions.length > 0 && (
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Producer DMN / Expression
-                    </label>
-                    <select
-                      value={newDecId}
-                      onChange={(e) => setNewDecId(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-md text-xs bg-white"
-                    >
-                      {sortByAlpha(decisions, (d) => `${d.name || d.decisionKey} ${d.decisionKey}`).map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.name} ({d.decisionKey})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
 
                 {newType === 'enum' && (
                   <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2">
@@ -698,24 +656,43 @@ export function VariablePicker({
           compact ? 'px-2.5 py-1.5 text-xs' : 'px-3 py-2 text-xs'
         }`}
       >
-        <div className="min-w-0 flex items-center gap-2">
+        <div className="min-w-0 flex-1 flex items-center gap-2">
           {selectedVar ? (
-            <div className="min-w-0 flex items-center gap-1.5">
-              {selectedVar.friendlyName ? (
-                <>
-                  <span className="font-medium text-slate-900 truncate">
-                    {selectedVar.friendlyName}
+            stacked ? (
+              <div className="min-w-0 flex-1 flex flex-col">
+                {selectedVar.friendlyName ? (
+                  <>
+                    <span className="text-[11px] font-medium text-slate-900 truncate leading-snug">
+                      {selectedVar.friendlyName}
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-500 truncate leading-snug mt-0.5">
+                      {selectedVar.path}
+                    </span>
+                  </>
+                ) : (
+                  <span className="font-mono font-medium text-slate-900 truncate">
+                    {selectedVar.path}
                   </span>
-                  <span className="text-[11px] font-mono text-slate-400 truncate">
-                    ({selectedVar.path})
+                )}
+              </div>
+            ) : (
+              <div className="min-w-0 flex items-center gap-1.5">
+                {selectedVar.friendlyName ? (
+                  <>
+                    <span className="font-medium text-slate-900 truncate">
+                      {selectedVar.friendlyName}
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-400 truncate">
+                      ({selectedVar.path})
+                    </span>
+                  </>
+                ) : (
+                  <span className="font-mono font-medium text-slate-900 truncate">
+                    {selectedVar.path}
                   </span>
-                </>
-              ) : (
-                <span className="font-mono font-medium text-slate-900 truncate">
-                  {selectedVar.path}
-                </span>
-              )}
-            </div>
+                )}
+              </div>
+            )
           ) : value ? (
             <span className="font-mono text-amber-700 truncate">{value} (unbound)</span>
           ) : (

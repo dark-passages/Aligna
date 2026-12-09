@@ -265,6 +265,9 @@ export function SimulatorWorkbench({
       }
 
       const finalEval = res.results[res.results.length - 1];
+      const finalDecision = dmnModel.decisions.find(
+        (d) => d.id === finalEval?.decisionId || d.decisionKey === finalEval?.decisionKey
+      );
       if (finalEval) {
         if (node.resultVariable) {
           if (
@@ -273,7 +276,10 @@ export function SimulatorWorkbench({
             typeof finalEval.finalOutput === 'object' &&
             !Array.isArray(finalEval.finalOutput)
           ) {
-            const firstVal = Object.values(finalEval.finalOutput)[0];
+            const outKey = finalDecision?.outputs[0]?.name || finalDecision?.outputs[0]?.schemaPath;
+            const outObj = finalEval.finalOutput as Record<string, unknown>;
+            const firstVal =
+              outKey && outKey in outObj ? outObj[outKey] : Object.values(outObj)[0];
             nextVars = setValueAtPath(nextVars, node.resultVariable, firstVal);
             changedKeys.push(node.resultVariable);
           } else {
@@ -284,6 +290,21 @@ export function SimulatorWorkbench({
 
         // Also apply explicit outputMappings
         if (
+          finalDecision &&
+          finalDecision.outputs.length <= 1 &&
+          node.outputMappings.length === 1 &&
+          finalEval.finalOutput !== undefined &&
+          (typeof finalEval.finalOutput !== 'object' ||
+            finalEval.finalOutput === null ||
+            Array.isArray(finalEval.finalOutput) ||
+            !(node.outputMappings[0].localName in (finalEval.finalOutput as Record<string, unknown>)))
+        ) {
+          const outMap = node.outputMappings[0];
+          nextVars = setValueAtPath(nextVars, outMap.schemaPath, finalEval.finalOutput);
+          if (!changedKeys.includes(outMap.schemaPath)) {
+            changedKeys.push(outMap.schemaPath);
+          }
+        } else if (
           finalEval.finalOutput &&
           typeof finalEval.finalOutput === 'object' &&
           !Array.isArray(finalEval.finalOutput)
@@ -708,7 +729,9 @@ export function SimulatorWorkbench({
                             Output Values
                           </p>
                           <pre className="font-mono text-[11px] text-slate-900 overflow-x-auto">
-                            {JSON.stringify(res.finalOutput, null, 2)}
+                            {res.finalOutput === undefined
+                              ? 'null'
+                              : JSON.stringify(res.finalOutput, null, 2)}
                           </pre>
                         </div>
                       </div>

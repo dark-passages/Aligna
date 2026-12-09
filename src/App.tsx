@@ -60,6 +60,7 @@ import {
 import { UploadedModelFile } from './engine/zipUpload';
 import {
   findReferences,
+  normalizeSingleOutputDmnSchemas,
   replaceReferences,
   syncLinkedDecisionName,
   syncLinkedProcessName,
@@ -152,7 +153,11 @@ export default function App() {
     let cancelled = false;
     loadSavedProjectsFromDb().then((projects) => {
       if (cancelled) return;
-      setSavedProjects(projects.map((p) => migrateInlineAnnotationsToObjects(p)));
+      setSavedProjects(
+        projects.map((p) =>
+          normalizeSingleOutputDmnSchemas(migrateInlineAnnotationsToObjects(p))
+        )
+      );
       setLoadingSaved(false);
       refreshStorageEstimate();
     });
@@ -390,14 +395,21 @@ export default function App() {
 
   const handleOpenProject = useCallback(
     (project: WorkspaceProject, summary?: ImportedFilesSummary) => {
-      const migrated = migrateInlineAnnotationsToObjects(project);
+      const migrated = normalizeSingleOutputDmnSchemas(
+        migrateInlineAnnotationsToObjects(project)
+      );
+      const syncedDmn = syncDmnColumnsWithSchema(
+        migrated.dmnModel,
+        migrated.schema,
+        migrated.databaseSources
+      );
       const syncedProcesses = syncAllBpmnDecisionTasksWithDmn(
         migrated.processes,
-        migrated.dmnModel
+        syncedDmn
       );
       const normalized =
-        syncedProcesses !== migrated.processes
-          ? { ...migrated, processes: syncedProcesses }
+        syncedDmn !== migrated.dmnModel || syncedProcesses !== migrated.processes
+          ? { ...migrated, dmnModel: syncedDmn, processes: syncedProcesses }
           : migrated;
       setActiveProject(normalized);
       setUndoStack([]);
@@ -420,6 +432,41 @@ export default function App() {
     },
     [handleOpenProject, runImportWithLogoAnimation]
   );
+
+  // Automatically collapse any legacy 1-output DMN object container into a direct scalar result
+  useEffect(() => {
+    if (!activeProject) return;
+    const needsCollapse = activeProject.dmnModel.decisions.some(
+      (dec) =>
+        dec.outputs.length <= 1 &&
+        activeProject.schema.fields.some(
+          (f) =>
+            f.sourceKind === 'dmnOutput' &&
+            f.sourceRef === dec.id &&
+            f.type === 'object'
+        )
+    );
+    if (!needsCollapse) return;
+    setActiveProject((prev) => {
+      if (!prev) return prev;
+      const collapsed = normalizeSingleOutputDmnSchemas(prev);
+      if (collapsed === prev) return prev;
+      const syncedDmn = syncDmnColumnsWithSchema(
+        collapsed.dmnModel,
+        collapsed.schema,
+        collapsed.databaseSources
+      );
+      const syncedProcesses = syncAllBpmnDecisionTasksWithDmn(
+        collapsed.processes,
+        syncedDmn
+      );
+      return {
+        ...collapsed,
+        dmnModel: syncedDmn,
+        processes: syncedProcesses,
+      };
+    });
+  }, [activeProject]);
 
   const handleOpenDemo = (demoKey: 'loan' | 'claim') => {
     const proj =
@@ -878,7 +925,10 @@ export default function App() {
                         ...n,
                         decisionRef: syncedDec.decisionKey,
                         mapDecisionResult:
-                          n.mapDecisionResult || (isExpr ? 'singleEntry' : 'singleResult'),
+                          n.mapDecisionResult ||
+                          (isExpr || syncedDec.outputs.length <= 1
+                            ? 'singleEntry'
+                            : 'singleResult'),
                       },
                       nextDmn
                     )
