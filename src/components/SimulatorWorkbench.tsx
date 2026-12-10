@@ -265,7 +265,7 @@ export function SimulatorWorkbench({
       }
 
       const finalEval = res.results[res.results.length - 1];
-      const finalDecision = dmnModel.decisions.find(
+      const finalDecision = project.dmnModel.decisions.find(
         (d) => d.id === finalEval?.decisionId || d.decisionKey === finalEval?.decisionKey
       );
       if (finalEval) {

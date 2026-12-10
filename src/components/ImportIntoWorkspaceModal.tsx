@@ -39,7 +39,7 @@ const CONFLICT_OPTIONS: {
   {
     id: 'keepBoth',
     label: 'Keep both (rename new duplicates)',
-    hint: 'Renames incoming colliding IDs so both existing and imported remain.',
+    hint: 'Creates a new BPMN or DRD for each imported file and renames colliding IDs so both remain.',
   },
 ];
 
@@ -111,6 +111,10 @@ export function ImportIntoWorkspaceModal({
   };
 
   const applyStrategyToAllConflicts = (strategy: DuplicateIdStrategy) => {
+    if (strategy === 'overwrite') setConflictPolicy('overwrite');
+    else if (strategy === 'rename_new') setConflictPolicy('keepBoth');
+    else if (strategy === 'skip') setConflictPolicy('skip');
+
     const next: Record<string, ImportConflictResolution> = {};
     for (const c of conflicts) {
       if (strategy === 'rename_existing') {
@@ -151,9 +155,17 @@ export function ImportIntoWorkspaceModal({
     for (const c of conflicts) {
       finalResolutions[c.conflictKey] = getEffectiveResolution(c);
     }
+    const allResolutions = Object.values(finalResolutions);
+    const effectivePolicy: ImportConflictPolicy =
+      conflictPolicy === 'keepBoth' ||
+      (conflicts.length > 0 &&
+        allResolutions.length > 0 &&
+        allResolutions.every((r) => r.strategy === 'rename_new'))
+        ? 'keepBoth'
+        : conflictPolicy;
     onImport(
       queuedFiles,
-      conflictPolicy,
+      effectivePolicy,
       conflicts.length > 0 ? finalResolutions : undefined
     );
   };
@@ -259,7 +271,40 @@ export function ImportIntoWorkspaceModal({
             </div>
           )}
 
-          {conflicts.length > 0 ? (
+          <div className="space-y-1.5">
+            <label className="block text-[11px] font-semibold text-slate-700">
+              If an imported file, diagram, or variable already exists:
+            </label>
+            <div className={conflicts.length > 0 ? 'grid grid-cols-1 sm:grid-cols-3 gap-2' : 'space-y-1.5'}>
+              {CONFLICT_OPTIONS.map((opt) => (
+                <label
+                  key={opt.id}
+                  className={`flex items-start gap-2.5 p-2.5 rounded-md border text-xs cursor-pointer transition-colors ${
+                    conflictPolicy === opt.id
+                      ? 'border-blue-500 bg-blue-50/50'
+                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="conflictPolicy"
+                    checked={conflictPolicy === opt.id}
+                    onChange={() => {
+                      setConflictPolicy(opt.id);
+                      setResolutions({});
+                    }}
+                    className="mt-0.5 text-blue-600"
+                  />
+                  <div className="min-w-0">
+                    <p className="font-medium text-slate-900">{opt.label}</p>
+                    <p className="text-[11px] text-slate-500">{opt.hint}</p>
+                  </div>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {conflicts.length > 0 && (
             <div className="space-y-2.5 border border-amber-200 bg-amber-50/40 rounded-lg p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -427,36 +472,6 @@ export function ImportIntoWorkspaceModal({
                     </div>
                   );
                 })}
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              <label className="block text-[11px] font-semibold text-slate-700">
-                If an imported variable or schema key already exists:
-              </label>
-              <div className="space-y-1.5">
-                {CONFLICT_OPTIONS.map((opt) => (
-                  <label
-                    key={opt.id}
-                    className={`flex items-start gap-2.5 p-2.5 rounded-md border text-xs cursor-pointer transition-colors ${
-                      conflictPolicy === opt.id
-                        ? 'border-blue-500 bg-blue-50/50'
-                        : 'border-slate-200 bg-white hover:bg-slate-50'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="conflictPolicy"
-                      checked={conflictPolicy === opt.id}
-                      onChange={() => setConflictPolicy(opt.id)}
-                      className="mt-0.5 text-blue-600"
-                    />
-                    <div className="min-w-0">
-                      <p className="font-medium text-slate-900">{opt.label}</p>
-                      <p className="text-[11px] text-slate-500">{opt.hint}</p>
-                    </div>
-                  </label>
-                ))}
               </div>
             </div>
           )}

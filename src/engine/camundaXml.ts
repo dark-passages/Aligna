@@ -1960,10 +1960,33 @@ export function importCamundaFiles(
     kind: DmnRequirementEdge['kind'];
     hrefKey: string;
     reqId?: string;
+    fileNodeIdByKey: Map<string, string>;
+    fileEdgeWaypointsByRef: Map<string, { drdId?: string; waypoints: { x: number; y: number }[] }>;
   }
   const pendingDecisionLinks: PendingDecisionLink[] = [];
-  const pendingDmnAssocs: { key: string; sourceKey: string; targetKey: string; drdId?: string; waypoints?: { x: number; y: number }[] }[] = [];
-  const dmnEdgeWaypointsByRef = new Map<string, { drdId?: string; waypoints: { x: number; y: number }[] }>();
+  const pendingDmnAssocs: {
+    key: string;
+    sourceKey: string;
+    targetKey: string;
+    drdId?: string;
+    waypoints?: { x: number; y: number }[];
+    fileNodeIdByKey: Map<string, string>;
+  }[] = [];
+  const usedImportedDrdIds = new Set<string>();
+  const allocateImportedDrdId = (preferred: string): string => {
+    const base = preferred.trim() || 'drd_main';
+    if (!usedImportedDrdIds.has(base)) {
+      usedImportedDrdIds.add(base);
+      return base;
+    }
+    let suffix = 2;
+    while (usedImportedDrdIds.has(`${base}_${suffix}`)) {
+      suffix += 1;
+    }
+    const unique = `${base}_${suffix}`;
+    usedImportedDrdIds.add(unique);
+    return unique;
+  };
 
   // 2. Parse DMN files
   for (const file of files) {
@@ -1978,21 +2001,28 @@ export function importCamundaFiles(
       string,
       { x: number; y: number; width: number; height: number; drdId?: string }
     >();
+    const fileDrdIdMap = new Map<string, string>();
+    const fileNodeIdByKey = new Map<string, string>();
+    const fileEdgeWaypointsByRef = new Map<
+      string,
+      { drdId?: string; waypoints: { x: number; y: number }[] }
+    >();
+    const fileBaseName = file.name.replace(/\.dmn$/i, '').trim() || 'Imported DRD';
 
     const diagrams = getElementsByLocalName(doc, 'DMNDiagram');
     let fileDefaultDrdId: string | undefined;
     if (diagrams.length > 0) {
       diagrams.forEach((diag, diagIdx) => {
-        const drdId = diag.getAttribute('id') || `drd_${importedDrds.length + 1}`;
+        const rawDrdId = diag.getAttribute('id') || `drd_${importedDrds.length + 1}`;
+        const drdId = allocateImportedDrdId(rawDrdId);
+        fileDrdIdMap.set(rawDrdId, drdId);
         if (!fileDefaultDrdId) fileDefaultDrdId = drdId;
         const drdName =
-          diag.getAttribute('name') ||
+          diag.getAttribute('name')?.trim() ||
           (diagrams.length > 1
-            ? `${file.name.replace(/\.dmn$/i, '')} (${diagIdx + 1})`
-            : file.name.replace(/\.dmn$/i, ''));
-        if (!importedDrds.some((d) => d.id === drdId)) {
-          importedDrds.push({ id: drdId, name: drdName });
-        }
+            ? `${fileBaseName} (${diagIdx + 1})`
+            : fileBaseName);
+        importedDrds.push({ id: drdId, name: drdName });
 
         for (const shape of getElementsByLocalName(diag, 'DMNShape')) {
           const ref = extractDmnRef(shape.getAttribute('dmnElementRef'));
@@ -2016,16 +2046,25 @@ export function importCamundaFiles(
             for (let i = 1; i < wps.length; i++) {
               totalLen += Math.hypot(wps[i].x - wps[i - 1].x, wps[i].y - wps[i - 1].y);
             }
-            dmnEdgeWaypointsByRef.set(ref, {
+            fileEdgeWaypointsByRef.set(ref, {
               drdId,
               waypoints: totalLen >= 2 ? wps : [],
             });
           } else if (ref) {
-            dmnEdgeWaypointsByRef.set(ref, { drdId, waypoints: [] });
+            fileEdgeWaypointsByRef.set(ref, { drdId, waypoints: [] });
           }
         }
       });
     } else {
+      const compDrd0 = companionData?.dmnMetadata?.drds?.[0];
+      const preferredNoDiagId =
+        compDrd0?.id && !usedImportedDrdIds.has(compDrd0.id) ? compDrd0.id : 'drd_main';
+      const fallbackDrdId = allocateImportedDrdId(preferredNoDiagId);
+      fileDefaultDrdId = fallbackDrdId;
+      importedDrds.push({
+        id: fallbackDrdId,
+        name: compDrd0?.name && preferredNoDiagId === compDrd0.id ? compDrd0.name : fileBaseName,
+      });
       for (const shape of getElementsByLocalName(doc, 'DMNShape')) {
         const ref = extractDmnRef(shape.getAttribute('dmnElementRef'));
         const b = getShapeOwnBounds(shape);
@@ -2035,6 +2074,7 @@ export function importCamundaFiles(
             y: parseFiniteAttr(b.getAttribute('y'), 120),
             width: parseFiniteAttr(b.getAttribute('width'), 180),
             height: parseFiniteAttr(b.getAttribute('height'), 80),
+            drdId: fallbackDrdId,
           });
         }
       }
@@ -2047,11 +2087,18 @@ export function importCamundaFiles(
             totalLen += Math.hypot(wps[i].x - wps[i - 1].x, wps[i].y - wps[i - 1].y);
           }
           if (totalLen >= 2) {
-            dmnEdgeWaypointsByRef.set(ref, { waypoints: wps });
+            fileEdgeWaypointsByRef.set(ref, { drdId: fallbackDrdId, waypoints: wps });
           }
         }
       }
     }
+
+    const resolveMetaDrdId = (metaDrdId?: string): string | undefined => {
+      if (!metaDrdId) return undefined;
+      if (fileDrdIdMap.has(metaDrdId)) return fileDrdIdMap.get(metaDrdId);
+      if (!usedImportedDrdIds.has(metaDrdId)) return metaDrdId;
+      return undefined;
+    };
 
     const collectElementRequirements = (parentEl: Element, targetId: string) => {
       for (const ir of getDirectChildElements(parentEl, 'informationRequirement')) {
@@ -2064,6 +2111,8 @@ export function importCamundaFiles(
             kind: 'requiredDecision',
             hrefKey: reqDecHref,
             reqId,
+            fileNodeIdByKey,
+            fileEdgeWaypointsByRef,
           });
         }
         const reqInp = getDirectChildElements(ir, 'requiredInput')[0];
@@ -2074,6 +2123,8 @@ export function importCamundaFiles(
             kind: 'requiredInput',
             hrefKey: reqInpHref,
             reqId,
+            fileNodeIdByKey,
+            fileEdgeWaypointsByRef,
           });
         }
       }
@@ -2089,6 +2140,8 @@ export function importCamundaFiles(
               kind: 'authorityRequirement',
               hrefKey: refHref,
               reqId,
+              fileNodeIdByKey,
+              fileEdgeWaypointsByRef,
             });
           }
         }
@@ -2104,6 +2157,8 @@ export function importCamundaFiles(
             kind: 'knowledgeRequirement',
             hrefKey: reqKnHref,
             reqId,
+            fileNodeIdByKey,
+            fileEdgeWaypointsByRef,
           });
         }
       }
@@ -2148,11 +2203,13 @@ export function importCamundaFiles(
         }
       }
       const inpMeta = companionData?.dmnMetadata?.inputData?.find((i) => i.key === key);
+      const inpId = `ind_${Math.random().toString(36).slice(2, 8)}`;
+      fileNodeIdByKey.set(key, inpId);
       inputData.push({
-        id: `ind_${Math.random().toString(36).slice(2, 8)}`,
+        id: inpId,
         key,
         name,
-        drdId: inpMeta?.drdId || pos.drdId || fileDefaultDrdId,
+        drdId: resolveMetaDrdId(inpMeta?.drdId) || pos.drdId || fileDefaultDrdId,
         variablePaths: varPaths,
         x: pos.x,
         y: pos.y,
@@ -2193,11 +2250,12 @@ export function importCamundaFiles(
 
       const xmlDescription = getDirectChildElements(ksEl, 'description')[0]?.textContent?.trim();
 
+      fileNodeIdByKey.set(key, ksId);
       knowledgeSources.push({
         id: ksId,
         key,
         name,
-        drdId: ksMeta?.drdId || pos.drdId || fileDefaultDrdId,
+        drdId: resolveMetaDrdId(ksMeta?.drdId) || pos.drdId || fileDefaultDrdId,
         sourceType,
         databaseSourceId,
         referencedPaths: refPaths,
@@ -2225,6 +2283,7 @@ export function importCamundaFiles(
       const litEl = getElementsByLocalName(bkmEl, 'literalExpression')[0];
       const exprText = litEl ? getDirectChildElements(litEl, 'text')[0]?.textContent?.trim() : undefined;
       const xmlDescription = getDirectChildElements(bkmEl, 'description')[0]?.textContent?.trim();
+      fileNodeIdByKey.set(key, bkmId);
       businessKnowledgeModels.push({
         id: bkmId,
         key,
@@ -2251,8 +2310,10 @@ export function importCamundaFiles(
       const encapsulatedDecisionKeys = getDirectChildElements(dsEl, 'encapsulatedDecision')
         .map((e) => extractDmnRef(e.getAttribute('href')))
         .filter(Boolean);
+      const dsId = `ds_${Math.random().toString(36).slice(2, 8)}`;
+      fileNodeIdByKey.set(key, dsId);
       decisionServices.push({
-        id: `ds_${Math.random().toString(36).slice(2, 8)}`,
+        id: dsId,
         key,
         name,
         drdId: pos.drdId || fileDefaultDrdId,
@@ -2270,8 +2331,10 @@ export function importCamundaFiles(
       const key = annEl.getAttribute('id') || `TextAnnotation_${dmnTextAnnotations.length + 1}`;
       const text = getDirectChildElements(annEl, 'text')[0]?.textContent?.trim() || '';
       const pos = boundsMap.get(key) || { x: 420, y: 80, width: 160, height: 50 };
+      const annId = `dta_${Math.random().toString(36).slice(2, 8)}`;
+      fileNodeIdByKey.set(key, annId);
       dmnTextAnnotations.push({
-        id: `dta_${Math.random().toString(36).slice(2, 8)}`,
+        id: annId,
         key,
         text,
         drdId: pos.drdId || fileDefaultDrdId,
@@ -2287,13 +2350,14 @@ export function importCamundaFiles(
       const sRef = extractDmnRef(getDirectChildElements(assocEl, 'sourceRef')[0]?.getAttribute('href'));
       const tRef = extractDmnRef(getDirectChildElements(assocEl, 'targetRef')[0]?.getAttribute('href'));
       if (!sRef || !tRef) continue;
-      const wpInfo = dmnEdgeWaypointsByRef.get(key);
+      const wpInfo = fileEdgeWaypointsByRef.get(key);
       pendingDmnAssocs.push({
         key,
         sourceKey: sRef,
         targetKey: tRef,
         drdId: wpInfo?.drdId || fileDefaultDrdId,
         waypoints: wpInfo?.waypoints,
+        fileNodeIdByKey,
       });
     }
 
@@ -2302,6 +2366,7 @@ export function importCamundaFiles(
       const decKey = decEl.getAttribute('id') || `decision_${decisions.length + 1}`;
       const decName = decEl.getAttribute('name') || decKey;
       const decId = `dec_${Math.random().toString(36).slice(2, 8)}`;
+      fileNodeIdByKey.set(decKey, decId);
       const pos = boundsMap.get(decKey) || {
         x: 140 + decisions.length * 260,
         y: 120,
@@ -2395,7 +2460,7 @@ export function importCamundaFiles(
           id: decId,
           decisionKey: decKey,
           name: decName,
-          drdId: decMeta?.drdId || pos.drdId || fileDefaultDrdId,
+          drdId: resolveMetaDrdId(decMeta?.drdId) || pos.drdId || fileDefaultDrdId,
           decisionKind: litEl ? 'literalExpression' : decMeta?.decisionKind || 'decisionTable',
           expressionLanguage: litEl ? 'feel' : undefined,
           expressionText: resolvedExprText,
@@ -2553,7 +2618,7 @@ export function importCamundaFiles(
         id: decId,
         decisionKey: decKey,
         name: decName,
-        drdId: decMeta?.drdId || pos.drdId || fileDefaultDrdId,
+        drdId: resolveMetaDrdId(decMeta?.drdId) || pos.drdId || fileDefaultDrdId,
         decisionKind: decMeta?.decisionKind || 'decisionTable',
         resultVariable:
           decMeta?.resultVariable ||
@@ -2578,8 +2643,9 @@ export function importCamundaFiles(
     }
   }
 
-  // Unified lookup across all DRD node kinds
-  const resolveDmnKeyId = (k: string): string | undefined =>
+  // Unified lookup across all DRD node kinds (preferring nodes from the same file)
+  const resolveDmnKeyId = (k: string, fileMap?: Map<string, string>): string | undefined =>
+    fileMap?.get(k) ||
     decisions.find((d) => d.decisionKey === k)?.id ||
     inputData.find((i) => i.key === k)?.id ||
     knowledgeSources.find((x) => x.key === k)?.id ||
@@ -2597,8 +2663,8 @@ export function importCamundaFiles(
 
   // Resolve DRD pending links & preserve waypoints
   for (const link of pendingDecisionLinks) {
-    const wpEntry = link.reqId ? dmnEdgeWaypointsByRef.get(link.reqId) : undefined;
-    const srcId = resolveDmnKeyId(link.hrefKey);
+    const wpEntry = link.reqId ? link.fileEdgeWaypointsByRef.get(link.reqId) : undefined;
+    const srcId = resolveDmnKeyId(link.hrefKey, link.fileNodeIdByKey);
     if (!srcId) continue;
 
     const tgtDrdId = resolveDmnNodeDrdId(link.targetDecisionId);
@@ -2641,8 +2707,8 @@ export function importCamundaFiles(
   }
 
   for (const pa of pendingDmnAssocs) {
-    const sid = resolveDmnKeyId(pa.sourceKey);
-    const tid = resolveDmnKeyId(pa.targetKey);
+    const sid = resolveDmnKeyId(pa.sourceKey, pa.fileNodeIdByKey);
+    const tid = resolveDmnKeyId(pa.targetKey, pa.fileNodeIdByKey);
     if (sid && tid) {
       dmnAssociations.push({
         id: `da_${Math.random().toString(36).slice(2, 8)}`,
@@ -3940,11 +4006,16 @@ export function importCamundaFiles(
     );
   }
 
+  const companionDrds = companionData?.dmnMetadata?.drds || [];
+  const mergedDrds = [...importedDrds];
+  for (const cd of companionDrds) {
+    if (!mergedDrds.some((d) => d.id === cd.id)) {
+      mergedDrds.push(cd);
+    }
+  }
   const finalDrds =
-    companionData?.dmnMetadata?.drds && companionData.dmnMetadata.drds.length > 0
-      ? companionData.dmnMetadata.drds
-      : importedDrds.length > 0
-      ? importedDrds
+    mergedDrds.length > 0
+      ? mergedDrds
       : [{ id: 'drd_main', name: `${resolvedProjectName} DRD` }];
 
   const resolvedEngineProfile: EngineTargetProfile =
