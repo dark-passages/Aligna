@@ -628,6 +628,8 @@ export function SchemaWorkbench({
             const fullPath = parentPath ? `${parentPath}.${field.name}` : field.name;
             const isContainer = field.type === 'object' || field.type === 'array';
             const isGeneratedObj = isGeneratedOutputObject(field);
+            const isLinkedOutputContainer =
+              depth === 0 && isGeneratedObj && field.type === 'object';
             const linkedDecision =
               depth === 0 && (isGeneratedObj || field.sourceKind === 'dmnOutput')
                 ? resolveLinkedDecision(field, fullPath)
@@ -796,11 +798,11 @@ export function SchemaWorkbench({
                       <input
                         type="text"
                         value={
-                          depth === 0 && isGeneratedObj && linkedDecision
+                          isLinkedOutputContainer && linkedDecision
                             ? linkedDecision.decisionKey || field.name
                             : field.name
                         }
-                        disabled={isGeneratedObj && depth === 0}
+                        disabled={isLinkedOutputContainer}
                         onFocus={() => {
                           focusBaselineRef.current[`var:${field.id}`] = fullPath;
                         }}
@@ -841,15 +843,15 @@ export function SchemaWorkbench({
                         }}
                         placeholder="variableName"
                         title={
-                          isGeneratedObj && depth === 0
+                          isLinkedOutputContainer
                             ? linkedDecision
-                              ? `Output ID is linked to DMN / Expression ID ("${linkedDecision.decisionKey}") — edit on DMN/DRD page`
-                              : 'Output ID is linked to its DMN / Expression Task ID'
+                              ? `Output Object ID is linked to DMN ID ("${linkedDecision.decisionKey}") — edit on DMN/DRD page`
+                              : 'Output Object ID is linked to its DMN Decision ID'
                             : 'Variable Name (path segment)'
                         }
                         className="flex-1 min-w-0 px-2 py-1 text-xs font-mono text-slate-700 bg-white border border-slate-200 rounded disabled:bg-slate-100 disabled:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600"
                       />
-                      {!(isGeneratedObj && depth === 0) && (
+                      {!isLinkedOutputContainer && (
                         <button
                           type="button"
                           onClick={() => {

@@ -880,19 +880,22 @@ export function syncDecisionOutputObject(
 
     const fallbackPrefix =
       decision.decisionKind === 'literalExpression' ? 'expressionResult' : 'decisionResult';
-    const varName = decision.decisionKey?.trim()
-      ? toLinkedOutputIdentifier(
-          decision.decisionKey,
-          siblingTopNames,
-          decision.name ? generateMeaningfulId(decision.name, siblingTopNames, fallbackPrefix) : fallbackPrefix
-        )
-      : existingGen && existingGen.type !== 'object'
-      ? existingGen.name
-      : toLinkedOutputIdentifier(
-          decision.decisionKey,
-          siblingTopNames,
-          decision.name ? generateMeaningfulId(decision.name, siblingTopNames, fallbackPrefix) : fallbackPrefix
-        );
+    const preferredInitialName =
+      (out?.schemaPath && !out.schemaPath.includes('.') ? out.schemaPath : '') ||
+      (out?.name && out.name !== 'result' ? out.name : '') ||
+      (decision.name
+        ? generateMeaningfulId(decision.name, siblingTopNames, fallbackPrefix)
+        : '') ||
+      decision.decisionKey?.trim() ||
+      fallbackPrefix;
+    const varName =
+      existingGen && existingGen.type !== 'object'
+        ? existingGen.name
+        : toLinkedOutputIdentifier(
+            preferredInitialName,
+            siblingTopNames,
+            fallbackPrefix
+          );
 
     const existingLeaf =
       existingGen?.type === 'object'

@@ -185,14 +185,16 @@ export function findReferences(
     const targetDec = project.dmnModel.decisions.find(
       (d) => d.decisionKey === clean || d.id === clean
     );
-    const linkedOutputField = targetDec
-      ? project.schema.fields.find(
-          (f) =>
-            f.sourceKind === 'dmnOutput' &&
-            f.sourceRef === targetDec.id &&
-            isGeneratedOutputObject(f)
-        )
-      : undefined;
+    const linkedOutputField =
+      targetDec && targetDec.outputs.length > 1
+        ? project.schema.fields.find(
+            (f) =>
+              f.sourceKind === 'dmnOutput' &&
+              f.sourceRef === targetDec.id &&
+              f.type === 'object' &&
+              isGeneratedOutputObject(f)
+          )
+        : undefined;
     if (linkedOutputField) {
       const varRefs = findReferences(project, 'variablePath', linkedOutputField.name).filter(
         (m) => m.id !== `dmn_out_${targetDec?.id}`
@@ -305,6 +307,9 @@ export function replaceReferences(
         })),
         decisions: project.dmnModel.decisions.map((dec) => ({
           ...dec,
+          resultVariable: dec.resultVariable
+            ? replacePath(dec.resultVariable)
+            : dec.resultVariable,
           expressionText:
             dec.decisionKind === 'literalExpression'
               ? replaceExpr(dec.expressionText)
@@ -377,14 +382,16 @@ export function replaceReferences(
     const renamedDec = project.dmnModel.decisions.find(
       (d) => d.decisionKey === cleanNew || d.decisionKey === cleanOld
     );
-    const linkedOutputField = renamedDec
-      ? project.schema.fields.find(
-          (f) =>
-            f.sourceKind === 'dmnOutput' &&
-            f.sourceRef === renamedDec.id &&
-            isGeneratedOutputObject(f)
-        )
-      : undefined;
+    const linkedOutputField =
+      renamedDec && renamedDec.outputs.length > 1
+        ? project.schema.fields.find(
+            (f) =>
+              f.sourceKind === 'dmnOutput' &&
+              f.sourceRef === renamedDec.id &&
+              f.type === 'object' &&
+              isGeneratedOutputObject(f)
+          )
+        : undefined;
     const sanitizedNewKey = linkedOutputField
       ? toLinkedOutputIdentifier(
           cleanNew,
