@@ -285,22 +285,6 @@ export function validateProject(project: WorkspaceProject): ValidationDiagnostic
       });
     }
 
-    if (!isFunctionalDesign && v.field.inferred) {
-      diagnostics.push({
-        id: `diag_inf_${v.field.id}`,
-        severity: 'warning',
-        scope: 'schema',
-        targetId: v.field.id,
-        title: `Inferred imported variable "${v.path}"`,
-        message: `Imported from XML with inferred type "${v.type}". Confirm or refine its schema definition.`,
-        fixAction: {
-          label: 'Confirm Type',
-          kind: 'confirmInferred',
-          nodeId: v.field.id,
-        },
-      });
-    }
-
     if (v.sourceKind === 'database') {
       const dbExists = project.databaseSources.some((db) => db.id === v.field.sourceRef);
       if (!dbExists) {

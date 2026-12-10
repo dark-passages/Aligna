@@ -577,7 +577,6 @@ export type DiagnosticScope = 'schema' | 'dmn' | 'drd' | 'bpmn';
 
 export type DiagnosticFixKind =
   | 'autoMapBpmn'
-  | 'confirmInferred'
   | 'createDecisionRef'
   | 'setHistoryTtl'
   | 'addStartEvent'

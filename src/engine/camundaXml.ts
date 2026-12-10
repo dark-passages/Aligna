@@ -1941,7 +1941,7 @@ export function importCamundaFiles(
       sourceKind,
       sourceRef,
       required: true,
-      inferred: true,
+      inferred: false,
       generatedOutput,
     });
     existingSchemaPaths.add(clean);

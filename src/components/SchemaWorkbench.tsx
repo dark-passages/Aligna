@@ -1262,24 +1262,6 @@ export function SchemaWorkbench({
                   {/* Actions */}
                   <td className="p-2 text-right">
                     <div className="inline-flex items-center justify-end gap-1">
-                      {field.inferred && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onChangeSchema({
-                              ...schema,
-                              fields: updateFieldInTree(schema.fields, field.id, (f) => ({
-                                ...f,
-                                inferred: false,
-                              })),
-                            })
-                          }
-                          className="px-1.5 py-0.5 text-[10px] font-medium text-amber-700 bg-amber-50 hover:bg-amber-100 rounded cursor-pointer"
-                          title="Confirm imported inferred type"
-                        >
-                          Confirm
-                        </button>
-                      )}
                       {isContainer && !isGeneratedObj && (
                         <button
                           type="button"

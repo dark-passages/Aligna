@@ -848,21 +848,6 @@ export default function App() {
           ),
         })),
       }));
-    } else if (d.fixAction.kind === 'confirmInferred' && d.fixAction.nodeId) {
-      const fieldId = d.fixAction.nodeId;
-      const clearInferred = (fields: SchemaField[]): SchemaField[] =>
-        fields.map((f) => ({
-          ...f,
-          inferred: f.id === fieldId ? false : f.inferred,
-          children: f.children ? clearInferred(f.children) : undefined,
-        }));
-      commitProjectUpdate((prev) => ({
-        ...prev,
-        schema: {
-          ...prev.schema,
-          fields: clearInferred(prev.schema.fields),
-        },
-      }));
     } else if (d.fixAction.kind === 'createDecisionRef' && d.fixAction.nodeId) {
       const nodeId = d.fixAction.nodeId;
       const targetProcId = d.fixAction.processId;
