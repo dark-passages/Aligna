@@ -464,6 +464,27 @@ export function replaceReferences(
     };
   }
 
+  if (kind === 'bpmnElementId') {
+    return {
+      ...project,
+      processes: project.processes.map((proc) => ({
+        ...proc,
+        edges: proc.edges.map((edge) =>
+          edge.conditionExpression && containsToken(edge.conditionExpression, cleanOld)
+            ? {
+                ...edge,
+                conditionExpression: replaceToken(
+                  edge.conditionExpression,
+                  cleanOld,
+                  cleanNew
+                ),
+              }
+            : edge
+        ),
+      })),
+    };
+  }
+
   return project;
 }
 

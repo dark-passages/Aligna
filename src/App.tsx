@@ -13,10 +13,6 @@ import {
   LogoTransitionOverlay,
   LogoTransitionPhase,
 } from './components/LogoTransitionOverlay';
-import {
-  PendingReferenceCheck,
-  ReferenceUpdateModal,
-} from './components/ReferenceUpdateModal';
 import { RenameReferenceRequest, SchemaWorkbench } from './components/SchemaWorkbench';
 import { SimulatorWorkbench } from './components/SimulatorWorkbench';
 import { TopBar } from './components/TopBar';
@@ -59,7 +55,6 @@ import {
 } from './engine/projectStorage';
 import { UploadedModelFile } from './engine/zipUpload';
 import {
-  findReferences,
   normalizeSingleOutputDmnSchemas,
   replaceReferences,
   syncLinkedDecisionName,
@@ -111,7 +106,6 @@ export default function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [importBanner, setImportBanner] = useState<ImportedFilesSummary | null>(null);
-  const [pendingRefCheck, setPendingRefCheck] = useState<PendingReferenceCheck | null>(null);
   const [pendingBpmnAddCommand, setPendingBpmnAddCommand] = useState<BpmnAddCommand | null>(null);
   const [pendingDrdAddCommand, setPendingDrdAddCommand] = useState<DrdAddCommand | null>(null);
   const [dmnViewRequest, setDmnViewRequest] = useState<{
@@ -528,51 +522,17 @@ export default function App() {
   const handleRequestReferenceCheck = useCallback(
     (req: RenameReferenceRequest) => {
       if (!activeProject) return;
-      if (!req.oldValue.trim() || req.oldValue === req.newValue) return;
-      const matches = findReferences(activeProject, req.kind, req.oldValue);
-      if (matches.length === 0) {
-        if (req.kind === 'decisionKey') {
-          commitProjectUpdate((prev) =>
-            replaceReferences(prev, 'decisionKey', req.oldValue, req.newValue)
-          );
-        }
-        req.onCommit?.(false);
+      if (
+        !req.oldValue.trim() ||
+        !req.newValue.trim() ||
+        req.oldValue.trim() === req.newValue.trim()
+      ) {
         return;
       }
-      setPendingRefCheck({
-        kind: req.kind,
-        oldValue: req.oldValue,
-        newValue: req.newValue,
-        label: req.label,
-        matches,
-        onRevert: req.onRevert,
-        onApply: (updateAllRefs) => {
-          if (updateAllRefs) {
-            commitProjectUpdate((prev) =>
-              replaceReferences(prev, req.kind, req.oldValue, req.newValue)
-            );
-          } else if (req.kind === 'decisionKey') {
-            commitProjectUpdate((prev) => {
-              const targetDec = prev.dmnModel.decisions.find(
-                (d) => d.decisionKey === req.newValue || d.decisionKey === req.oldValue
-              );
-              if (!targetDec) return prev;
-              const synced = syncDecisionOutputObject(prev.schema, targetDec);
-              return {
-                ...prev,
-                schema: synced.schema,
-                dmnModel: {
-                  ...prev.dmnModel,
-                  decisions: prev.dmnModel.decisions.map((d) =>
-                    d.id === targetDec.id ? synced.decision : d
-                  ),
-                },
-              };
-            });
-          }
-          req.onCommit?.(updateAllRefs);
-        },
-      });
+      commitProjectUpdate((prev) =>
+        replaceReferences(prev, req.kind, req.oldValue, req.newValue)
+      );
+      req.onCommit?.(true);
     },
     [activeProject, commitProjectUpdate]
   );
@@ -1881,19 +1841,6 @@ export default function App() {
             />
           )}
 
-          <ReferenceUpdateModal
-            pending={pendingRefCheck}
-            onResolve={(decision) => {
-              if (!pendingRefCheck) return;
-              const current = pendingRefCheck;
-              setPendingRefCheck(null);
-              if (decision === 'cancel') {
-                current.onRevert?.();
-              } else {
-                current.onApply(decision === 'updateAll');
-              }
-            }}
-          />
         </div>
       )}
       <LogoTransitionOverlay phase={logoPhase} rect={logoRect} />
