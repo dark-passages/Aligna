@@ -19,7 +19,10 @@ import {
   X,
 } from 'lucide-react';
 import { generateMeaningfulId, generateSnakeId } from '../engine/idGenerator';
-import { ReferenceTargetKind } from '../engine/referenceSync';
+import {
+  ConvertToDatabaseTablesResult,
+  ReferenceTargetKind,
+} from '../engine/referenceSync';
 import {
   buildSampleRecordFromTable,
   coerceValueToType,
@@ -77,6 +80,7 @@ interface SchemaWorkbenchProps {
     elementId?: string | null
   ) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
+  onConvertToDatabaseTables?: (fieldId: string) => ConvertToDatabaseTablesResult | null;
 }
 
 const FIELD_TYPES: SchemaFieldType[] = [
@@ -116,6 +120,7 @@ export function SchemaWorkbench({
   onOpenDecision,
   onOpenProcess,
   onRequestReferenceCheck,
+  onConvertToDatabaseTables,
 }: SchemaWorkbenchProps) {
   const [internalSubTab, setInternalSubTab] = useState<'variables' | 'databases'>('variables');
   const subTab = activeSubTab ?? internalSubTab;
@@ -130,6 +135,11 @@ export function SchemaWorkbench({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [enumDrafts, setEnumDrafts] = useState<Record<string, string>>({});
   const [activeEditGroup, setActiveEditGroup] = useState<string | null>(null);
+  const [conversionNotice, setConversionNotice] = useState<{
+    targetPath: string;
+    tableNames: string[];
+    updatedRefCount: number;
+  } | null>(null);
   const frozenOrdersRef = useRef<Record<string, string[]>>({});
   const autoIdSessionRef = useRef<string | null>(null);
   const focusBaselineRef = useRef<Record<string, string>>({});
@@ -269,6 +279,18 @@ export function SchemaWorkbench({
         children: [...(parent.children || []), child],
       })),
     });
+  };
+
+  const handleConvertToDbTables = (fieldId: string) => {
+    if (!onConvertToDatabaseTables) return;
+    const res = onConvertToDatabaseTables(fieldId);
+    if (res && res.createdTables.length > 0) {
+      setConversionNotice({
+        targetPath: res.targetPath,
+        tableNames: res.createdTables.map((t) => t.tableName),
+        updatedRefCount: res.updatedRefCount,
+      });
+    }
   };
 
   const triggerRenameCheck = (
@@ -531,7 +553,8 @@ export function SchemaWorkbench({
     fields: SchemaField[],
     parentPath: string,
     depth: number,
-    parentMatchedDirectly = false
+    parentMatchedDirectly = false,
+    rootAncestorField?: SchemaField
   ): React.ReactNode => {
     const visibleFields =
       normalizedQuery && !parentMatchedDirectly
@@ -607,7 +630,7 @@ export function SchemaWorkbench({
             {depth === 0 && <th className="px-3 py-2 text-left w-52 min-w-[190px]">Origin</th>}
             <th className="px-3 py-2 text-left min-w-[190px]">Default / Options</th>
             <th className="px-2 py-2 text-center w-12">Req</th>
-            <th className="px-3 py-2 text-right w-28">Actions</th>
+            <th className="px-3 py-2 text-right w-32">Actions</th>
           </tr>
         </thead>
         <tbody
@@ -652,6 +675,7 @@ export function SchemaWorkbench({
             const enumList = field.enumValues || [];
             const draftOpt = enumDrafts[field.id] || '';
             const colCount = depth === 0 ? 7 : 6;
+            const effectiveRootAncestor = depth === 0 ? field : rootAncestorField;
 
             const addEnumOption = () => {
               const clean = draftOpt.trim();
@@ -1262,6 +1286,17 @@ export function SchemaWorkbench({
                   {/* Actions */}
                   <td className="p-2 text-right">
                     <div className="inline-flex items-center justify-end gap-1">
+                      {hasSubGrid && !isGeneratedObj && onConvertToDatabaseTables && (
+                        <button
+                          type="button"
+                          onClick={() => handleConvertToDbTables(field.id)}
+                          className="p-1 text-amber-700 hover:text-amber-900 hover:bg-amber-50 rounded cursor-pointer"
+                          title={`Convert "${fullPath}" and its nested objects to linked Database Tables`}
+                          aria-label={`Convert ${field.name} to database tables`}
+                        >
+                          <Database className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       {isContainer && !isGeneratedObj && (
                         <button
                           type="button"
@@ -1308,7 +1343,7 @@ export function SchemaWorkbench({
                         }`}
                       >
                         <div
-                          className={`px-3 py-1.5 border-b flex items-center justify-between text-[11px] ${
+                          className={`px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-[11px] ${
                             depth === 0
                               ? 'bg-slate-200/90 border-slate-300 text-slate-800'
                               : 'bg-slate-300/90 border-slate-400/70 text-slate-900'
@@ -1320,21 +1355,59 @@ export function SchemaWorkbench({
                               : `Nested Properties (${fullPath})`}
                           </span>
                           {!isGeneratedObj && (
-                            <button
-                              type="button"
-                              onClick={() => addChildField(field.id)}
-                              className="text-blue-700 hover:underline font-medium flex items-center gap-0.5 cursor-pointer"
-                            >
-                              <Plus className="w-3 h-3" />
-                              <span>Add Child Field</span>
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {onConvertToDatabaseTables && (
+                                <>
+                                  {depth > 0 &&
+                                    effectiveRootAncestor &&
+                                    effectiveRootAncestor.id !== field.id &&
+                                    !isGeneratedOutputObject(effectiveRootAncestor) && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleConvertToDbTables(effectiveRootAncestor.id)
+                                        }
+                                        title={`Convert the full "${effectiveRootAncestor.name}" hierarchy into linked Database Tables`}
+                                        className="px-2 py-0.5 text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded inline-flex items-center gap-1 cursor-pointer"
+                                      >
+                                        <Database className="w-3 h-3 shrink-0" />
+                                        <span>
+                                          Convert Chain ({effectiveRootAncestor.name}) to DB Tables
+                                        </span>
+                                      </button>
+                                    )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConvertToDbTables(field.id)}
+                                    title={`Convert "${fullPath}" and its nested objects into linked Database Tables`}
+                                    className="px-2 py-0.5 text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Database className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      {depth > 0
+                                        ? `Convert "${field.name}" to DB Tables`
+                                        : 'Convert to DB Tables'}
+                                    </span>
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => addChildField(field.id)}
+                                className="text-blue-700 hover:underline font-medium flex items-center gap-0.5 cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                                <span>Add Child Field</span>
+                              </button>
+                            </div>
                           )}
                         </div>
                         {renderVariablesTable(
                           field.children || [],
                           fullPath,
                           depth + 1,
-                          parentMatchedDirectly || (matchedDirectly && !childMatchesSearch)
+                          parentMatchedDirectly || (matchedDirectly && !childMatchesSearch),
+                          effectiveRootAncestor
                         )}
                       </div>
                     </td>
@@ -1455,24 +1528,64 @@ export function SchemaWorkbench({
 
         <div className="flex-1 overflow-auto">
           {subTab === 'variables' ? (
-            schema.fields.length === 0 ? (
-              <div className="p-10 text-center">
-                <Sparkles className="w-6 h-6 text-slate-300 mx-auto mb-2" />
-                <p className="text-sm font-medium text-slate-800">No variables defined yet</p>
-                <p className="text-xs text-slate-500 mt-1 mb-4">
-                  Define variables, enums, nested objects, and arrays here or inline inside any DMN or BPMN picker.
-                </p>
-                <button
-                  type="button"
-                  onClick={addTopLevelField}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer"
-                >
-                  Add First Variable
-                </button>
-              </div>
-            ) : (
-              <div className="min-w-[780px]">{renderVariablesTable(schema.fields, '', 0)}</div>
-            )
+            <>
+              {conversionNotice && (
+                <div className="mx-4 mt-3 mb-1 px-3.5 py-2.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Database className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>
+                      Converted <strong className="font-mono">{conversionNotice.targetPath}</strong>{' '}
+                      into <strong>{conversionNotice.tableNames.length}</strong> linked database{' '}
+                      {conversionNotice.tableNames.length === 1 ? 'table' : 'tables'} (
+                      <span className="font-mono">{conversionNotice.tableNames.join(', ')}</span>)
+                      {conversionNotice.updatedRefCount > 0
+                        ? ` and updated ${conversionNotice.updatedRefCount} reference(s)`
+                        : ''}
+                      .
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConversionNotice(null);
+                        setSubTab('databases');
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-medium text-amber-900 bg-white hover:bg-amber-100 border border-amber-300 rounded cursor-pointer inline-flex items-center gap-1"
+                    >
+                      <span>View Database Sources</span>
+                      <ArrowUpRight className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConversionNotice(null)}
+                      aria-label="Dismiss conversion notice"
+                      className="p-1 text-amber-700 hover:text-amber-950 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+              {schema.fields.length === 0 ? (
+                <div className="p-10 text-center">
+                  <Sparkles className="w-6 h-6 text-slate-300 mx-auto mb-2" />
+                  <p className="text-sm font-medium text-slate-800">No variables defined yet</p>
+                  <p className="text-xs text-slate-500 mt-1 mb-4">
+                    Define variables, enums, nested objects, and arrays here or inline inside any DMN or BPMN picker.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={addTopLevelField}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer"
+                  >
+                    Add First Variable
+                  </button>
+                </div>
+              ) : (
+                <div className="min-w-[780px]">{renderVariablesTable(schema.fields, '', 0)}</div>
+              )}
+            </>
           ) : (
             (() => {
               const dbGroupKey = 'dbSources';

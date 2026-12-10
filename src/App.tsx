@@ -55,6 +55,7 @@ import {
 } from './engine/projectStorage';
 import { UploadedModelFile } from './engine/zipUpload';
 import {
+  convertObjectSubtreeToDatabaseTables,
   normalizeSingleOutputDmnSchemas,
   replaceReferences,
   syncLinkedDecisionName,
@@ -1501,7 +1502,6 @@ export default function App() {
           activeMode={activeMode}
           schemaSubTab={schemaSubTab}
           activeSubProcessId={activeSubProcessId}
-          diagnostics={diagnostics}
           onSelectMode={(mode) => {
             setPendingBpmnAddCommand(null);
             setPendingDrdAddCommand(null);
@@ -1596,7 +1596,6 @@ export default function App() {
               kind,
             });
           }}
-          onOpenDiagnosticsDrawer={() => setDrawerOpen(true)}
         />
 
         <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
@@ -1635,6 +1634,15 @@ export default function App() {
                 setActiveMode('bpmn');
               }}
               onRequestReferenceCheck={handleRequestReferenceCheck}
+              onConvertToDatabaseTables={(fieldId) => {
+                const preview = convertObjectSubtreeToDatabaseTables(activeProject, fieldId);
+                if (!preview) return null;
+                commitProjectUpdate((prev) => {
+                  const res = convertObjectSubtreeToDatabaseTables(prev, fieldId);
+                  return res ? res.project : prev;
+                });
+                return preview;
+              }}
             />
           )}
 

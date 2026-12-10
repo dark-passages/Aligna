@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -8,10 +8,8 @@ import {
   Database,
   GitBranch,
   GripVertical,
-  Link2,
-  Maximize2,
   MessageSquarePlus,
-  Minimize2,
+  Minus,
   Plus,
   SlidersHorizontal,
   Trash2,
@@ -379,8 +377,6 @@ export function DmnDrdWorkbench({
   const [draggingRuleId, setDraggingRuleId] = useState<string | null>(null);
   const [dragOverRuleId, setDragOverRuleId] = useState<string | null>(null);
   const [editingParam, setEditingParam] = useState<EditingParamTarget>(null);
-  const [newDrdNaming, setNewDrdNaming] = useState(false);
-  const [newDrdNameInput, setNewDrdNameInput] = useState('');
 
   const svgRef = useRef<SVGSVGElement>(null);
   const drdScrollRef = useRef<HTMLDivElement>(null);
@@ -389,6 +385,10 @@ export function DmnDrdWorkbench({
   const focusBaselineRef = useRef<Record<string, string>>({});
   const lastHandledCommandIdRef = useRef<number>(0);
   const lastHandledViewReqIdRef = useRef<number>(0);
+
+  const [drdZoom, setDrdZoom] = useState(1);
+  const drdZoomRef = useRef(1);
+  const pendingZoomScrollRef = useRef<{ left: number; top: number } | null>(null);
 
   useEffect(() => {
     const el = drdScrollRef.current;
@@ -406,6 +406,71 @@ export function DmnDrdWorkbench({
     ro.observe(el);
     return () => ro.disconnect();
   }, [viewMode, dmnModel.activeDrdId]);
+
+  const applyDrdZoom = (nextZoomRaw: number, clientX?: number, clientY?: number) => {
+    const container = drdScrollRef.current;
+    const clamped = Math.max(0.25, Math.min(2.5, Math.round(nextZoomRaw * 100) / 100));
+    const current = drdZoomRef.current;
+    if (Math.abs(clamped - current) < 0.001) return;
+    if (container) {
+      const cRect = container.getBoundingClientRect();
+      const anchorX =
+        clientX !== undefined ? clientX - cRect.left : container.clientWidth / 2;
+      const anchorY =
+        clientY !== undefined ? clientY - cRect.top : container.clientHeight / 2;
+      const modelX = (container.scrollLeft + anchorX) / current;
+      const modelY = (container.scrollTop + anchorY) / current;
+      pendingZoomScrollRef.current = {
+        left: Math.max(0, modelX * clamped - anchorX),
+        top: Math.max(0, modelY * clamped - anchorY),
+      };
+    }
+    drdZoomRef.current = clamped;
+    setDrdZoom(clamped);
+  };
+
+  useLayoutEffect(() => {
+    const pending = pendingZoomScrollRef.current;
+    const container = drdScrollRef.current;
+    if (!container || !pending) return;
+    pendingZoomScrollRef.current = null;
+    container.scrollLeft = pending.left;
+    container.scrollTop = pending.top;
+    setCanvasViewport({
+      scrollLeft: container.scrollLeft,
+      scrollTop: container.scrollTop,
+      clientWidth: container.clientWidth,
+      clientHeight: container.clientHeight,
+    });
+  }, [drdZoom]);
+
+  useEffect(() => {
+    const el = drdScrollRef.current;
+    if (!el || viewMode !== 'drd') return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      if (e.deltaY === 0) return;
+      const factor =
+        Math.abs(e.deltaY) >= 50
+          ? e.deltaY < 0
+            ? 1.12
+            : 1 / 1.12
+          : Math.exp(-e.deltaY * 0.004);
+      applyDrdZoom(drdZoomRef.current * factor, e.clientX, e.clientY);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [viewMode, dmnModel.activeDrdId]);
+
+  const toDrdCanvasCoords = (clientX: number, clientY: number) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    return {
+      x: (clientX - rect.left) / drdZoom,
+      y: (clientY - rect.top) / drdZoom,
+    };
+  };
 
   useEffect(() => {
     if (!preferredViewRequest || preferredViewRequest.id === lastHandledViewReqIdRef.current) {
@@ -1269,11 +1334,11 @@ export function DmnDrdWorkbench({
     const container = drdScrollRef.current;
     const rawCenterX =
       container && container.clientWidth > 0
-        ? container.scrollLeft + container.clientWidth / 2
+        ? (container.scrollLeft + container.clientWidth / 2) / drdZoom
         : 420;
     const rawCenterY =
       container && container.clientHeight > 0
-        ? container.scrollTop + container.clientHeight / 2
+        ? (container.scrollTop + container.clientHeight / 2) / drdZoom
         : 240;
 
     let x = Math.max(20, Math.round(rawCenterX - boxW / 2));
@@ -1326,20 +1391,6 @@ export function DmnDrdWorkbench({
     );
     onSelectDecision(syncedDec.id);
     setDrdSelected({ kind: 'decision', id: syncedDec.id });
-  };
-
-  const handleCreateNewDrd = () => {
-    const cleanName =
-      newDrdNameInput.trim() || `DRD Diagram ${drds.length + 1}`;
-    const newId = `drd_${Math.random().toString(36).slice(2, 8)}`;
-    onChangeDmnModel({
-      ...dmnModel,
-      drds: [...drds, { id: newId, name: cleanName }],
-      activeDrdId: newId,
-    });
-    setNewDrdNaming(false);
-    setNewDrdNameInput('');
-    setDrdSelected(null);
   };
 
   const addDrdInputData = (dropCenter?: { x: number; y: number }) => {
@@ -1441,11 +1492,11 @@ export function DmnDrdWorkbench({
       readModelerDragPayload(e.dataTransfer) || getActiveModelerDragPayload();
     clearModelerDrag();
     if (!payload) return;
-    const rect = svgRef.current?.getBoundingClientRect();
-    const dropPos = rect
+    const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+    const dropPos = pt
       ? {
-          x: Math.max(40, Math.round(e.clientX - rect.left)),
-          y: Math.max(40, Math.round(e.clientY - rect.top)),
+          x: Math.max(40, Math.round(pt.x)),
+          y: Math.max(40, Math.round(pt.y)),
         }
       : undefined;
 
@@ -2002,11 +2053,11 @@ export function DmnDrdWorkbench({
   };
 
   const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (!svgRef.current) return;
-    const rect = svgRef.current.getBoundingClientRect();
+    const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+    if (!pt) return;
     if (marquee) {
-      const curX = e.clientX - rect.left;
-      const curY = e.clientY - rect.top;
+      const curX = pt.x;
+      const curY = pt.y;
       if (
         Math.abs(curX - marquee.startX) > 4 ||
         Math.abs(curY - marquee.startY) > 4
@@ -2020,14 +2071,14 @@ export function DmnDrdWorkbench({
       didDragRef.current = true;
       setDraggingEdgeEnd({
         ...draggingEdgeEnd,
-        curX: e.clientX - rect.left,
-        curY: e.clientY - rect.top,
+        curX: pt.x,
+        curY: pt.y,
       });
       return;
     }
     if (pendingDrdLineJoint) {
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
+      const mx = pt.x;
+      const my = pt.y;
       if (Math.hypot(mx - pendingDrdLineJoint.startX, my - pendingDrdLineJoint.startY) >= 3) {
         didDragRef.current = true;
         const inserted = pendingDrdLineJoint.basePts.map((p) => ({ ...p }));
@@ -2074,8 +2125,8 @@ export function DmnDrdWorkbench({
     }
     if (draggingDrdJoint) {
       didDragRef.current = true;
-      const mx = Math.max(12, Math.round(e.clientX - rect.left));
-      const my = Math.max(12, Math.round(e.clientY - rect.top));
+      const mx = Math.max(12, Math.round(pt.x));
+      const my = Math.max(12, Math.round(pt.y));
       const nextPts = movePolylineJoint(
         draggingDrdJoint.basePts,
         draggingDrdJoint.jointIndex,
@@ -2104,8 +2155,8 @@ export function DmnDrdWorkbench({
     }
     if (resizingDrdNode) {
       didDragRef.current = true;
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
+      const mouseX = pt.x;
+      const mouseY = pt.y;
       const dx = mouseX - resizingDrdNode.startMouseX;
       const dy = mouseY - resizingDrdNode.startMouseY;
       const minW =
@@ -2256,8 +2307,8 @@ export function DmnDrdWorkbench({
     if (!draggingNode) return;
     didDragRef.current = true;
 
-    const rawX = Math.max(20, e.clientX - rect.left - draggingNode.offsetX);
-    const rawY = Math.max(20, e.clientY - rect.top - draggingNode.offsetY);
+    const rawX = Math.max(20, pt.x - draggingNode.offsetX);
+    const rawY = Math.max(20, pt.y - draggingNode.offsetY);
     const snapped = snapDrdCenterToGrid(rawX, rawY, draggingNode.w, draggingNode.h);
     const dx = snapped.x - draggingNode.baseX;
     const dy = snapped.y - draggingNode.baseY;
@@ -2354,140 +2405,6 @@ export function DmnDrdWorkbench({
       ...nextModelBase,
       requirements: nextReqs,
       associations: nextAssocs,
-    });
-  };
-
-  const scaleDrdLayout = (factor: number) => {
-    const scopeMatch = (drdId?: string) => (drdId || defaultDrdId) === activeDrdId;
-    let minX = Infinity;
-    let minY = Infinity;
-    for (const d of drdDecisions) {
-      minX = Math.min(minX, d.x);
-      minY = Math.min(minY, d.y);
-    }
-    for (const i of drdInputData) {
-      minX = Math.min(minX, i.x);
-      minY = Math.min(minY, i.y);
-    }
-    for (const k of drdKnowledgeSources) {
-      minX = Math.min(minX, k.x);
-      minY = Math.min(minY, k.y);
-    }
-    for (const b of drdBkms) {
-      minX = Math.min(minX, b.x);
-      minY = Math.min(minY, b.y);
-    }
-    for (const ds of drdDecisionServices) {
-      minX = Math.min(minX, ds.x);
-      minY = Math.min(minY, ds.y);
-    }
-    for (const a of drdAnnotations) {
-      minX = Math.min(minX, a.x);
-      minY = Math.min(minY, a.y);
-    }
-    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return;
-
-    const originX = Math.max(20, minX);
-    const originY = Math.max(20, minY);
-    const scaleX = (x: number) => Math.round(originX + (x - originX) * factor);
-    const scaleY = (y: number) => Math.round(originY + (y - originY) * factor);
-    const clampDim = (val: number, min: number, max: number) =>
-      Math.max(min, Math.min(max, Math.round(val)));
-
-    const activeReqIds = new Set(drdRequirements.map((r) => r.id));
-    const activeAssocIds = new Set(drdAssociations.map((a) => a.id));
-
-    onChangeDmnModel({
-      ...dmnModel,
-      decisions: dmnModel.decisions.map((d) => {
-        if (!scopeMatch(d.drdId)) return d;
-        const { w, h } = getDrdDimensions('decision', d);
-        return {
-          ...d,
-          x: scaleX(d.x),
-          y: scaleY(d.y),
-          width: clampDim(w * factor, 130, 440),
-          height: clampDim(h * factor, 64, 260),
-        };
-      }),
-      inputData: dmnModel.inputData.map((i) => {
-        if (!scopeMatch(i.drdId)) return i;
-        const { w, h } = getDrdDimensions('inputData', i);
-        return {
-          ...i,
-          x: scaleX(i.x),
-          y: scaleY(i.y),
-          width: clampDim(w * factor, 110, 360),
-          height: clampDim(h * factor, 42, 160),
-        };
-      }),
-      knowledgeSources: dmnModel.knowledgeSources.map((k) => {
-        if (!scopeMatch(k.drdId)) return k;
-        const { w, h } = getDrdDimensions('knowledgeSource', k);
-        return {
-          ...k,
-          x: scaleX(k.x),
-          y: scaleY(k.y),
-          width: clampDim(w * factor, 120, 380),
-          height: clampDim(h * factor, 50, 180),
-        };
-      }),
-      businessKnowledgeModels: (dmnModel.businessKnowledgeModels || []).map((b) => {
-        if (!scopeMatch(b.drdId)) return b;
-        const { w, h } = getDrdDimensions('bkm', b);
-        return {
-          ...b,
-          x: scaleX(b.x),
-          y: scaleY(b.y),
-          width: clampDim(w * factor, 120, 380),
-          height: clampDim(h * factor, 52, 180),
-        };
-      }),
-      decisionServices: (dmnModel.decisionServices || []).map((ds) => {
-        if (!scopeMatch(ds.drdId)) return ds;
-        const { w, h } = getDrdDimensions('decisionService', ds);
-        return {
-          ...ds,
-          x: scaleX(ds.x),
-          y: scaleY(ds.y),
-          width: clampDim(w * factor, 180, 1400),
-          height: clampDim(h * factor, 120, 1000),
-        };
-      }),
-      textAnnotations: (dmnModel.textAnnotations || []).map((a) => {
-        if (!scopeMatch(a.drdId)) return a;
-        const w = a.width || 160;
-        const h = a.height || 50;
-        return {
-          ...a,
-          x: scaleX(a.x),
-          y: scaleY(a.y),
-          width: clampDim(w * factor, 96, 400),
-          height: clampDim(h * factor, 36, 220),
-        };
-      }),
-      requirements: dmnModel.requirements.map((r) =>
-        activeReqIds.has(r.id) && r.waypoints
-          ? {
-              ...r,
-              waypoints: r.waypoints.map((wp) => ({
-                x: scaleX(wp.x),
-                y: scaleY(wp.y),
-              })),
-            }
-          : r
-      ),
-      associations: (dmnModel.associations || []).map((assoc) =>
-        activeAssocIds.has(assoc.id) && assoc.waypoints
-          ? {
-              ...assoc,
-              waypoints: assoc.waypoints.map((wp) => ({
-                x: scaleX(wp.x),
-                y: scaleY(wp.y),
-              })),
-            }
-          : assoc
-      ),
     });
   };
 
@@ -2877,276 +2794,115 @@ export function DmnDrdWorkbench({
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-slate-50">
       {/* Toolbar */}
-      <div className="px-5 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 flex-wrap">
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-            <button
-              type="button"
-              onClick={() => setViewMode('table')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
-                viewMode === 'table'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {isActiveExpression ? (
-                <>
-                  <ExpressionBracesIcon size={13} />
-                  <span>Expression ({'{}'})</span>
-                </>
-              ) : (
-                <>
-                  <DmnTableIcon size={13} />
-                  <span>Decision Table</span>
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('drd')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
-                viewMode === 'drd'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
+      {viewMode === 'drd' ? (
+        <div className="px-4 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-xs font-semibold text-slate-800 truncate">
               <GitBranch className="w-3.5 h-3.5" />
-              <span>DRD Graph ({drdDecisions.length})</span>
-            </button>
+              {drds.find((g) => g.id === activeDrdId)?.name ?? dmnModel.name}
+            </span>
           </div>
 
-          {viewMode === 'table' && activeDecision && (
-            <div className="flex items-center gap-2 flex-wrap">
-              <TaskSelectorDropdown
-                decisions={dmnModel.decisions}
-                activeDecisionId={activeDecision.id}
-                onSelect={onSelectDecision}
-              />
-
-              {!isActiveExpression && (
-                <>
-                  <select
-                    value={activeDecision.hitPolicy}
-                    onChange={(e) =>
-                      updateDecision(activeDecision.id, (d) => ({
-                        ...d,
-                        hitPolicy: e.target.value as DmnHitPolicy,
-                      }))
-                    }
-                    className="px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white text-slate-700"
-                    title="DMN Hit Policy"
-                  >
-                    {HIT_POLICIES.map((hp) => (
-                      <option key={hp} value={hp}>
-                        Hit: {hp}
-                      </option>
-                    ))}
-                  </select>
-
-                  {activeDecision.hitPolicy === 'COLLECT' && (
-                    <select
-                      value={activeDecision.aggregation || 'NONE'}
-                      onChange={(e) =>
-                        updateDecision(activeDecision.id, (d) => ({
-                          ...d,
-                          aggregation: e.target.value as DmnCollectAggregator,
-                        }))
-                      }
-                      className="px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
-                    >
-                      <option value="NONE">List</option>
-                      <option value="SUM">SUM</option>
-                      <option value="COUNT">COUNT</option>
-                      <option value="MIN">MIN</option>
-                      <option value="MAX">MAX</option>
-                    </select>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-
-          {viewMode === 'drd' && (
-            <div className="flex items-center gap-2">
-              <select
-                value={activeDrdId}
-                onChange={(e) =>
-                  onChangeDmnModel({ ...dmnModel, activeDrdId: e.target.value })
-                }
-                aria-label="Select DRD diagram"
-                className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 rounded-md bg-white text-slate-900"
-              >
-                {sortByAlpha(drds, (g) => g.name).map((g) => (
-                  <option key={g.id} value={g.id}>
-                    DRD: {g.name}
-                  </option>
-                ))}
-              </select>
-              {newDrdNaming ? (
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={newDrdNameInput}
-                    onChange={(e) => setNewDrdNameInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleCreateNewDrd();
-                      if (e.key === 'Escape') setNewDrdNaming(false);
-                    }}
-                    placeholder="DRD Name..."
-                    className="px-2 py-1 text-xs border border-slate-200 rounded bg-white w-36"
-                    autoFocus
-                  />
-                  <button
-                    type="button"
-                    onClick={handleCreateNewDrd}
-                    className="px-2 py-1 text-xs font-semibold text-white bg-blue-600 rounded cursor-pointer"
-                  >
-                    Add
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNewDrdNameInput(`DRD Diagram ${drds.length + 1}`);
-                    setNewDrdNaming(true);
-                  }}
-                  className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>New DRD</span>
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-
-        {viewMode === 'table' ? (
-          isActiveExpression ? (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={addInputColumn}
-                className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Input Parameter</span>
-              </button>
-              <button
-                type="button"
-                onClick={addOutputColumn}
-                className="px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Output Parameter</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setFeelGuideOpen(true)}
-                className="px-3 py-1.5 text-xs font-medium text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>FEEL Guide</span>
-              </button>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={addInputColumn}
-                className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Input Column</span>
-              </button>
-              <button
-                type="button"
-                onClick={addOutputColumn}
-                className="px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Output Column</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setFeelGuideOpen(true)}
-                className="px-3 py-1.5 text-xs font-medium text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>FEEL Guide</span>
-              </button>
-              <button
-                type="button"
-                onClick={addRuleRow}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Rule</span>
-              </button>
-            </div>
-          )
-        ) : (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {drdSelectedItems.length > 1 && (
-              <button
-                type="button"
-                onClick={handleDeleteDrdSelectedItems}
-                className="px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete ({drdSelectedItems.length})</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                if (connectingFrom) {
-                  setConnectingFrom(null);
-                } else if (
-                  drdSelected &&
-                  (drdSelected.kind === 'decision' ||
-                    drdSelected.kind === 'inputData' ||
-                    drdSelected.kind === 'knowledgeSource' ||
-                    drdSelected.kind === 'bkm' ||
-                    drdSelected.kind === 'decisionService')
-                ) {
-                  setConnectingFrom({ kind: drdSelected.kind, id: drdSelected.id });
-                }
-              }}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                connectingFrom
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              <Link2 className="w-3.5 h-3.5" />
-              <span>
-                {connectingFrom ? 'Click Target Node...' : 'Connect Dependency'}
-              </span>
-            </button>
+          <div className="flex items-center gap-2">
             <div className="flex items-center border border-slate-200 rounded-md overflow-hidden bg-slate-50">
               <button
                 type="button"
-                onClick={() => scaleDrdLayout(1 / 1.16)}
-                title="Shrink DRD rectangles and spacing proportionally"
-                className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                onClick={() => applyDrdZoom(Math.ceil(drdZoom * 10 - 1.0001) / 10)}
+                disabled={drdZoom <= 0.25}
+                title="Zoom out (Ctrl + mouse wheel down)"
+                aria-label="Zoom out DRD diagram"
+                className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed flex items-center cursor-pointer"
               >
-                <Minimize2 className="w-3.5 h-3.5" />
-                <span>Smaller</span>
+                <Minus className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
-                onClick={() => scaleDrdLayout(1.16)}
-                title="Enlarge DRD rectangles and spacing proportionally without overlaps"
-                className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 border-l border-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                onClick={() => applyDrdZoom(1)}
+                title="Reset zoom to 100%"
+                className="px-2 py-1.5 text-[11px] font-mono font-medium text-slate-700 hover:bg-slate-200 border-l border-slate-200 cursor-pointer tabular-nums min-w-[46px] text-center"
               >
-                <Maximize2 className="w-3.5 h-3.5" />
-                <span>Larger</span>
+                {Math.round(drdZoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => applyDrdZoom(Math.floor(drdZoom * 10 + 1.0001) / 10)}
+                disabled={drdZoom >= 2.5}
+                title="Zoom in (Ctrl + mouse wheel up)"
+                aria-label="Zoom in DRD diagram"
+                className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 border-l border-slate-200 disabled:opacity-40 disabled:cursor-not-allowed flex items-center cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
-        )}
-      </div>
+        </div>
+      ) : (
+        <div className="px-5 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 flex-wrap">
+
+            {activeDecision && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <TaskSelectorDropdown
+                  decisions={dmnModel.decisions}
+                  activeDecisionId={activeDecision.id}
+                  onSelect={onSelectDecision}
+                />
+
+                {!isActiveExpression && (
+                  <>
+                    <select
+                      value={activeDecision.hitPolicy}
+                      onChange={(e) =>
+                        updateDecision(activeDecision.id, (d) => ({
+                          ...d,
+                          hitPolicy: e.target.value as DmnHitPolicy,
+                        }))
+                      }
+                      className="px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white text-slate-700"
+                      title="DMN Hit Policy"
+                    >
+                      {HIT_POLICIES.map((hp) => (
+                        <option key={hp} value={hp}>
+                          Hit: {hp}
+                        </option>
+                      ))}
+                    </select>
+
+                    {activeDecision.hitPolicy === 'COLLECT' && (
+                      <select
+                        value={activeDecision.aggregation || 'NONE'}
+                        onChange={(e) =>
+                          updateDecision(activeDecision.id, (d) => ({
+                            ...d,
+                            aggregation: e.target.value as DmnCollectAggregator,
+                          }))
+                        }
+                        className="px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                      >
+                        <option value="NONE">List</option>
+                        <option value="SUM">SUM</option>
+                        <option value="COUNT">COUNT</option>
+                        <option value="MIN">MIN</option>
+                        <option value="MAX">MAX</option>
+                      </select>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFeelGuideOpen(true)}
+                className="px-3 py-1.5 text-xs font-medium text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>FEEL Guide</span>
+              </button>
+            </div>
+        </div>
+      )}
 
       {/* Main Area */}
       {viewMode === 'table' && activeDecision ? (
@@ -4710,6 +4466,9 @@ export function DmnDrdWorkbench({
             <div
               ref={drdScrollRef}
               className="flex-1 relative canvas-dot-grid overflow-auto"
+              style={{
+                backgroundSize: `${Math.max(6, 20 * drdZoom)}px ${Math.max(6, 20 * drdZoom)}px`,
+              }}
               onScroll={(e) => {
                 const el = e.currentTarget;
                 setCanvasViewport({
@@ -4743,20 +4502,20 @@ export function DmnDrdWorkbench({
               )}
               <div
                 className="relative"
-                style={{ width: drdCanvasWidth, height: drdCanvasHeight }}
+                style={{ width: drdCanvasWidth * drdZoom, height: drdCanvasHeight * drdZoom }}
               >
                 <svg
                   ref={svgRef}
-                  width={drdCanvasWidth}
-                  height={drdCanvasHeight}
+                  width={drdCanvasWidth * drdZoom}
+                  height={drdCanvasHeight * drdZoom}
+                  viewBox={`0 0 ${drdCanvasWidth} ${drdCanvasHeight}`}
                   className="block"
                   onMouseDown={(e) => {
                     didDragRef.current = false;
-                    if (e.target === e.currentTarget && svgRef.current && e.button === 0) {
-                      const rect = svgRef.current.getBoundingClientRect();
-                      const x = e.clientX - rect.left;
-                      const y = e.clientY - rect.top;
-                      setMarquee({ startX: x, startY: y, curX: x, curY: y });
+                    if (e.target === e.currentTarget && e.button === 0) {
+                      const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                      if (!pt) return;
+                      setMarquee({ startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y });
                     }
                   }}
                   onMouseMove={handleSvgMouseMove}
@@ -5028,15 +4787,15 @@ export function DmnDrdWorkbench({
                         }}
                         onMouseDown={(e) => {
                           if (e.button !== 0 || connectingFrom) return;
-                          const rect = svgRef.current?.getBoundingClientRect();
-                          if (!rect) return;
+                          const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                          if (!pt) return;
                           const groupStart = buildDrdGroupStartMap('decisionService', ds.id, ds.x, ds.y);
                           const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes(groupStart);
                           setDraggingNode({
                             kind: 'decisionService',
                             id: ds.id,
-                            offsetX: e.clientX - rect.left - ds.x,
-                            offsetY: e.clientY - rect.top - ds.y,
+                            offsetX: pt.x - ds.x,
+                            offsetY: pt.y - ds.y,
                             baseX: ds.x,
                             baseY: ds.y,
                             w,
@@ -5112,8 +4871,8 @@ export function DmnDrdWorkbench({
                               onClick={(e) => e.stopPropagation()}
                               onMouseDown={(e) => {
                                 e.stopPropagation();
-                                const rect = svgRef.current?.getBoundingClientRect();
-                                if (!rect) return;
+                                const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes({
                                   [`decisionService:${ds.id}`]: { x: ds.x, y: ds.y },
                                 });
@@ -5121,8 +4880,8 @@ export function DmnDrdWorkbench({
                                   kind: 'decisionService',
                                   id: ds.id,
                                   handle: rh.handle,
-                                  startMouseX: e.clientX - rect.left,
-                                  startMouseY: e.clientY - rect.top,
+                                  startMouseX: pt.x,
+                                  startMouseY: pt.y,
                                   origX: ds.x,
                                   origY: ds.y,
                                   origW: w,
@@ -5165,16 +4924,16 @@ export function DmnDrdWorkbench({
                       end: 'source' | 'target'
                     ) => {
                       e.stopPropagation();
-                      if (!svgRef.current) return;
-                      const rect = svgRef.current.getBoundingClientRect();
+                      const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                      if (!pt) return;
                       didDragRef.current = false;
                       setDraggingEdgeEnd({
                         kind: 'requirement',
                         id: edge.id,
                         end,
                         anchorPt: end === 'source' ? { ...pts.p2 } : { ...pts.p1 },
-                        curX: e.clientX - rect.left,
-                        curY: e.clientY - rect.top,
+                        curX: pt.x,
+                        curY: pt.y,
                       });
                     };
 
@@ -5234,15 +4993,16 @@ export function DmnDrdWorkbench({
                               onMouseDown={(e) => {
                                 if (e.button !== 0 || connectingFrom) return;
                                 e.stopPropagation();
-                                if (!svgRef.current || !srcResolved || !tgtResolved) return;
-                                const rect = svgRef.current.getBoundingClientRect();
+                                if (!srcResolved || !tgtResolved) return;
+                                const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 didDragRef.current = false;
                                 setPendingDrdLineJoint({
                                   kind: 'requirement',
                                   id: edge.id,
                                   segIndex: segIdx,
-                                  startX: e.clientX - rect.left,
-                                  startY: e.clientY - rect.top,
+                                  startX: pt.x,
+                                  startY: pt.y,
                                   basePts: fullPts.map((p) => ({ ...p })),
                                   srcShape: srcResolved.shape,
                                   tgtShape: tgtResolved.shape,
@@ -5348,16 +5108,16 @@ export function DmnDrdWorkbench({
                       end: 'source' | 'target'
                     ) => {
                       e.stopPropagation();
-                      if (!svgRef.current) return;
-                      const rect = svgRef.current.getBoundingClientRect();
+                      const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                      if (!pt) return;
                       didDragRef.current = false;
                       setDraggingEdgeEnd({
                         kind: 'association',
                         id: assoc.id,
                         end,
                         anchorPt: end === 'source' ? { ...pLast } : { ...pFirst },
-                        curX: e.clientX - rect.left,
-                        curY: e.clientY - rect.top,
+                        curX: pt.x,
+                        curY: pt.y,
                       });
                     };
                     return (
@@ -5392,15 +5152,16 @@ export function DmnDrdWorkbench({
                               onMouseDown={(e) => {
                                 if (e.button !== 0 || connectingFrom) return;
                                 e.stopPropagation();
-                                if (!svgRef.current || !srcResolved || !tgtResolved) return;
-                                const rect = svgRef.current.getBoundingClientRect();
+                                if (!srcResolved || !tgtResolved) return;
+                                const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 didDragRef.current = false;
                                 setPendingDrdLineJoint({
                                   kind: 'association',
                                   id: assoc.id,
                                   segIndex: segIdx,
-                                  startX: e.clientX - rect.left,
-                                  startY: e.clientY - rect.top,
+                                  startX: pt.x,
+                                  startY: pt.y,
                                   basePts: pts.map((p) => ({ ...p })),
                                   srcShape: srcResolved.shape,
                                   tgtShape: tgtResolved.shape,
@@ -5548,15 +5309,15 @@ export function DmnDrdWorkbench({
                         }}
                         onMouseDown={(e) => {
                           if (e.button !== 0 || connectingFrom) return;
-                          const rect = svgRef.current?.getBoundingClientRect();
-                          if (!rect) return;
+                          const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                          if (!pt) return;
                           const groupStart = buildDrdGroupStartMap('decision', dec.id, dec.x, dec.y);
                           const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes(groupStart);
                           setDraggingNode({
                             kind: 'decision',
                             id: dec.id,
-                            offsetX: e.clientX - rect.left - dec.x,
-                            offsetY: e.clientY - rect.top - dec.y,
+                            offsetX: pt.x - dec.x,
+                            offsetY: pt.y - dec.y,
                             baseX: dec.x,
                             baseY: dec.y,
                             w,
@@ -5639,8 +5400,8 @@ export function DmnDrdWorkbench({
                               onClick={(e) => e.stopPropagation()}
                               onMouseDown={(e) => {
                                 e.stopPropagation();
-                                const rect = svgRef.current?.getBoundingClientRect();
-                                if (!rect) return;
+                                const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes({
                                   [`decision:${dec.id}`]: { x: dec.x, y: dec.y },
                                 });
@@ -5648,8 +5409,8 @@ export function DmnDrdWorkbench({
                                   kind: 'decision',
                                   id: dec.id,
                                   handle: rh.handle,
-                                  startMouseX: e.clientX - rect.left,
-                                  startMouseY: e.clientY - rect.top,
+                                  startMouseX: pt.x,
+                                  startMouseY: pt.y,
                                   origX: dec.x,
                                   origY: dec.y,
                                   origW: w,
@@ -5707,15 +5468,15 @@ export function DmnDrdWorkbench({
                         }}
                         onMouseDown={(e) => {
                           if (e.button !== 0 || connectingFrom) return;
-                          const rect = svgRef.current?.getBoundingClientRect();
-                          if (!rect) return;
+                          const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                          if (!pt) return;
                           const groupStart = buildDrdGroupStartMap('inputData', inp.id, inp.x, inp.y);
                           const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes(groupStart);
                           setDraggingNode({
                             kind: 'inputData',
                             id: inp.id,
-                            offsetX: e.clientX - rect.left - inp.x,
-                            offsetY: e.clientY - rect.top - inp.y,
+                            offsetX: pt.x - inp.x,
+                            offsetY: pt.y - inp.y,
                             baseX: inp.x,
                             baseY: inp.y,
                             w,
@@ -5798,8 +5559,8 @@ export function DmnDrdWorkbench({
                               onClick={(e) => e.stopPropagation()}
                               onMouseDown={(e) => {
                                 e.stopPropagation();
-                                const rect = svgRef.current?.getBoundingClientRect();
-                                if (!rect) return;
+                                const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes({
                                   [`inputData:${inp.id}`]: { x: inp.x, y: inp.y },
                                 });
@@ -5807,8 +5568,8 @@ export function DmnDrdWorkbench({
                                   kind: 'inputData',
                                   id: inp.id,
                                   handle: rh.handle,
-                                  startMouseX: e.clientX - rect.left,
-                                  startMouseY: e.clientY - rect.top,
+                                  startMouseX: pt.x,
+                                  startMouseY: pt.y,
                                   origX: inp.x,
                                   origY: inp.y,
                                   origW: w,
@@ -5861,15 +5622,15 @@ export function DmnDrdWorkbench({
                         }}
                         onMouseDown={(e) => {
                           if (e.button !== 0 || connectingFrom) return;
-                          const rect = svgRef.current?.getBoundingClientRect();
-                          if (!rect) return;
+                          const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                          if (!pt) return;
                           const groupStart = buildDrdGroupStartMap('knowledgeSource', ks.id, ks.x, ks.y);
                           const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes(groupStart);
                           setDraggingNode({
                             kind: 'knowledgeSource',
                             id: ks.id,
-                            offsetX: e.clientX - rect.left - ks.x,
-                            offsetY: e.clientY - rect.top - ks.y,
+                            offsetX: pt.x - ks.x,
+                            offsetY: pt.y - ks.y,
                             baseX: ks.x,
                             baseY: ks.y,
                             w,
@@ -5948,8 +5709,8 @@ export function DmnDrdWorkbench({
                               onClick={(e) => e.stopPropagation()}
                               onMouseDown={(e) => {
                                 e.stopPropagation();
-                                const rect = svgRef.current?.getBoundingClientRect();
-                                if (!rect) return;
+                                const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes({
                                   [`knowledgeSource:${ks.id}`]: { x: ks.x, y: ks.y },
                                 });
@@ -5957,8 +5718,8 @@ export function DmnDrdWorkbench({
                                   kind: 'knowledgeSource',
                                   id: ks.id,
                                   handle: rh.handle,
-                                  startMouseX: e.clientX - rect.left,
-                                  startMouseY: e.clientY - rect.top,
+                                  startMouseX: pt.x,
+                                  startMouseY: pt.y,
                                   origX: ks.x,
                                   origY: ks.y,
                                   origW: w,
@@ -6007,15 +5768,15 @@ export function DmnDrdWorkbench({
                         }}
                         onMouseDown={(e) => {
                           if (e.button !== 0 || connectingFrom) return;
-                          const rect = svgRef.current?.getBoundingClientRect();
-                          if (!rect) return;
+                          const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                          if (!pt) return;
                           const groupStart = buildDrdGroupStartMap('bkm', bkm.id, bkm.x, bkm.y);
                           const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes(groupStart);
                           setDraggingNode({
                             kind: 'bkm',
                             id: bkm.id,
-                            offsetX: e.clientX - rect.left - bkm.x,
-                            offsetY: e.clientY - rect.top - bkm.y,
+                            offsetX: pt.x - bkm.x,
+                            offsetY: pt.y - bkm.y,
                             baseX: bkm.x,
                             baseY: bkm.y,
                             w,
@@ -6086,8 +5847,8 @@ export function DmnDrdWorkbench({
                               onClick={(e) => e.stopPropagation()}
                               onMouseDown={(e) => {
                                 e.stopPropagation();
-                                const rect = svgRef.current?.getBoundingClientRect();
-                                if (!rect) return;
+                                const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes({
                                   [`bkm:${bkm.id}`]: { x: bkm.x, y: bkm.y },
                                 });
@@ -6095,8 +5856,8 @@ export function DmnDrdWorkbench({
                                   kind: 'bkm',
                                   id: bkm.id,
                                   handle: rh.handle,
-                                  startMouseX: e.clientX - rect.left,
-                                  startMouseY: e.clientY - rect.top,
+                                  startMouseX: pt.x,
+                                  startMouseY: pt.y,
                                   origX: bkm.x,
                                   origY: bkm.y,
                                   origW: w,
@@ -6158,15 +5919,15 @@ export function DmnDrdWorkbench({
                         }}
                         onMouseDown={(e) => {
                           if (e.button !== 0 || connectingFrom) return;
-                          const rect = svgRef.current?.getBoundingClientRect();
-                          if (!rect) return;
+                          const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                          if (!pt) return;
                           const groupStart = buildDrdGroupStartMap('annotation', ann.id, ann.x, ann.y);
                           const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes(groupStart);
                           setDraggingNode({
                             kind: 'annotation',
                             id: ann.id,
-                            offsetX: e.clientX - rect.left - ann.x,
-                            offsetY: e.clientY - rect.top - ann.y,
+                            offsetX: pt.x - ann.x,
+                            offsetY: pt.y - ann.y,
                             baseX: ann.x,
                             baseY: ann.y,
                             w,
@@ -6251,8 +6012,8 @@ export function DmnDrdWorkbench({
                               onClick={(e) => e.stopPropagation()}
                               onMouseDown={(e) => {
                                 e.stopPropagation();
-                                const rect = svgRef.current?.getBoundingClientRect();
-                                if (!rect) return;
+                                const pt = toDrdCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 const { reqStartRoutes, assocStartRoutes } = snapshotDrdRoutes({
                                   [`annotation:${ann.id}`]: { x: ann.x, y: ann.y },
                                 });
@@ -6260,8 +6021,8 @@ export function DmnDrdWorkbench({
                                   kind: 'annotation',
                                   id: ann.id,
                                   handle: rh.handle,
-                                  startMouseX: e.clientX - rect.left,
-                                  startMouseY: e.clientY - rect.top,
+                                  startMouseX: pt.x,
+                                  startMouseY: pt.y,
                                   origX: ann.x,
                                   origY: ann.y,
                                   origW: w,
@@ -6355,7 +6116,12 @@ export function DmnDrdWorkbench({
                     if (!targetItem) return null;
                     const dim = getDrdDimensions(drdSelected.kind, targetItem);
                     const { left: menuLeft, top: menuTop } = clampPopupToViewport(
-                      { x: targetItem.x, y: targetItem.y, w: dim.w, h: dim.h },
+                      {
+                        x: targetItem.x * drdZoom,
+                        y: targetItem.y * drdZoom,
+                        w: dim.w * drdZoom,
+                        h: dim.h * drdZoom,
+                      },
                       { w: 132, h: 38 },
                       canvasViewport
                     );
@@ -6514,7 +6280,12 @@ export function DmnDrdWorkbench({
                   (() => {
                     const dim = getDrdDimensions('bkm', selectedBkm);
                     const { left, top } = clampPopupToViewport(
-                      { x: selectedBkm.x, y: selectedBkm.y, w: dim.w, h: dim.h },
+                      {
+                        x: selectedBkm.x * drdZoom,
+                        y: selectedBkm.y * drdZoom,
+                        w: dim.w * drdZoom,
+                        h: dim.h * drdZoom,
+                      },
                       { w: 132, h: 38 },
                       canvasViewport
                     );
@@ -6610,10 +6381,10 @@ export function DmnDrdWorkbench({
                     const dim = getDrdDimensions('decisionService', selectedDecisionService);
                     const { left, top } = clampPopupToViewport(
                       {
-                        x: selectedDecisionService.x,
-                        y: selectedDecisionService.y,
-                        w: dim.w,
-                        h: dim.h,
+                        x: selectedDecisionService.x * drdZoom,
+                        y: selectedDecisionService.y * drdZoom,
+                        w: dim.w * drdZoom,
+                        h: dim.h * drdZoom,
                       },
                       { w: 132, h: 38 },
                       canvasViewport
@@ -6704,10 +6475,10 @@ export function DmnDrdWorkbench({
                   (() => {
                     const { left, top } = clampPopupToViewport(
                       {
-                        x: selectedAnnotation.x,
-                        y: selectedAnnotation.y,
-                        w: selectedAnnotation.width || 160,
-                        h: selectedAnnotation.height || 50,
+                        x: selectedAnnotation.x * drdZoom,
+                        y: selectedAnnotation.y * drdZoom,
+                        w: (selectedAnnotation.width || 160) * drdZoom,
+                        h: (selectedAnnotation.height || 50) * drdZoom,
                       },
                       { w: 74, h: 38 },
                       canvasViewport
@@ -6771,14 +6542,15 @@ export function DmnDrdWorkbench({
                       pts.waypoints && pts.waypoints.length >= 2
                         ? pts.waypoints
                         : [pts.p1, pts.p2];
+                    const scaledPts = fullPts.map((p) => ({ x: p.x * drdZoom, y: p.y * drdZoom }));
                     const gripBoxes = fullPts.slice(1, -1).map((p) => ({
-                      x: p.x - 10,
-                      y: p.y - 10,
-                      w: 20,
-                      h: 20,
+                      x: (p.x - 10) * drdZoom,
+                      y: (p.y - 10) * drdZoom,
+                      w: 20 * drdZoom,
+                      h: 20 * drdZoom,
                     }));
                     const { left, top } = placeConnectionPopupMenu(
-                      fullPts,
+                      scaledPts,
                       { w: 40, h: 36 },
                       canvasViewport,
                       { gripBoxes }
@@ -6820,14 +6592,15 @@ export function DmnDrdWorkbench({
                   (() => {
                     const pts = computeDrdAssocPts(selectedAssociation);
                     if (!pts || pts.length < 2) return null;
+                    const scaledPts = pts.map((p) => ({ x: p.x * drdZoom, y: p.y * drdZoom }));
                     const gripBoxes = pts.slice(1, -1).map((p) => ({
-                      x: p.x - 10,
-                      y: p.y - 10,
-                      w: 20,
-                      h: 20,
+                      x: (p.x - 10) * drdZoom,
+                      y: (p.y - 10) * drdZoom,
+                      w: 20 * drdZoom,
+                      h: 20 * drdZoom,
                     }));
                     const { left, top } = placeConnectionPopupMenu(
-                      pts,
+                      scaledPts,
                       { w: 40, h: 36 },
                       canvasViewport,
                       { gripBoxes }
@@ -6865,6 +6638,7 @@ export function DmnDrdWorkbench({
               containerRef={drdScrollRef}
               contentWidth={drdCanvasWidth}
               contentHeight={drdCanvasHeight}
+              zoom={drdZoom}
               items={drdMinimapItems}
               edges={drdMinimapEdges}
               title="DRD Map"

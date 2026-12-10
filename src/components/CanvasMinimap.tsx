@@ -31,6 +31,7 @@ interface CanvasMinimapProps {
   items: MinimapItem[];
   edges?: MinimapEdge[];
   title?: string;
+  zoom?: number;
 }
 
 const MINIMAP_W = 216;
@@ -43,6 +44,7 @@ export function CanvasMinimap({
   items,
   edges = [],
   title = 'Minimap',
+  zoom = 1,
 }: CanvasMinimapProps) {
   const miniSvgRef = useRef<SVGSVGElement>(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -76,11 +78,11 @@ export function CanvasMinimap({
       el.removeEventListener('scroll', sync);
       ro.disconnect();
     };
-  }, [containerRef, contentWidth, contentHeight]);
+  }, [containerRef, contentWidth, contentHeight, zoom]);
 
   const isOverflowing =
-    contentWidth > viewport.clientWidth + 4 ||
-    contentHeight > viewport.clientHeight + 4;
+    contentWidth * zoom > viewport.clientWidth + 4 ||
+    contentHeight * zoom > viewport.clientHeight + 4;
 
   const scale = Math.min(
     MINIMAP_W / Math.max(contentWidth, 1),
@@ -101,8 +103,8 @@ export function CanvasMinimap({
     const targetCanvasX = localX / scale;
     const targetCanvasY = localY / scale;
     el.scrollTo({
-      left: Math.max(0, targetCanvasX - el.clientWidth / 2),
-      top: Math.max(0, targetCanvasY - el.clientHeight / 2),
+      left: Math.max(0, targetCanvasX * zoom - el.clientWidth / 2),
+      top: Math.max(0, targetCanvasY * zoom - el.clientHeight / 2),
     });
   };
 
@@ -139,10 +141,10 @@ export function CanvasMinimap({
     );
   }
 
-  const vpX = offsetX + viewport.scrollLeft * scale;
-  const vpY = offsetY + viewport.scrollTop * scale;
-  const vpW = Math.max(12, Math.min(drawnW, viewport.clientWidth * scale));
-  const vpH = Math.max(10, Math.min(drawnH, viewport.clientHeight * scale));
+  const vpX = offsetX + (viewport.scrollLeft / zoom) * scale;
+  const vpY = offsetY + (viewport.scrollTop / zoom) * scale;
+  const vpW = Math.max(12, Math.min(drawnW, (viewport.clientWidth / zoom) * scale));
+  const vpH = Math.max(10, Math.min(drawnH, (viewport.clientHeight / zoom) * scale));
 
   const scrollToOriginOrContent = () => {
     const el = containerRef.current;
@@ -154,8 +156,8 @@ export function CanvasMinimap({
     const minX = Math.min(...items.map((it) => it.x));
     const minY = Math.min(...items.map((it) => it.y));
     el.scrollTo({
-      left: Math.max(0, minX - 40),
-      top: Math.max(0, minY - 40),
+      left: Math.max(0, (minX - 40) * zoom),
+      top: Math.max(0, (minY - 40) * zoom),
       behavior: 'smooth',
     });
   };

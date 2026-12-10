@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -8,10 +8,8 @@ import {
   ChevronRight,
   FolderOpen,
   LayoutGrid,
-  Link2,
-  Maximize2,
   MessageSquarePlus,
-  Minimize2,
+  Minus,
   Plus,
   Sparkles,
   Trash2,
@@ -844,6 +842,10 @@ export function BpmnWorkbench({
   const [dropHintLabel, setDropHintLabel] = useState<string | null>(null);
   const [openEventDropdown, setOpenEventDropdown] = useState<'type' | 'def' | null>(null);
   const [canvasViewport, setCanvasViewport] = useState<CanvasViewportBox | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const zoomRef = useRef(1);
+  zoomRef.current = zoom;
+  const pendingZoomScrollRef = useRef<{ left: number; top: number } | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     selectedElementId ? [selectedElementId] : []
   );
@@ -960,6 +962,71 @@ export function BpmnWorkbench({
     ro.observe(el);
     return () => ro.disconnect();
   }, [process.id, activeSubProcessId]);
+
+  const applyZoom = (nextZoomRaw: number, clientX?: number, clientY?: number) => {
+    const container = scrollContainerRef.current;
+    const clamped = Math.max(0.25, Math.min(2.5, Math.round(nextZoomRaw * 100) / 100));
+    const current = zoomRef.current;
+    if (Math.abs(clamped - current) < 0.001) return;
+    if (container) {
+      const cRect = container.getBoundingClientRect();
+      const anchorX =
+        clientX !== undefined ? clientX - cRect.left : container.clientWidth / 2;
+      const anchorY =
+        clientY !== undefined ? clientY - cRect.top : container.clientHeight / 2;
+      const modelX = (container.scrollLeft + anchorX) / current;
+      const modelY = (container.scrollTop + anchorY) / current;
+      pendingZoomScrollRef.current = {
+        left: Math.max(0, modelX * clamped - anchorX),
+        top: Math.max(0, modelY * clamped - anchorY),
+      };
+    }
+    zoomRef.current = clamped;
+    setZoom(clamped);
+  };
+
+  useLayoutEffect(() => {
+    const pending = pendingZoomScrollRef.current;
+    const container = scrollContainerRef.current;
+    if (!container || !pending) return;
+    pendingZoomScrollRef.current = null;
+    container.scrollLeft = pending.left;
+    container.scrollTop = pending.top;
+    setCanvasViewport({
+      scrollLeft: container.scrollLeft,
+      scrollTop: container.scrollTop,
+      clientWidth: container.clientWidth,
+      clientHeight: container.clientHeight,
+    });
+  }, [zoom]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      if (e.deltaY === 0) return;
+      const factor =
+        Math.abs(e.deltaY) >= 50
+          ? e.deltaY < 0
+            ? 1.12
+            : 1 / 1.12
+          : Math.exp(-e.deltaY * 0.004);
+      applyZoom(zoomRef.current * factor, e.clientX, e.clientY);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [process.id, activeSubProcessId]);
+
+  const toCanvasCoords = (clientX: number, clientY: number) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    return {
+      x: (clientX - rect.left) / zoom,
+      y: (clientY - rect.top) / zoom,
+    };
+  };
 
   const applyElementClickSelection = (
     id: string,
@@ -1154,8 +1221,8 @@ export function BpmnWorkbench({
     const minX = Math.min(...scopeNodes.map((n) => n.x));
     const minY = Math.min(...scopeNodes.map((n) => n.y));
     container.scrollTo({
-      left: Math.max(0, minX - 80),
-      top: Math.max(0, minY - 60),
+      left: Math.max(0, (minX - 80) * zoomRef.current),
+      top: Math.max(0, (minY - 60) * zoomRef.current),
     });
   }, [activeSubProcessNode?.id, process.id]);
 
@@ -1397,11 +1464,11 @@ export function BpmnWorkbench({
     const container = scrollContainerRef.current;
     const rawCenterX =
       container && container.clientWidth > 0
-        ? container.scrollLeft + container.clientWidth / 2
+        ? (container.scrollLeft + container.clientWidth / 2) / zoom
         : 420;
     const rawCenterY =
       container && container.clientHeight > 0
-        ? container.scrollTop + container.clientHeight / 2
+        ? (container.scrollTop + container.clientHeight / 2) / zoom
         : 240;
 
     let { x, y } = snapCenterToGrid(rawCenterX - boxW / 2, rawCenterY - boxH / 2, boxW, boxH);
@@ -1504,12 +1571,12 @@ export function BpmnWorkbench({
     const rawCenterX = dropCenter
       ? dropCenter.x
       : container && container.clientWidth > 0
-      ? container.scrollLeft + container.clientWidth / 2
+      ? (container.scrollLeft + container.clientWidth / 2) / zoom
       : 420;
     const rawCenterY = dropCenter
       ? dropCenter.y
       : container && container.clientHeight > 0
-      ? container.scrollTop + container.clientHeight / 2
+      ? (container.scrollTop + container.clientHeight / 2) / zoom
       : 240;
     let { x, y } = snapCenterToGrid(rawCenterX - width / 2, rawCenterY - height / 2, width, height, BPMN_GRID, 40);
     let guard = 0;
@@ -1631,11 +1698,11 @@ export function BpmnWorkbench({
     clearModelerDrag();
     if (!payload) return;
 
-    const rect = svgRef.current?.getBoundingClientRect();
-    const dropPos = rect
+    const pt = toCanvasCoords(e.clientX, e.clientY);
+    const dropPos = pt
       ? {
-          x: Math.max(40, Math.round(e.clientX - rect.left)),
-          y: Math.max(40, Math.round(e.clientY - rect.top)),
+          x: Math.max(40, Math.round(pt.x)),
+          y: Math.max(40, Math.round(pt.y)),
         }
       : undefined;
 
@@ -2405,12 +2472,12 @@ export function BpmnWorkbench({
   };
 
   const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (!svgRef.current) return;
+    const pt = toCanvasCoords(e.clientX, e.clientY);
+    if (!pt) return;
 
     if (marquee) {
-      const rect = svgRef.current.getBoundingClientRect();
-      const curX = e.clientX - rect.left;
-      const curY = e.clientY - rect.top;
+      const curX = pt.x;
+      const curY = pt.y;
       if (Math.abs(curX - marquee.startX) > 4 || Math.abs(curY - marquee.startY) > 4) {
         didDragRef.current = true;
       }
@@ -2420,19 +2487,13 @@ export function BpmnWorkbench({
 
     if (draggingEdgeEnd) {
       didDragRef.current = true;
-      const rect = svgRef.current.getBoundingClientRect();
-      const curX = e.clientX - rect.left;
-      const curY = e.clientY - rect.top;
-      setDraggingEdgeEnd({ ...draggingEdgeEnd, curX, curY });
+      setDraggingEdgeEnd({ ...draggingEdgeEnd, curX: pt.x, curY: pt.y });
       return;
     }
 
     if (draggingEdgeLabel) {
       didDragRef.current = true;
-      const rect = svgRef.current.getBoundingClientRect();
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
-      const nextT = projectPointToPolylineT(draggingEdgeLabel.pts, { x: mouseX, y: mouseY });
+      const nextT = projectPointToPolylineT(draggingEdgeLabel.pts, pt);
       onChangeProcess({
         ...process,
         edges: process.edges.map((ed) =>
@@ -2444,9 +2505,8 @@ export function BpmnWorkbench({
 
     if (resizingBox) {
       didDragRef.current = true;
-      const rect = svgRef.current.getBoundingClientRect();
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
+      const mouseX = pt.x;
+      const mouseY = pt.y;
       const dx = mouseX - resizingBox.startMouseX;
       const dy = mouseY - resizingBox.startMouseY;
 
@@ -2637,12 +2697,11 @@ export function BpmnWorkbench({
 
     if (draggingPool) {
       didDragRef.current = true;
-      const rect = svgRef.current.getBoundingClientRect();
       const movedPool = (process.pools || []).find((p) => p.id === draggingPool.poolId);
       if (!movedPool) return;
       const snapped = snapCenterToGrid(
-        e.clientX - rect.left - draggingPool.offsetX,
-        e.clientY - rect.top - draggingPool.offsetY,
+        pt.x - draggingPool.offsetX,
+        pt.y - draggingPool.offsetY,
         movedPool.width,
         movedPool.height
       );
@@ -2693,9 +2752,8 @@ export function BpmnWorkbench({
     }
 
     if (draggingEdgeSegment) {
-      const rect = svgRef.current.getBoundingClientRect();
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
+      const mx = pt.x;
+      const my = pt.y;
       if (
         !draggingEdgeSegment.moved &&
         Math.hypot(mx - draggingEdgeSegment.startX, my - draggingEdgeSegment.startY) < 2
@@ -2726,9 +2784,8 @@ export function BpmnWorkbench({
     }
 
     if (pendingEdgeLineJoint) {
-      const rect = svgRef.current.getBoundingClientRect();
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
+      const mx = pt.x;
+      const my = pt.y;
       if (Math.hypot(mx - pendingEdgeLineJoint.startX, my - pendingEdgeLineJoint.startY) >= 3) {
         didDragRef.current = true;
         const inserted = pendingEdgeLineJoint.basePts.map((p) => ({ ...p }));
@@ -2767,9 +2824,8 @@ export function BpmnWorkbench({
 
     if (draggingEdgeJoint) {
       didDragRef.current = true;
-      const rect = svgRef.current.getBoundingClientRect();
-      const mx = Math.max(12, Math.round(e.clientX - rect.left));
-      const my = Math.max(12, Math.round(e.clientY - rect.top));
+      const mx = Math.max(12, Math.round(pt.x));
+      const my = Math.max(12, Math.round(pt.y));
       const nextPts = movePolylineJoint(
         draggingEdgeJoint.basePts,
         draggingEdgeJoint.jointIndex,
@@ -2790,10 +2846,9 @@ export function BpmnWorkbench({
 
     if (draggingAnnotation) {
       didDragRef.current = true;
-      const rect = svgRef.current.getBoundingClientRect();
       const snapped = snapCenterToGrid(
-        e.clientX - rect.left - draggingAnnotation.offsetX,
-        e.clientY - rect.top - draggingAnnotation.offsetY,
+        pt.x - draggingAnnotation.offsetX,
+        pt.y - draggingAnnotation.offsetY,
         draggingAnnotation.w,
         draggingAnnotation.h,
         BPMN_GRID,
@@ -2873,9 +2928,8 @@ export function BpmnWorkbench({
 
     if (!dragging) return;
     didDragRef.current = true;
-    const rect = svgRef.current.getBoundingClientRect();
-    const rawX = e.clientX - rect.left - dragging.offsetX;
-    const rawY = e.clientY - rect.top - dragging.offsetY;
+    const rawX = pt.x - dragging.offsetX;
+    const rawY = pt.y - dragging.offsetY;
     const snapped = snapCenterToGrid(rawX, rawY, dragging.w, dragging.h);
     const dx = snapped.x - dragging.baseX;
     const dy = snapped.y - dragging.baseY;
@@ -3107,230 +3161,6 @@ export function BpmnWorkbench({
     }
   };
 
-  const scaleBpmnLayout = (factor: number) => {
-    const scopeNodeIds = new Set(visibleNodes.map((n) => n.id));
-    const scopePoolIds = new Set(visiblePools.map((p) => p.id));
-    const scopeAnnIds = new Set(visibleTextAnnotations.map((a) => a.id));
-    const scopeEdgeIds = new Set(visibleEdges.map((e) => e.id));
-    const scopeAssocIds = new Set(visibleAssociations.map((a) => a.id));
-
-    let minX = Infinity;
-    let minY = Infinity;
-    for (const p of visiblePools) {
-      minX = Math.min(minX, p.x);
-      minY = Math.min(minY, p.y);
-    }
-    for (const n of visibleNodes) {
-      minX = Math.min(minX, n.x);
-      minY = Math.min(minY, n.y);
-    }
-    for (const ann of visibleTextAnnotations) {
-      minX = Math.min(minX, ann.x);
-      minY = Math.min(minY, ann.y);
-    }
-    for (const e of visibleEdges) {
-      for (const wp of e.waypoints || []) {
-        minX = Math.min(minX, wp.x);
-        minY = Math.min(minY, wp.y);
-      }
-    }
-    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return;
-
-    const originX = Math.max(20, minX);
-    const originY = Math.max(20, minY);
-    const scaleX = (x: number) => Math.round(originX + (x - originX) * factor);
-    const scaleY = (y: number) => Math.round(originY + (y - originY) * factor);
-    const clampDim = (val: number, min: number, max: number) =>
-      Math.max(min, Math.min(max, Math.round(val)));
-
-    interface Geom {
-      x: number;
-      y: number;
-      w: number;
-      h: number;
-      cx: number;
-      cy: number;
-    }
-    const oldGeom = new Map<string, Geom>();
-    const newGeom = new Map<string, Geom>();
-
-    for (const n of visibleNodes) {
-      const box = getNodeBox(n);
-      oldGeom.set(n.id, {
-        x: n.x,
-        y: n.y,
-        w: box.w,
-        h: box.h,
-        cx: n.x + box.w / 2,
-        cy: n.y + box.h / 2,
-      });
-    }
-
-    // First pass: scale non-boundary nodes in the active scope
-    const interimNodes = process.nodes.map((n) => {
-      if (!scopeNodeIds.has(n.id)) return n;
-      if (n.type === 'boundaryEvent' && n.attachedToNodeId) return n;
-      const og = oldGeom.get(n.id)!;
-      const isFixedSymbol =
-        isEventType(n.type) || isGatewayType(n.type) || isArtifactType(n.type);
-      if (isFixedSymbol) {
-        const newCx = originX + (og.cx - originX) * factor;
-        const newCy = originY + (og.cy - originY) * factor;
-        const nx = Math.round(newCx - og.w / 2);
-        const ny = Math.round(newCy - og.h / 2);
-        newGeom.set(n.id, {
-          x: nx,
-          y: ny,
-          w: og.w,
-          h: og.h,
-          cx: nx + og.w / 2,
-          cy: ny + og.h / 2,
-        });
-        return { ...n, x: nx, y: ny };
-      }
-
-      const isExpandedSubProcess =
-        n.type === 'subProcess' && n.isExpanded !== false && og.h > 100;
-      const nw = clampDim(
-        og.w * factor,
-        isExpandedSubProcess ? 110 : 96,
-        isExpandedSubProcess ? 1600 : 440
-      );
-      const nh = clampDim(
-        og.h * factor,
-        isExpandedSubProcess ? 76 : 64,
-        isExpandedSubProcess ? 1200 : 280
-      );
-      const nx = scaleX(og.x);
-      const ny = scaleY(og.y);
-      newGeom.set(n.id, {
-        x: nx,
-        y: ny,
-        w: nw,
-        h: nh,
-        cx: nx + nw / 2,
-        cy: ny + nh / 2,
-      });
-      return { ...n, x: nx, y: ny, width: nw, height: nh };
-    });
-
-    // Second pass: re-anchor boundary events onto their scaled host perimeter
-    const nextNodes = interimNodes.map((n) => {
-      if (!scopeNodeIds.has(n.id)) return n;
-      if (n.type !== 'boundaryEvent' || !n.attachedToNodeId) return n;
-      const og = oldGeom.get(n.id)!;
-      const hostOld = oldGeom.get(n.attachedToNodeId);
-      const hostNew = newGeom.get(n.attachedToNodeId);
-      if (!hostOld || !hostNew) {
-        const newCx = originX + (og.cx - originX) * factor;
-        const newCy = originY + (og.cy - originY) * factor;
-        const nx = Math.round(newCx - og.w / 2);
-        const ny = Math.round(newCy - og.h / 2);
-        newGeom.set(n.id, { x: nx, y: ny, w: og.w, h: og.h, cx: nx + og.w / 2, cy: ny + og.h / 2 });
-        return { ...n, x: nx, y: ny };
-      }
-      const u = hostOld.w > 0 ? (og.cx - hostOld.x) / hostOld.w : 0.5;
-      const v = hostOld.h > 0 ? (og.cy - hostOld.y) / hostOld.h : 1;
-      const newCx = hostNew.x + u * hostNew.w;
-      const newCy = hostNew.y + v * hostNew.h;
-      const nx = Math.round(newCx - og.w / 2);
-      const ny = Math.round(newCy - og.h / 2);
-      newGeom.set(n.id, {
-        x: nx,
-        y: ny,
-        w: og.w,
-        h: og.h,
-        cx: nx + og.w / 2,
-        cy: ny + og.h / 2,
-      });
-      return { ...n, x: nx, y: ny };
-    });
-
-    const adjustWaypointForNode = (
-      ptOld: DiagramPoint,
-      nodeId: string
-    ): DiagramPoint => {
-      const og = oldGeom.get(nodeId);
-      const ng = newGeom.get(nodeId);
-      if (!og || !ng) {
-        return { x: scaleX(ptOld.x), y: scaleY(ptOld.y) };
-      }
-      const dx = ptOld.x - og.cx;
-      const dy = ptOld.y - og.cy;
-      if (Math.abs(dx) <= og.w / 2 + 10 && Math.abs(dy) <= og.h / 2 + 10) {
-        return {
-          x: Math.round(ng.cx + dx * (og.w > 0 ? ng.w / og.w : 1)),
-          y: Math.round(ng.cy + dy * (og.h > 0 ? ng.h / og.h : 1)),
-        };
-      }
-      return { x: scaleX(ptOld.x), y: scaleY(ptOld.y) };
-    };
-
-    const nextPools = (process.pools || []).map((pool) =>
-      scopePoolIds.has(pool.id)
-        ? {
-            ...pool,
-            x: scaleX(pool.x),
-            y: scaleY(pool.y),
-            width: Math.max(220, Math.round(pool.width * factor)),
-            height: Math.max(110, Math.round(pool.height * factor)),
-            lanes: pool.lanes.map((lane) => ({
-              ...lane,
-              x: scaleX(lane.x),
-              y: scaleY(lane.y),
-              width: Math.max(180, Math.round(lane.width * factor)),
-              height: Math.max(70, Math.round(lane.height * factor)),
-            })),
-          }
-        : pool
-    );
-
-    const nextTextAnnotations = (process.textAnnotations || []).map((ann) =>
-      scopeAnnIds.has(ann.id)
-        ? {
-            ...ann,
-            x: scaleX(ann.x),
-            y: scaleY(ann.y),
-            width: clampDim(ann.width * factor, 90, 420),
-            height: clampDim(ann.height * factor, 34, 240),
-          }
-        : ann
-    );
-
-    const nextEdges = process.edges.map((edge) => {
-      if (!scopeEdgeIds.has(edge.id) || !edge.waypoints || edge.waypoints.length < 2) return edge;
-      const pts = edge.waypoints.map((wp, idx) => {
-        if (idx === 0) return adjustWaypointForNode(wp, edge.sourceId);
-        if (idx === edge.waypoints!.length - 1) {
-          return adjustWaypointForNode(wp, edge.targetId);
-        }
-        return { x: scaleX(wp.x), y: scaleY(wp.y) };
-      });
-      return { ...edge, waypoints: pts };
-    });
-
-    const nextAssociations = (process.associations || []).map((assoc) => {
-      if (!scopeAssocIds.has(assoc.id) || !assoc.waypoints || assoc.waypoints.length < 2) return assoc;
-      const pts = assoc.waypoints.map((wp, idx) => {
-        if (idx === 0) return adjustWaypointForNode(wp, assoc.sourceId);
-        if (idx === assoc.waypoints!.length - 1) {
-          return adjustWaypointForNode(wp, assoc.targetId);
-        }
-        return { x: scaleX(wp.x), y: scaleY(wp.y) };
-      });
-      return { ...assoc, waypoints: pts };
-    });
-
-    onChangeProcess({
-      ...process,
-      pools: nextPools,
-      nodes: nextNodes,
-      textAnnotations: nextTextAnnotations,
-      edges: nextEdges,
-      associations: nextAssociations,
-    });
-  };
-
   const handleReorganiseLayout = () => {
     const nextProc = reorganiseBpmnProcessLayout(
       process,
@@ -3470,9 +3300,6 @@ export function BpmnWorkbench({
           <span className="text-xs font-semibold text-slate-800 truncate">
             {activeSubProcessNode ? activeSubProcessNode.name : process.name}
           </span>
-          <span className="text-[11px] text-slate-400">
-            · Use the left panel to add BPMN objects
-          </span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -3488,54 +3315,33 @@ export function BpmnWorkbench({
           <div className="flex items-center border border-slate-200 rounded-md overflow-hidden bg-slate-50">
             <button
               type="button"
-              onClick={() => scaleBpmnLayout(1 / 1.16)}
-              title="Shrink BPMN rectangles and spacing proportionally"
-              className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              onClick={() => applyZoom(Math.ceil(zoom * 10 - 1.0001) / 10)}
+              disabled={zoom <= 0.25}
+              title="Zoom out (Ctrl + mouse wheel down)"
+              aria-label="Zoom out BPMN diagram"
+              className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed flex items-center cursor-pointer"
             >
-              <Minimize2 className="w-3.5 h-3.5" />
-              <span>Smaller</span>
+              <Minus className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              onClick={() => scaleBpmnLayout(1.16)}
-              title="Enlarge BPMN rectangles and spacing proportionally without overlaps"
-              className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 border-l border-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              onClick={() => applyZoom(1)}
+              title="Reset zoom to 100%"
+              className="px-2 py-1.5 text-[11px] font-mono font-medium text-slate-700 hover:bg-slate-200 border-l border-slate-200 cursor-pointer tabular-nums min-w-[46px] text-center"
             >
-              <Maximize2 className="w-3.5 h-3.5" />
-              <span>Larger</span>
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => applyZoom(Math.floor(zoom * 10 + 1.0001) / 10)}
+              disabled={zoom >= 2.5}
+              title="Zoom in (Ctrl + mouse wheel up)"
+              aria-label="Zoom in BPMN diagram"
+              className="px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 border-l border-slate-200 disabled:opacity-40 disabled:cursor-not-allowed flex items-center cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setIsConnectMode((prev) => !prev);
-              setConnectSourceId(null);
-            }}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-              isConnectMode
-                ? 'bg-blue-600 text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            <Link2 className="w-3.5 h-3.5" />
-            <span>
-              {isConnectMode
-                ? connectSourceId
-                  ? 'Click Target Node...'
-                  : 'Click Source Node...'
-                : 'Connect Flow'}
-            </span>
-          </button>
-          {selectedElementId && (
-            <button
-              type="button"
-              onClick={deleteSelected}
-              className="px-2.5 py-1.5 text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 rounded-md flex items-center gap-1 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Delete</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -3601,6 +3407,7 @@ export function BpmnWorkbench({
           <div
             ref={scrollContainerRef}
             className="flex-1 relative canvas-dot-grid overflow-auto"
+            style={{ backgroundSize: `${Math.max(6, 20 * zoom)}px ${Math.max(6, 20 * zoom)}px` }}
             onScroll={(e) => {
               const el = e.currentTarget;
               setCanvasViewport({
@@ -3647,11 +3454,15 @@ export function BpmnWorkbench({
                 </div>
               </div>
             )}
-            <div className="relative" style={{ width: canvasWidth, height: canvasHeight }}>
+            <div
+              className="relative"
+              style={{ width: canvasWidth * zoom, height: canvasHeight * zoom }}
+            >
               <svg
                 ref={svgRef}
-                width={canvasWidth}
-                height={canvasHeight}
+                width={canvasWidth * zoom}
+                height={canvasHeight * zoom}
+                viewBox={`0 0 ${canvasWidth} ${canvasHeight}`}
                 className={`block ${
                   draggingEdgeSegment
                     ? draggingEdgeSegment.orientation === 'horizontal'
@@ -3664,10 +3475,9 @@ export function BpmnWorkbench({
                 onMouseDown={(e) => {
                   didDragRef.current = false;
                   if (e.target === svgRef.current && !isConnectMode) {
-                    const rect = svgRef.current.getBoundingClientRect();
-                    const sx = e.clientX - rect.left;
-                    const sy = e.clientY - rect.top;
-                    setMarquee({ startX: sx, startY: sy, curX: sx, curY: sy });
+                    const pt = toCanvasCoords(e.clientX, e.clientY);
+                    if (!pt) return;
+                    setMarquee({ startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y });
                   }
                 }}
                 onMouseMove={handleSvgMouseMove}
@@ -3757,13 +3567,13 @@ export function BpmnWorkbench({
                   const poolColor = getObjectColorPreset(pool.backgroundColor);
                   const startPoolDrag = (e: React.MouseEvent) => {
                     if (isConnectMode) return;
-                    const rect = svgRef.current?.getBoundingClientRect();
-                    if (!rect) return;
+                    const pt = toCanvasCoords(e.clientX, e.clientY);
+                    if (!pt) return;
                     const { assocStartRoutes } = snapshotBpmnRoutes(new Set([pool.id]));
                     setDraggingPool({
                       poolId: pool.id,
-                      offsetX: e.clientX - rect.left - pool.x,
-                      offsetY: e.clientY - rect.top - pool.y,
+                      offsetX: pt.x - pool.x,
+                      offsetY: pt.y - pool.y,
                       assocStartRoutes,
                     });
                   };
@@ -3990,14 +3800,14 @@ export function BpmnWorkbench({
                             onClick={(e) => e.stopPropagation()}
                             onMouseDown={(e) => {
                               e.stopPropagation();
-                              const rect = svgRef.current?.getBoundingClientRect();
-                              if (!rect) return;
+                              const pt = toCanvasCoords(e.clientX, e.clientY);
+                              if (!pt) return;
                               setResizingBox({
                                 targetKind: 'pool',
                                 id: pool.id,
                                 handle: rh.handle,
-                                startMouseX: e.clientX - rect.left,
-                                startMouseY: e.clientY - rect.top,
+                                startMouseX: pt.x,
+                                startMouseY: pt.y,
                                 origX: pool.x,
                                 origY: pool.y,
                                 origW: pool.width,
@@ -4099,8 +3909,8 @@ export function BpmnWorkbench({
                         }}
                         onMouseDown={(e) => {
                           if (isConnectMode) return;
-                          const rect = svgRef.current?.getBoundingClientRect();
-                          if (!rect) return;
+                          const pt = toCanvasCoords(e.clientX, e.clientY);
+                          if (!pt) return;
                           const groupIds = new Set<string>(
                             selectedIds.includes(node.id) && selectedIds.length > 1
                               ? selectedIds
@@ -4138,8 +3948,8 @@ export function BpmnWorkbench({
                           const { edgeStartRoutes, assocStartRoutes } = snapshotBpmnRoutes(touchedIds);
                           setDragging({
                             nodeId: node.id,
-                            offsetX: e.clientX - rect.left - node.x,
-                            offsetY: e.clientY - rect.top - node.y,
+                            offsetX: pt.x - node.x,
+                            offsetY: pt.y - node.y,
                             baseX: node.x,
                             baseY: node.y,
                             w: box.w,
@@ -4225,8 +4035,8 @@ export function BpmnWorkbench({
                               onClick={(e) => e.stopPropagation()}
                               onMouseDown={(e) => {
                                 e.stopPropagation();
-                                const rect = svgRef.current?.getBoundingClientRect();
-                                if (!rect) return;
+                                const pt = toCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 const { edgeStartRoutes, assocStartRoutes } = snapshotBpmnRoutes(
                                   new Set([node.id])
                                 );
@@ -4234,8 +4044,8 @@ export function BpmnWorkbench({
                                   targetKind: 'node',
                                   id: node.id,
                                   handle: rh.handle,
-                                  startMouseX: e.clientX - rect.left,
-                                  startMouseY: e.clientY - rect.top,
+                                  startMouseX: pt.x,
+                                  startMouseY: pt.y,
                                   origX: node.x,
                                   origY: node.y,
                                   origW: box.w,
@@ -4276,16 +4086,16 @@ export function BpmnWorkbench({
                     end: 'source' | 'target'
                   ) => {
                     e.stopPropagation();
-                    if (!svgRef.current) return;
-                    const rect = svgRef.current.getBoundingClientRect();
+                    const pt = toCanvasCoords(e.clientX, e.clientY);
+                    if (!pt) return;
                     didDragRef.current = false;
                     setDraggingEdgeEnd({
                       kind: 'association',
                       id: assoc.id,
                       end,
                       anchorPt: end === 'source' ? { ...lastPt } : { ...firstPt },
-                      curX: e.clientX - rect.left,
-                      curY: e.clientY - rect.top,
+                      curX: pt.x,
+                      curY: pt.y,
                     });
                   };
 
@@ -4328,15 +4138,15 @@ export function BpmnWorkbench({
                             onMouseDown={(e) => {
                               if (e.button !== 0 || isConnectMode) return;
                               e.stopPropagation();
-                              if (!svgRef.current || !srcInfo || !tgtInfo) return;
-                              const rect = svgRef.current.getBoundingClientRect();
+                              const pt = toCanvasCoords(e.clientX, e.clientY);
+                              if (!pt || !srcInfo || !tgtInfo) return;
                               didDragRef.current = false;
                               setPendingEdgeLineJoint({
                                 kind: 'association',
                                 id: assoc.id,
                                 segIndex: segIdx,
-                                startX: e.clientX - rect.left,
-                                startY: e.clientY - rect.top,
+                                startX: pt.x,
+                                startY: pt.y,
                                 basePts: pts.map((p) => ({ ...p })),
                                 srcShape: srcInfo.shape,
                                 tgtShape: tgtInfo.shape,
@@ -4496,8 +4306,8 @@ export function BpmnWorkbench({
                         }}
                         onMouseDown={(e) => {
                           if (isConnectMode) return;
-                          const rect = svgRef.current?.getBoundingClientRect();
-                          if (!rect) return;
+                          const pt = toCanvasCoords(e.clientX, e.clientY);
+                          if (!pt) return;
                           const groupIds = new Set<string>(
                             selectedIds.includes(node.id) && selectedIds.length > 1
                               ? selectedIds
@@ -4535,8 +4345,8 @@ export function BpmnWorkbench({
                           const { edgeStartRoutes, assocStartRoutes } = snapshotBpmnRoutes(touchedIds);
                           setDragging({
                             nodeId: node.id,
-                            offsetX: e.clientX - rect.left - node.x,
-                            offsetY: e.clientY - rect.top - node.y,
+                            offsetX: pt.x - node.x,
+                            offsetY: pt.y - node.y,
                             baseX: node.x,
                             baseY: node.y,
                             w: box.w,
@@ -5177,8 +4987,8 @@ export function BpmnWorkbench({
                               onClick={(e) => e.stopPropagation()}
                               onMouseDown={(e) => {
                                 e.stopPropagation();
-                                const rect = svgRef.current?.getBoundingClientRect();
-                                if (!rect) return;
+                                const pt = toCanvasCoords(e.clientX, e.clientY);
+                                if (!pt) return;
                                 const { edgeStartRoutes, assocStartRoutes } = snapshotBpmnRoutes(
                                   new Set([node.id])
                                 );
@@ -5186,8 +4996,8 @@ export function BpmnWorkbench({
                                   targetKind: 'node',
                                   id: node.id,
                                   handle: rh.handle,
-                                  startMouseX: e.clientX - rect.left,
-                                  startMouseY: e.clientY - rect.top,
+                                  startMouseX: pt.x,
+                                  startMouseY: pt.y,
                                   origX: node.x,
                                   origY: node.y,
                                   origW: box.w,
@@ -5274,16 +5084,16 @@ export function BpmnWorkbench({
                     end: 'source' | 'target'
                   ) => {
                     e.stopPropagation();
-                    if (!svgRef.current) return;
-                    const rect = svgRef.current.getBoundingClientRect();
+                    const pt = toCanvasCoords(e.clientX, e.clientY);
+                    if (!pt) return;
                     didDragRef.current = false;
                     setDraggingEdgeEnd({
                       kind: 'edge',
                       id: edge.id,
                       end,
                       anchorPt: end === 'source' ? { ...endPt } : { ...startPt },
-                      curX: e.clientX - rect.left,
-                      curY: e.clientY - rect.top,
+                      curX: pt.x,
+                      curY: pt.y,
                     });
                   };
 
@@ -5294,15 +5104,15 @@ export function BpmnWorkbench({
                   ) => {
                     if (e.button !== 0 || isConnectMode) return;
                     e.stopPropagation();
-                    if (!svgRef.current) return;
-                    const rect = svgRef.current.getBoundingClientRect();
+                    const pt = toCanvasCoords(e.clientX, e.clientY);
+                    if (!pt) return;
                     didDragRef.current = false;
                     setDraggingEdgeSegment({
                       edgeId: edge.id,
                       segIndex,
                       orientation,
-                      startX: e.clientX - rect.left,
-                      startY: e.clientY - rect.top,
+                      startX: pt.x,
+                      startY: pt.y,
                       moved: false,
                       basePts: pts.map((p) => ({ ...p })),
                       srcRect,
@@ -5512,8 +5322,8 @@ export function BpmnWorkbench({
                       transform={`translate(${ann.x}, ${ann.y})`}
                       onMouseDown={(e) => {
                         if (isConnectMode) return;
-                        const rect = svgRef.current?.getBoundingClientRect();
-                        if (!rect) return;
+                        const pt = toCanvasCoords(e.clientX, e.clientY);
+                        if (!pt) return;
                         const groupIds = new Set<string>(
                           selectedIds.includes(ann.id) && selectedIds.length > 1
                             ? selectedIds
@@ -5535,8 +5345,8 @@ export function BpmnWorkbench({
                         setDraggingAnnotation({
                           kind: 'textAnnotation',
                           id: ann.id,
-                          offsetX: e.clientX - rect.left - ann.x,
-                          offsetY: e.clientY - rect.top - ann.y,
+                          offsetX: pt.x - ann.x,
+                          offsetY: pt.y - ann.y,
                           w: ann.width,
                           h: ann.height,
                           baseX: ann.x,
@@ -5612,15 +5422,15 @@ export function BpmnWorkbench({
                             onClick={(e) => e.stopPropagation()}
                             onMouseDown={(e) => {
                               e.stopPropagation();
-                              const rect = svgRef.current?.getBoundingClientRect();
-                              if (!rect) return;
+                              const pt = toCanvasCoords(e.clientX, e.clientY);
+                              if (!pt) return;
                               const { assocStartRoutes } = snapshotBpmnRoutes(new Set([ann.id]));
                               setResizingBox({
                                 targetKind: 'textAnnotation',
                                 id: ann.id,
                                 handle: rh.handle,
-                                startMouseX: e.clientX - rect.left,
-                                startMouseY: e.clientY - rect.top,
+                                startMouseX: pt.x,
+                                startMouseY: pt.y,
                                 origX: ann.x,
                                 origY: ann.y,
                                 origW: ann.width,
@@ -5706,7 +5516,12 @@ export function BpmnWorkbench({
                 (() => {
                   const box = getNodeBox(selectedNode);
                   const { left: menuLeft, top: menuTop } = clampPopupToViewport(
-                    { x: selectedNode.x, y: selectedNode.y, w: box.w, h: box.h },
+                    {
+                      x: selectedNode.x * zoom,
+                      y: selectedNode.y * zoom,
+                      w: box.w * zoom,
+                      h: box.h * zoom,
+                    },
                     { w: 158, h: 38 },
                     canvasViewport
                   );
@@ -5878,11 +5693,26 @@ export function BpmnWorkbench({
                         h: labelLayout.boxH,
                       }
                     : null;
+                  const scaledPts = pts.map((p) => ({ x: p.x * zoom, y: p.y * zoom }));
+                  const scaledGripBoxes = gripBoxes.map((b) => ({
+                    x: b.x * zoom,
+                    y: b.y * zoom,
+                    w: b.w * zoom,
+                    h: b.h * zoom,
+                  }));
+                  const scaledLabelBox = labelBox
+                    ? {
+                        x: labelBox.x * zoom,
+                        y: labelBox.y * zoom,
+                        w: labelBox.w * zoom,
+                        h: labelBox.h * zoom,
+                      }
+                    : null;
                   const { left: menuX, top: menuY } = placeConnectionPopupMenu(
-                    pts,
+                    scaledPts,
                     { w: 40, h: 36 },
                     canvasViewport,
-                    { labelBox, gripBoxes }
+                    { labelBox: scaledLabelBox, gripBoxes: scaledGripBoxes }
                   );
                   return (
                     <div
@@ -5918,13 +5748,13 @@ export function BpmnWorkbench({
                   const pts = computeAssociationPoints(selectedAssociation);
                   if (!pts || pts.length < 2) return null;
                   const gripBoxes = pts.slice(1, -1).map((p) => ({
-                    x: p.x - 10,
-                    y: p.y - 10,
+                    x: p.x * zoom - 10,
+                    y: p.y * zoom - 10,
                     w: 20,
                     h: 20,
                   }));
                   const { left: menuX, top: menuY } = placeConnectionPopupMenu(
-                    pts,
+                    pts.map((p) => ({ x: p.x * zoom, y: p.y * zoom })),
                     { w: 40, h: 36 },
                     canvasViewport,
                     { gripBoxes }
@@ -5962,10 +5792,10 @@ export function BpmnWorkbench({
                 (() => {
                   const { left, top } = clampPopupToViewport(
                     {
-                      x: selectedPool.x,
-                      y: selectedPool.y,
-                      w: selectedPool.width,
-                      h: selectedPool.height,
+                      x: selectedPool.x * zoom,
+                      y: selectedPool.y * zoom,
+                      w: selectedPool.width * zoom,
+                      h: selectedPool.height * zoom,
                     },
                     { w: 146, h: 38 },
                     canvasViewport
@@ -6022,10 +5852,10 @@ export function BpmnWorkbench({
                 (() => {
                   const { left, top } = clampPopupToViewport(
                     {
-                      x: selectedLaneInfo.lane.x,
-                      y: selectedLaneInfo.lane.y,
-                      w: selectedLaneInfo.lane.width,
-                      h: selectedLaneInfo.lane.height,
+                      x: selectedLaneInfo.lane.x * zoom,
+                      y: selectedLaneInfo.lane.y * zoom,
+                      w: selectedLaneInfo.lane.width * zoom,
+                      h: selectedLaneInfo.lane.height * zoom,
                     },
                     { w: 74, h: 38 },
                     canvasViewport
@@ -6078,10 +5908,10 @@ export function BpmnWorkbench({
                     isConnectMode && connectSourceId === selectedTextAnnotation.id;
                   const { left, top } = clampPopupToViewport(
                     {
-                      x: selectedTextAnnotation.x,
-                      y: selectedTextAnnotation.y,
-                      w: selectedTextAnnotation.width,
-                      h: selectedTextAnnotation.height,
+                      x: selectedTextAnnotation.x * zoom,
+                      y: selectedTextAnnotation.y * zoom,
+                      w: selectedTextAnnotation.width * zoom,
+                      h: selectedTextAnnotation.height * zoom,
                     },
                     { w: 108, h: 38 },
                     canvasViewport
@@ -6148,6 +5978,7 @@ export function BpmnWorkbench({
             items={minimapItems}
             edges={minimapEdges}
             title="BPMN Map"
+            zoom={zoom}
           />
         </div>
 
@@ -8483,65 +8314,6 @@ export function BpmnWorkbench({
                   </div>
                 </div>
               )}
-
-              {/* Layout Geometry & Appearance */}
-              <div className="pt-3 border-t border-slate-200 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-slate-700">
-                    Position &amp; Size
-                  </span>
-                  <ObjectColorPickerButton
-                    value={selectedNode.backgroundColor}
-                    onChange={(color) =>
-                      updateNode(selectedNode.id, (n) => ({
-                        ...n,
-                        backgroundColor: color,
-                      }))
-                    }
-                    title="Change object color"
-                  />
-                </div>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {(['x', 'y', 'width', 'height'] as const).map((coordKey) => {
-                    const box = getNodeBox(selectedNode);
-                    const val =
-                      coordKey === 'x'
-                        ? selectedNode.x
-                        : coordKey === 'y'
-                        ? selectedNode.y
-                        : coordKey === 'width'
-                        ? box.w
-                        : box.h;
-                    return (
-                      <div key={coordKey}>
-                        <label className="block text-[10px] font-medium text-slate-500 uppercase mb-0.5">
-                          {coordKey === 'width' ? 'W' : coordKey === 'height' ? 'H' : coordKey}
-                        </label>
-                        <input
-                          type="number"
-                          value={Math.round(val)}
-                          disabled={
-                            (coordKey === 'width' || coordKey === 'height') &&
-                            !isResizableNodeType(selectedNode.type)
-                          }
-                          onChange={(e) => {
-                            const num = Number(e.target.value);
-                            if (!Number.isFinite(num)) return;
-                            updateNode(selectedNode.id, (n) => ({
-                              ...n,
-                              [coordKey]:
-                                coordKey === 'width' || coordKey === 'height'
-                                  ? Math.max(40, Math.round(num))
-                                  : Math.max(20, Math.round(num)),
-                            }));
-                          }}
-                          className="w-full px-1.5 py-1 text-[11px] font-mono border border-slate-200 rounded disabled:bg-slate-50 disabled:text-slate-400"
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
             </div>
             );
           })()}

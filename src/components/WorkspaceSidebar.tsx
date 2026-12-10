@@ -1,22 +1,17 @@
 import { useMemo, useState } from 'react';
 import {
-  AlertCircle,
-  AlertTriangle,
   BookOpen,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Circle,
   CornerDownRight,
   Database,
   Diamond,
-  FileCode2,
   FileInput,
   FileText,
   Folder,
   FolderOpen,
   GitBranch,
-  GripVertical,
   Layers,
   Plus,
   Rows2,
@@ -36,7 +31,6 @@ import {
   BpmnNodeType,
   DmnDecisionKind,
   DmnDecisionTable,
-  ValidationDiagnostic,
   WorkspaceMode,
   WorkspaceProject,
 } from '../types/model';
@@ -59,7 +53,6 @@ interface WorkspaceSidebarProps {
   activeMode: WorkspaceMode;
   schemaSubTab: 'variables' | 'databases';
   activeSubProcessId: string | null;
-  diagnostics: ValidationDiagnostic[];
   onSelectMode: (mode: WorkspaceMode) => void;
   onSelectSchemaTab: (tab: 'variables' | 'databases') => void;
   onSelectDecision: (decisionId: string) => void;
@@ -73,7 +66,6 @@ interface WorkspaceSidebarProps {
   onDeleteProcess?: (processId: string) => void;
   onAddBpmnObject: (kind: 'node' | 'pool' | 'textAnnotation', nodeType?: BpmnNodeType) => void;
   onAddDrdObject: (kind: DrdAddCommand['kind']) => void;
-  onOpenDiagnosticsDrawer: () => void;
 }
 
 const BPMN_ADD_BUTTONS: {
@@ -100,7 +92,6 @@ export function WorkspaceSidebar({
   activeMode,
   schemaSubTab,
   activeSubProcessId,
-  diagnostics,
   onSelectMode,
   onSelectSchemaTab,
   onSelectDecision,
@@ -114,7 +105,6 @@ export function WorkspaceSidebar({
   onDeleteProcess,
   onAddBpmnObject,
   onAddDrdObject,
-  onOpenDiagnosticsDrawer,
 }: WorkspaceSidebarProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedDrds, setExpandedDrds] = useState<Record<string, boolean>>({});
@@ -127,9 +117,6 @@ export function WorkspaceSidebar({
     maxWidth: 480,
     side: 'left',
   });
-
-  const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
-  const warningCount = diagnostics.filter((d) => d.severity === 'warning').length;
 
   const q = searchQuery.trim().toLowerCase();
   const isSearching = q.length > 0;
@@ -364,16 +351,16 @@ export function WorkspaceSidebar({
         </div>
 
         {/* Live Search / Filter Bar */}
-        <div className="px-2.5 py-2 border-b border-slate-100 bg-white">
+        <div className="px-2.5 py-2.5 border-b border-blue-200/80 bg-blue-50/60">
           <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-3.5 h-3.5 text-blue-600 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search flows, DRDs, tables..."
               aria-label="Search flows, DRDs, and decision tables"
-              className="w-full pl-7 pr-7 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-400"
+              className="w-full pl-8 pr-7 py-1.5 text-xs font-medium bg-white border border-blue-300 rounded-md text-slate-900 placeholder:text-slate-500 shadow-xs transition-colors hover:border-blue-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
             />
             {isSearching && (
               <button
@@ -431,8 +418,8 @@ export function WorkspaceSidebar({
       <div className="flex-1 min-h-0 flex flex-col divide-y divide-slate-200">
         {/* DMN Tables & FEEL Expressions Grouped by Collapsible DRD */}
         <div className="flex-1 min-h-0 flex flex-col">
-          <div className="px-3.5 py-2 flex items-center justify-between gap-1 shrink-0 bg-white border-b border-slate-100">
-            <p className="text-[11px] font-semibold text-slate-500 truncate">
+          <div className="px-3.5 py-2 flex items-center justify-between gap-1 shrink-0 bg-slate-100 border-b border-slate-200">
+            <p className="text-[11px] font-semibold text-slate-600 truncate">
               DMN &amp; DRDs ({project.dmnModel.decisions.length})
             </p>
             <div className="flex items-center gap-1 shrink-0">
@@ -443,7 +430,7 @@ export function WorkspaceSidebar({
                   for (const g of drds) next[g.id] = true;
                   setExpandedDrds(next);
                 }}
-                className="px-1.5 py-0.5 text-[10px] font-medium text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded cursor-pointer"
+                className="px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-200/70 rounded cursor-pointer"
                 title="Open all DRD groups"
               >
                 Open all
@@ -451,7 +438,7 @@ export function WorkspaceSidebar({
               <button
                 type="button"
                 onClick={() => setExpandedDrds({})}
-                className="px-1.5 py-0.5 text-[10px] font-medium text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded cursor-pointer"
+                className="px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-200/70 rounded cursor-pointer"
                 title="Close all DRD groups"
               >
                 Close all
@@ -459,7 +446,7 @@ export function WorkspaceSidebar({
               <button
                 type="button"
                 onClick={() => onAddDrd?.()}
-                className="p-1 text-slate-500 hover:text-blue-600 rounded cursor-pointer"
+                className="p-1 text-slate-600 hover:text-blue-600 hover:bg-slate-200/70 rounded cursor-pointer"
                 title="Add DRD"
                 aria-label="Add DRD"
               >
@@ -639,28 +626,20 @@ export function WorkspaceSidebar({
               })
             )}
           </div>
-
-          <div className="px-3.5 py-1.5 text-[11px] text-slate-500 flex items-center gap-2 shrink-0 border-t border-slate-100 bg-slate-50/40">
-            <GitBranch className="w-3 h-3 text-slate-400 shrink-0" />
-            <span className="truncate">
-              {project.dmnModel.inputData.length} Input Data ·{' '}
-              {project.dmnModel.knowledgeSources.length} Knowledge
-            </span>
-          </div>
         </div>
 
         {/* BPMN Processes Section (Collapsible, Searchable, Draggable for Call Activity) */}
         <div className={`${processesCollapsed ? 'shrink-0' : 'flex-1 min-h-0'} flex flex-col`}>
-          <div className="px-3.5 py-2 flex items-center justify-between shrink-0 bg-white border-b border-slate-100">
+          <div className="px-3.5 py-2 flex items-center justify-between shrink-0 bg-slate-100 border-b border-slate-200">
             <button
               type="button"
               onClick={() => setProcessesCollapsed((p) => !p)}
-              className="flex items-center gap-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+              className="flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
             >
               {processesCollapsed ? (
-                <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
               ) : (
-                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
               )}
               <span>
                 BPMN Processes ({isSearching ? `${filteredProcesses.length}/${project.processes.length}` : project.processes.length})
@@ -669,7 +648,7 @@ export function WorkspaceSidebar({
             <button
               type="button"
               onClick={onAddProcess}
-              className="p-1 text-slate-500 hover:text-blue-600 rounded cursor-pointer"
+              className="p-1 text-slate-600 hover:text-blue-600 hover:bg-slate-200/70 rounded cursor-pointer"
               title="Add BPMN Process"
               aria-label="Add BPMN Process"
             >
@@ -825,38 +804,6 @@ export function WorkspaceSidebar({
           )}
         </div>
       </div>
-
-      {/* Validation Status Summary Footer */}
-      <button
-        type="button"
-        onClick={onOpenDiagnosticsDrawer}
-        className="shrink-0 p-3.5 border-t border-slate-200 bg-slate-50 hover:bg-slate-100 text-left transition-colors cursor-pointer"
-      >
-        <div className="flex items-center justify-between text-xs">
-          <span className="font-medium text-slate-800 flex items-center gap-1.5">
-            {errorCount > 0 ? (
-              <AlertCircle className="w-3.5 h-3.5 text-red-600" />
-            ) : warningCount > 0 ? (
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-            ) : (
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-            )}
-            <span>Consistency &amp; Types</span>
-          </span>
-          <FileCode2 className="w-3.5 h-3.5 text-slate-400" />
-        </div>
-        <div className="mt-1.5 flex items-center gap-3 text-[11px] tabular-nums">
-          <span className={errorCount > 0 ? 'text-red-600 font-medium' : 'text-slate-500'}>
-            {errorCount} {errorCount === 1 ? 'error' : 'errors'}
-          </span>
-          <span aria-hidden="true" className="text-slate-300">
-            ·
-          </span>
-          <span className={warningCount > 0 ? 'text-amber-600 font-medium' : 'text-slate-500'}>
-            {warningCount} {warningCount === 1 ? 'warning' : 'warnings'}
-          </span>
-        </div>
-      </button>
     </aside>
     <PanelResizeHandle
       onMouseDown={startResize}
