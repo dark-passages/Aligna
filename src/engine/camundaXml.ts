@@ -1782,10 +1782,19 @@ export function importCamundaFiles(
       (v) => v.path
     )
   );
+  const dbExposedLower = new Map<string, string>();
+  for (const p of dbExposedPaths) {
+    if (!dbExposedLower.has(p.toLowerCase())) dbExposedLower.set(p.toLowerCase(), p);
+  }
   const schemaJsonPaths = new Set(
     flattenSchemaVariables(schema, databaseSources).map((v) => v.path)
   );
+  const schemaJsonLower = new Map<string, string>();
+  for (const p of schemaJsonPaths) {
+    if (!schemaJsonLower.has(p.toLowerCase())) schemaJsonLower.set(p.toLowerCase(), p);
+  }
   const existingSchemaPaths = new Set(schemaJsonPaths);
+  const existingSchemaLower = new Map<string, string>(schemaJsonLower);
   const pendingVarRenames = new Map<string, string>();
 
   const isGenericPlaceholderSegment = (seg: string): boolean =>
@@ -1821,7 +1830,10 @@ export function importCamundaFiles(
     const parts = prefix.split('.').filter(Boolean);
     let cur = schema.fields;
     for (const p of parts) {
-      const match = cur.find((f) => f.name === p);
+      const pLower = p.toLowerCase();
+      const match =
+        cur.find((f) => f.name === p) ||
+        cur.find((f) => f.name.trim().toLowerCase() === pLower);
       if (!match) return [];
       cur = match.children || [];
     }
@@ -1836,8 +1848,17 @@ export function importCamundaFiles(
     const fallbackFriendly = resolveImportedFriendlyName(clean, explicitLabel);
     if (!clean) return { path: '', friendly: fallbackFriendly };
 
-    if (schemaJsonPaths.has(clean) || dbExposedPaths.has(clean)) {
-      return { path: clean, friendly: fallbackFriendly };
+    const canonicalDb = dbExposedPaths.has(clean)
+      ? clean
+      : dbExposedLower.get(clean.toLowerCase());
+    if (canonicalDb) {
+      return { path: canonicalDb, friendly: fallbackFriendly };
+    }
+    const canonicalSchema = schemaJsonPaths.has(clean)
+      ? clean
+      : schemaJsonLower.get(clean.toLowerCase());
+    if (canonicalSchema) {
+      return { path: canonicalSchema, friendly: fallbackFriendly };
     }
     const alreadyRemapped = pendingVarRenames.get(clean);
     if (alreadyRemapped) {
@@ -1858,10 +1879,26 @@ export function importCamundaFiles(
       const segFriendly = isLast
         ? resolveImportedFriendlyName(seg, explicitLabel)
         : humanizeVariableName(seg);
+      const siblings = getSiblingNamesAtPrefix(prefixAcc);
+      const candidateBase = shouldNormalizeVariableSegment(seg)
+        ? generateMeaningfulId(segFriendly || seg, undefined, 'variable') || seg
+        : seg;
+      const segLower = seg.toLowerCase();
+      const baseLower = candidateBase.toLowerCase();
+      const existingSibling =
+        siblings.find((s) => s === seg || s === candidateBase) ||
+        siblings.find(
+          (s) => s.toLowerCase() === segLower || s.toLowerCase() === baseLower
+        );
+
       let nextSeg = seg;
-      if (shouldNormalizeVariableSegment(seg)) {
-        const siblings = getSiblingNamesAtPrefix(prefixAcc);
-        const generated = generateMeaningfulId(segFriendly || seg, siblings, 'variable');
+      if (existingSibling && (!isLast || !isGenericPlaceholderSegment(seg))) {
+        // Reuse existing parent/leaf identifier so double identifiers merge instead of creating _2 clones
+        nextSeg = existingSibling;
+      } else if (shouldNormalizeVariableSegment(seg)) {
+        const generated = isGenericPlaceholderSegment(seg)
+          ? generateMeaningfulId(segFriendly || seg, siblings, 'variable')
+          : candidateBase;
         if (generated) nextSeg = generated;
       }
       normalizedParts.push(nextSeg);
@@ -1884,8 +1921,9 @@ export function importCamundaFiles(
     friendlyName: string
   ): boolean => {
     if (parts.length === 0) return false;
+    const headLower = parts[0].toLowerCase();
     for (const f of fields) {
-      if (f.name !== parts[0]) continue;
+      if (f.name !== parts[0] && f.name.trim().toLowerCase() !== headLower) continue;
       if (parts.length === 1) {
         if (!f.friendlyName?.trim()) {
           f.friendlyName = friendlyName;
@@ -1911,17 +1949,20 @@ export function importCamundaFiles(
     const clean = path.replace(/^\$\{/, '').replace(/\}$/, '').trim();
     if (!clean || /\s/.test(clean) || /[()+\-*/><=!]/.test(clean)) return;
     const trimmedFriendly = resolveImportedFriendlyName(clean, friendlyName);
-    if (dbExposedPaths.has(clean)) return;
-    if (existingSchemaPaths.has(clean)) {
+    if (dbExposedPaths.has(clean) || dbExposedLower.has(clean.toLowerCase())) return;
+    const matchedExisting = existingSchemaPaths.has(clean)
+      ? clean
+      : existingSchemaLower.get(clean.toLowerCase());
+    if (matchedExisting) {
       if (trimmedFriendly) {
         setFriendlyNameIfBlank(
           schema.fields,
-          clean.split('.').map((p) => p.trim()).filter(Boolean),
+          matchedExisting.split('.').map((p) => p.trim()).filter(Boolean),
           trimmedFriendly
         );
       }
       if (generatedOutput) {
-        const rootName = clean.split('.')[0]?.trim();
+        const rootName = matchedExisting.split('.')[0]?.trim();
         if (rootName) {
           schema = {
             ...schema,
@@ -1945,6 +1986,7 @@ export function importCamundaFiles(
       generatedOutput,
     });
     existingSchemaPaths.add(clean);
+    existingSchemaLower.set(clean.toLowerCase(), clean);
     inferredVariablesCount++;
   };
 

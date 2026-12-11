@@ -328,9 +328,20 @@ export function deriveDatabaseTableData(db: DatabaseSource): {
   rows: DatabaseSampleRow[];
 } {
   const sampleEntries = Object.entries(db.sampleRecord || {});
+  const explicitCols =
+    db.columns && db.columns.length > 1
+      ? db.columns.filter(
+          (c) =>
+            !(
+              c.id === `dbc_${db.id}_0` &&
+              !c.name.trim() &&
+              !c.friendlyName?.trim()
+            )
+        )
+      : db.columns;
   const columns: DatabaseColumn[] =
-    db.columns && db.columns.length > 0
-      ? db.columns
+    explicitCols && explicitCols.length > 0
+      ? explicitCols
       : sampleEntries.length > 0
       ? sampleEntries.map(([name, val], idx) => {
           const type = inferDatabaseColumnType(val);
@@ -661,6 +672,117 @@ export function jsonSchemaToProcessSchema(
   }
 }
 
+function isContainerSchemaField(field: SchemaField): boolean {
+  return (
+    field.type === 'object' ||
+    (field.type === 'array' &&
+      (field.itemType === 'object' || Boolean(field.children && field.children.length > 0)))
+  );
+}
+
+function mergeTwoSchemaFields(primary: SchemaField, incoming: SchemaField): SchemaField {
+  const primaryIsContainer = isContainerSchemaField(primary);
+  const incomingIsContainer = isContainerSchemaField(incoming);
+
+  if (primaryIsContainer || incomingIsContainer) {
+    const mergedType: SchemaFieldType =
+      primary.type === 'array' || incoming.type === 'array' ? 'array' : 'object';
+    const mergedChildren = mergeSchemaFieldTrees([
+      ...(primary.children || []),
+      ...(incoming.children || []),
+    ]);
+    return {
+      ...primary,
+      type: mergedType,
+      ...(mergedType === 'array'
+        ? { itemType: primary.itemType || incoming.itemType || 'object' }
+        : {}),
+      friendlyName: primary.friendlyName?.trim()
+        ? primary.friendlyName
+        : incoming.friendlyName,
+      description: primary.description?.trim()
+        ? primary.description
+        : incoming.description,
+      sourceRef: primary.sourceRef ?? incoming.sourceRef,
+      dbColumn: primary.dbColumn ?? incoming.dbColumn,
+      defaultValue:
+        primary.defaultValue !== undefined ? primary.defaultValue : incoming.defaultValue,
+      required: primary.required ?? incoming.required,
+      inferred:
+        primary.inferred === false || incoming.inferred === false
+          ? false
+          : primary.inferred,
+      ...(primary.generatedOutput || incoming.generatedOutput
+        ? { generatedOutput: true }
+        : {}),
+      children: mergedChildren,
+    };
+  }
+
+  const nextType: SchemaFieldType =
+    primary.type === 'string' && incoming.type !== 'string'
+      ? incoming.type
+      : primary.type;
+
+  return {
+    ...primary,
+    type: nextType,
+    friendlyName: primary.friendlyName?.trim()
+      ? primary.friendlyName
+      : incoming.friendlyName,
+    description: primary.description?.trim()
+      ? primary.description
+      : incoming.description,
+    sourceRef: primary.sourceRef ?? incoming.sourceRef,
+    dbColumn: primary.dbColumn ?? incoming.dbColumn,
+    enumValues:
+      nextType === 'enum'
+        ? primary.enumValues && primary.enumValues.length > 0
+          ? primary.enumValues
+          : incoming.enumValues
+        : primary.enumValues,
+    defaultValue:
+      primary.defaultValue !== undefined ? primary.defaultValue : incoming.defaultValue,
+    required: primary.required ?? incoming.required,
+    inferred:
+      primary.inferred === false || incoming.inferred === false
+        ? false
+        : primary.inferred,
+  };
+}
+
+export function mergeSchemaFieldTrees(fields: SchemaField[]): SchemaField[] {
+  const result: SchemaField[] = [];
+  const indexByLowerName = new Map<string, number>();
+
+  for (const field of fields) {
+    const normalizedChildField: SchemaField =
+      field.children && field.children.length > 0
+        ? { ...field, children: mergeSchemaFieldTrees(field.children) }
+        : field;
+
+    const cleanName = normalizedChildField.name.trim();
+    if (!cleanName || isGeneratedOutputObject(normalizedChildField)) {
+      result.push(normalizedChildField);
+      continue;
+    }
+
+    const lower = cleanName.toLowerCase();
+    const existingIdx = indexByLowerName.get(lower);
+    if (existingIdx === undefined) {
+      indexByLowerName.set(lower, result.length);
+      result.push(normalizedChildField);
+    } else {
+      result[existingIdx] = mergeTwoSchemaFields(
+        result[existingIdx],
+        normalizedChildField
+      );
+    }
+  }
+
+  return result;
+}
+
 export function addVariableToSchema(
   schema: ProcessSchema,
   path: string,
@@ -676,38 +798,85 @@ export function addVariableToSchema(
     defaultValue?: string | number | boolean;
     inferred?: boolean;
     generatedOutput?: boolean;
+    children?: SchemaField[];
+    itemType?: SchemaFieldType;
   }
 ): ProcessSchema {
   const parts = path.split('.').map((p) => p.trim()).filter(Boolean);
   if (parts.length === 0) return schema;
 
+  const findMatchingSiblingIndex = (fields: SchemaField[], key: string): number => {
+    const exact = fields.findIndex(
+      (f) =>
+        (config.generatedOutput || !isGeneratedOutputObject(f)) &&
+        f.name.trim() === key
+    );
+    if (exact >= 0) return exact;
+    const keyLower = key.toLowerCase();
+    return fields.findIndex(
+      (f) =>
+        (config.generatedOutput || !isGeneratedOutputObject(f)) &&
+        f.name.trim().toLowerCase() === keyLower
+    );
+  };
+
   const insertInto = (fields: SchemaField[], idx: number): SchemaField[] => {
     const key = parts[idx];
     const isLeaf = idx === parts.length - 1;
-    const existingIdx = fields.findIndex((f) => f.name === key);
+    const existingIdx = findMatchingSiblingIndex(fields, key);
 
     if (isLeaf) {
       const existing = existingIdx >= 0 ? fields[existingIdx] : undefined;
+      const existingIsContainer = existing ? isContainerSchemaField(existing) : false;
+      const incomingIsContainer =
+        config.type === 'object' ||
+        (config.type === 'array' &&
+          (config.itemType === 'object' || Boolean(config.children?.length)));
+
+      const resolvedName = existing ? existing.name : key;
+      const resolvedType: SchemaFieldType =
+        existingIsContainer && !incomingIsContainer
+          ? existing!.type
+          : config.type;
+
       const leaf: SchemaField = {
         id: existing ? existing.id : makeFieldId(),
-        name: key,
+        name: resolvedName,
         friendlyName:
-          config.friendlyName?.trim() || existing?.friendlyName || humanizeVariableName(key),
-        type: config.type,
+          config.friendlyName?.trim() ||
+          existing?.friendlyName ||
+          humanizeVariableName(resolvedName),
+        type: resolvedType,
+        ...(resolvedType === 'array'
+          ? { itemType: config.itemType || existing?.itemType || 'object' }
+          : {}),
         sourceKind: config.sourceKind,
         sourceRef: config.sourceRef ?? existing?.sourceRef,
         dbColumn: config.dbColumn ?? existing?.dbColumn,
         enumValues:
-          config.type === 'enum'
+          resolvedType === 'enum'
             ? config.enumValues || existing?.enumValues || ['VALUE_1', 'VALUE_2']
             : existing?.enumValues,
         required: config.required ?? existing?.required ?? true,
         description: config.description ?? existing?.description,
         defaultValue:
           config.defaultValue !== undefined ? config.defaultValue : existing?.defaultValue,
-        inferred: config.inferred !== undefined ? config.inferred : existing?.inferred,
+        inferred:
+          config.inferred === false || existing?.inferred === false
+            ? false
+            : config.inferred !== undefined
+            ? config.inferred
+            : existing?.inferred,
         ...(config.generatedOutput || existing?.generatedOutput
           ? { generatedOutput: true }
+          : {}),
+        ...(existing?.children || config.children
+          ? {
+              children: mergeSchemaFieldTrees([
+                ...(existing?.children || []),
+                ...(config.children || []),
+              ]),
+            }
           : {}),
       };
       if (existingIdx >= 0) {
@@ -721,9 +890,14 @@ export function addVariableToSchema(
     if (existingIdx >= 0) {
       const existing = fields[existingIdx];
       const next = [...fields];
+      const containerType: SchemaFieldType =
+        existing.type === 'array' ? 'array' : 'object';
       next[existingIdx] = {
         ...existing,
-        type: 'object',
+        type: containerType,
+        ...(containerType === 'array'
+          ? { itemType: existing.itemType || 'object' }
+          : {}),
         ...(config.generatedOutput || existing.generatedOutput
           ? { generatedOutput: true }
           : {}),
@@ -749,7 +923,106 @@ export function addVariableToSchema(
 
   return {
     ...schema,
-    fields: insertInto(schema.fields, 0),
+    fields: mergeSchemaFieldTrees(insertInto(schema.fields, 0)),
+  };
+}
+
+/**
+ * Expands a field whose name contains a dotted path (e.g. "zaak.aanvraag...Begindatum")
+ * into nested object nodes, merging any duplicate parent/leaf identifiers with the existing schema.
+ */
+export function expandDottedFieldNameInSchema(
+  schema: ProcessSchema,
+  fieldId: string,
+  rawDottedName: string
+): { schema: ProcessSchema; expandedPath: string } | null {
+  const rawSegments = rawDottedName
+    .split('.')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (rawSegments.length < 2) return null;
+
+  const findWithAncestors = (
+    fields: SchemaField[],
+    ancestors: string[]
+  ): { field: SchemaField; ancestors: string[] } | null => {
+    for (const f of fields) {
+      if (f.id === fieldId) return { field: f, ancestors };
+      if (f.children && f.children.length > 0) {
+        const hit = findWithAncestors(f.children, [...ancestors, f.name.trim()]);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  const found = findWithAncestors(schema.fields, []);
+  if (!found) return null;
+
+  const { field, ancestors } = found;
+  const overlapsFullAncestors =
+    ancestors.length > 0 &&
+    rawSegments.length >= ancestors.length &&
+    ancestors.every((a, i) => a.toLowerCase() === rawSegments[i].toLowerCase());
+
+  const targetSegments = overlapsFullAncestors
+    ? rawSegments
+    : [...ancestors, ...rawSegments];
+  if (targetSegments.length === 0) return null;
+
+  const removeFieldById = (fields: SchemaField[]): SchemaField[] =>
+    fields
+      .filter((f) => f.id !== fieldId)
+      .map((f) =>
+        f.children ? { ...f, children: removeFieldById(f.children) } : f
+      );
+
+  const schemaWithoutTarget: ProcessSchema = {
+    ...schema,
+    fields: removeFieldById(schema.fields),
+  };
+
+  const leafSeg = targetSegments[targetSegments.length - 1];
+  const oldFriendly = (field.friendlyName || '').trim();
+  const nextFriendly =
+    oldFriendly && oldFriendly !== rawDottedName.trim()
+      ? oldFriendly
+      : humanizeVariableName(leafSeg);
+
+  const nextSchema = addVariableToSchema(schemaWithoutTarget, targetSegments.join('.'), {
+    friendlyName: nextFriendly,
+    type: field.type,
+    itemType: field.itemType,
+    sourceKind: field.sourceKind,
+    sourceRef: field.sourceRef,
+    dbColumn: field.dbColumn,
+    enumValues: field.enumValues,
+    required: field.required,
+    description: field.description,
+    defaultValue: field.defaultValue,
+    inferred: false,
+    generatedOutput: field.generatedOutput,
+    children: field.children,
+  });
+
+  // Resolve canonical path after case-insensitive merges
+  const resolveCanonicalPath = (
+    fields: SchemaField[],
+    segs: string[],
+    acc: string[]
+  ): string => {
+    if (segs.length === 0) return acc.join('.');
+    const [head, ...rest] = segs;
+    const match =
+      fields.find((f) => f.name.trim() === head) ||
+      fields.find((f) => f.name.trim().toLowerCase() === head.toLowerCase());
+    if (!match) return [...acc, ...segs].join('.');
+    return resolveCanonicalPath(match.children || [], rest, [...acc, match.name.trim()]);
+  };
+
+  return {
+    schema: nextSchema,
+    expandedPath: resolveCanonicalPath(nextSchema.fields, targetSegments, []),
   };
 }
 

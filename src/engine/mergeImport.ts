@@ -1,6 +1,10 @@
 import { ImportedFilesSummary, importCamundaFiles } from './camundaXml';
 import { mergeConsistencyRules } from './consistencyRules';
-import { isGeneratedOutputObject, toLinkedOutputIdentifier } from './schemaSync';
+import {
+  isGeneratedOutputObject,
+  mergeSchemaFieldTrees,
+  toLinkedOutputIdentifier,
+} from './schemaSync';
 import { UploadedModelFile } from './zipUpload';
 import {
   DatabaseSource,
@@ -96,7 +100,13 @@ function mergeSchemaFields(
   remappedDbIds: Map<string, string>
 ): SchemaField[] {
   const result = existing.map((f) => ({ ...f }));
-  const indexByName = new Map(result.map((f, i) => [f.name, i]));
+  const indexByLowerName = new Map<string, number>();
+  result.forEach((f, i) => {
+    const key = f.name.trim().toLowerCase();
+    if (key && !indexByLowerName.has(key)) {
+      indexByLowerName.set(key, i);
+    }
+  });
 
   const remapField = (f: SchemaField): SchemaField => ({
     ...f,
@@ -109,19 +119,28 @@ function mergeSchemaFields(
     children: f.children ? f.children.map(remapField) : undefined,
   });
 
+  const isContainerLike = (f: SchemaField) =>
+    f.type === 'object' ||
+    (f.type === 'array' &&
+      (f.itemType === 'object' || Boolean(f.children && f.children.length > 0)));
+
   for (const rawInc of incoming) {
     const inc = remapField(rawInc);
-    const matchIdx = indexByName.get(inc.name);
+    const incKey = inc.name.trim().toLowerCase();
+    const exactIdx = result.findIndex((f) => f.name.trim() === inc.name.trim());
+    const matchIdx = exactIdx >= 0 ? exactIdx : indexByLowerName.get(incKey);
     if (matchIdx === undefined) {
-      indexByName.set(inc.name, result.length);
+      if (incKey && !indexByLowerName.has(incKey)) {
+        indexByLowerName.set(incKey, result.length);
+      }
       result.push(inc);
       continue;
     }
 
     const cur = result[matchIdx];
     if (policy === 'skip') {
-      // Still recursively merge missing child fields inside objects
-      if (cur.type === 'object' && inc.type === 'object') {
+      // Still recursively merge missing child fields inside objects/arrays
+      if (isContainerLike(cur) && isContainerLike(inc)) {
         result[matchIdx] = {
           ...cur,
           children: mergeSchemaFields(
@@ -136,7 +155,7 @@ function mergeSchemaFields(
       continue;
     }
 
-    if (cur.type === 'object' && inc.type === 'object') {
+    if (isContainerLike(cur) && isContainerLike(inc)) {
       result[matchIdx] = {
         ...cur,
         ...(policy === 'overwrite'
@@ -158,13 +177,14 @@ function mergeSchemaFields(
       result[matchIdx] = {
         ...inc,
         id: cur.id,
+        name: cur.name,
         friendlyName: inc.friendlyName || cur.friendlyName,
         description: inc.description || cur.description,
       };
     }
   }
 
-  return result;
+  return mergeSchemaFieldTrees(result);
 }
 
 export function detectImportConflicts(

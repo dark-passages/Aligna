@@ -114,6 +114,8 @@ export default function App() {
     mode: 'table' | 'drd';
     drdId?: string;
     decisionId?: string;
+    selectedNodeKind?: 'decision' | 'inputData' | 'knowledgeSource';
+    selectedNodeId?: string;
   } | null>(null);
   const addCommandSeqRef = useRef(0);
   const dmnViewSeqRef = useRef(0);
@@ -1623,6 +1625,26 @@ export default function App() {
                   decisionId: decId,
                 });
                 commitProjectUpdate((prev) => ({ ...prev, activeDecisionId: decId }), false);
+                setActiveMode('dmn');
+              }}
+              onOpenDrd={(drdId, nodeKind, nodeId) => {
+                dmnViewSeqRef.current += 1;
+                setDmnViewRequest({
+                  id: dmnViewSeqRef.current,
+                  mode: 'drd',
+                  drdId,
+                  selectedNodeKind: nodeKind,
+                  selectedNodeId: nodeId,
+                });
+                if (drdId) {
+                  commitProjectUpdate(
+                    (prev) => ({
+                      ...prev,
+                      dmnModel: { ...prev.dmnModel, activeDrdId: drdId },
+                    }),
+                    false
+                  );
+                }
                 setActiveMode('dmn');
               }}
               onOpenProcess={(procId, subId, elementId) => {

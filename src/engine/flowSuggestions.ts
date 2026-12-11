@@ -357,6 +357,98 @@ export function buildJuelConditionSuggestions(
   return suggestions;
 }
 
+function pathMatchesSupplied(
+  candidatePath: string,
+  suppliedSet: Set<string>
+): boolean {
+  const clean = candidatePath.trim();
+  if (!clean) return false;
+  if (suppliedSet.has(clean)) return true;
+  const parts = clean.split('.');
+  for (let i = 1; i < parts.length; i++) {
+    const prefix = parts.slice(0, i).join('.');
+    if (suppliedSet.has(prefix)) return true;
+  }
+  return false;
+}
+
+function collectSuppliedPathsForTask(
+  node: BpmnNode,
+  process: BpmnProcess,
+  dmnModel: DmnModel,
+  schemaVariables: FlattenedSchemaVariable[],
+  varByPath: Map<string, FlattenedSchemaVariable>,
+  allProcesses?: BpmnProcess[]
+): Set<string> {
+  const supplied = new Set<string>();
+  const processesToCheck =
+    allProcesses && allProcesses.length > 0 ? allProcesses : [process];
+
+  const linkedDec =
+    (node.type === 'businessRuleTask' || node.type === 'expressionTask') &&
+    node.decisionRef
+      ? dmnModel.decisions.find(
+          (d) => d.decisionKey === node.decisionRef || d.id === node.decisionRef
+        )
+      : undefined;
+
+  const addPath = (raw: string | undefined) => {
+    const clean = (raw || '').trim();
+    if (clean) supplied.add(clean);
+  };
+
+  for (const proc of processesToCheck) {
+    // If this node is a Call Activity calling `proc`, outputs produced inside `proc`
+    // are candidates to be mapped out of this Call Activity into the caller process.
+    if (
+      node.type === 'callActivity' &&
+      node.calledElement &&
+      proc.processKey === node.calledElement
+    ) {
+      continue;
+    }
+
+    for (const other of proc.nodes) {
+      if (other.id === node.id) continue;
+      for (const out of collectNodeOutputs(other, dmnModel, varByPath)) {
+        addPath(out.path);
+      }
+      addPath(other.resultVariable);
+      for (const ff of other.formFields || []) {
+        addPath(ff.schemaPath);
+      }
+    }
+  }
+
+  for (const dec of dmnModel.decisions) {
+    if (linkedDec && dec.id === linkedDec.id) continue;
+    for (const outCol of dec.outputs) {
+      addPath(outCol.schemaPath);
+    }
+    addPath(dec.resultVariable);
+  }
+
+  for (const v of schemaVariables) {
+    if (v.sourceKind === 'database') {
+      addPath(v.path);
+    } else if (v.sourceKind === 'dmnOutput') {
+      if (!linkedDec || v.field.sourceRef !== linkedDec.id) {
+        addPath(v.path);
+      }
+    }
+  }
+
+  for (const ks of dmnModel.knowledgeSources) {
+    if (ks.sourceType === 'database') {
+      for (const rp of ks.referencedPaths) {
+        addPath(rp);
+      }
+    }
+  }
+
+  return supplied;
+}
+
 /**
  * Computes contextually related Input and Output parameter suggestions for any BPMN node.
  */
@@ -364,7 +456,8 @@ export function getTaskRelatedVariableSuggestions(
   node: BpmnNode,
   process: BpmnProcess,
   dmnModel: DmnModel,
-  schemaVariables: FlattenedSchemaVariable[]
+  schemaVariables: FlattenedSchemaVariable[],
+  allProcesses?: BpmnProcess[]
 ): {
   suggestedInputs: SuggestedVariableInfo[];
   suggestedOutputs: SuggestedVariableInfo[];
@@ -461,10 +554,27 @@ export function getTaskRelatedVariableSuggestions(
 
   // 2. Suggested Outputs: linked DMN outputs, user task form fields,
   //    downstream Sequence Flow JUEL conditions (including through gateways), and downstream task inputs.
+  //    Variables already supplied by another object (other tasks/events, other DMN decisions, or DB sources)
+  //    are filtered out from downstream output suggestions so they aren't suggested on all other objects.
+  const suppliedByOtherObjects = collectSuppliedPathsForTask(
+    node,
+    process,
+    dmnModel,
+    schemaVariables,
+    varByPath,
+    allProcesses
+  );
+
   const suggestedOutputs: SuggestedVariableInfo[] = [];
   const seenOut = new Set<string>();
-  const pushOut = (item: SuggestedVariableInfo) => {
+  const pushOut = (item: SuggestedVariableInfo, allowEvenIfSuppliedElsewhere = false) => {
     if (!item.path || seenOut.has(item.path)) return;
+    if (
+      !allowEvenIfSuppliedElsewhere &&
+      pathMatchesSupplied(item.path, suppliedByOtherObjects)
+    ) {
+      return;
+    }
     seenOut.add(item.path);
     suggestedOutputs.push(item);
   };
@@ -479,13 +589,16 @@ export function getTaskRelatedVariableSuggestions(
     if (linkedDec) {
       for (const outCol of linkedDec.outputs) {
         if (outCol.schemaPath) {
-          pushOut({
-            path: outCol.schemaPath,
-            localName: outCol.name,
-            variable: varByPath.get(outCol.schemaPath),
-            sourceLabel: `DMN: ${linkedDec.name}`,
-            distance: 0,
-          });
+          pushOut(
+            {
+              path: outCol.schemaPath,
+              localName: outCol.name,
+              variable: varByPath.get(outCol.schemaPath),
+              sourceLabel: `DMN: ${linkedDec.name}`,
+              distance: 0,
+            },
+            true
+          );
         }
       }
     }
@@ -493,12 +606,15 @@ export function getTaskRelatedVariableSuggestions(
 
   for (const ff of node.formFields || []) {
     if (ff.schemaPath) {
-      pushOut({
-        path: ff.schemaPath,
-        variable: varByPath.get(ff.schemaPath),
-        sourceLabel: 'User Form Field',
-        distance: 0,
-      });
+      pushOut(
+        {
+          path: ff.schemaPath,
+          variable: varByPath.get(ff.schemaPath),
+          sourceLabel: 'User Form Field',
+          distance: 0,
+        },
+        true
+      );
     }
   }
 
@@ -591,13 +707,61 @@ export function getDecisionRelatedVariableSuggestions(
   const seenIn = new Set<string>();
   const seenOut = new Set<string>();
 
+  const suppliedByOtherObjects = new Set<string>();
+  const addOtherSupplied = (raw: string | undefined) => {
+    const clean = (raw || '').trim();
+    if (clean) suppliedByOtherObjects.add(clean);
+  };
+  for (const dec of dmnModel.decisions) {
+    if (dec.id === decision.id) continue;
+    for (const outCol of dec.outputs) {
+      addOtherSupplied(outCol.schemaPath);
+    }
+    addOtherSupplied(dec.resultVariable);
+  }
+  for (const proc of processes) {
+    for (const n of proc.nodes) {
+      const invokesThisDecision =
+        (n.type === 'businessRuleTask' || n.type === 'expressionTask') &&
+        (n.decisionRef === decision.decisionKey || n.decisionRef === decision.id);
+      if (invokesThisDecision) continue;
+      for (const out of collectNodeOutputs(n, dmnModel, varByPath)) {
+        addOtherSupplied(out.path);
+      }
+      addOtherSupplied(n.resultVariable);
+      for (const ff of n.formFields || []) {
+        addOtherSupplied(ff.schemaPath);
+      }
+    }
+  }
+  for (const v of schemaVariables) {
+    if (v.sourceKind === 'database') {
+      addOtherSupplied(v.path);
+    } else if (v.sourceKind === 'dmnOutput' && v.field.sourceRef !== decision.id) {
+      addOtherSupplied(v.path);
+    }
+  }
+  for (const ks of dmnModel.knowledgeSources) {
+    if (ks.sourceType === 'database') {
+      for (const rp of ks.referencedPaths) {
+        addOtherSupplied(rp);
+      }
+    }
+  }
+
   const pushIn = (item: SuggestedVariableInfo) => {
     if (!item.path || seenIn.has(item.path)) return;
     seenIn.add(item.path);
     suggestedInputs.push(item);
   };
-  const pushOut = (item: SuggestedVariableInfo) => {
+  const pushOut = (item: SuggestedVariableInfo, allowEvenIfSuppliedElsewhere = false) => {
     if (!item.path || seenOut.has(item.path)) return;
+    if (
+      !allowEvenIfSuppliedElsewhere &&
+      pathMatchesSupplied(item.path, suppliedByOtherObjects)
+    ) {
+      return;
+    }
     seenOut.add(item.path);
     suggestedOutputs.push(item);
   };
@@ -650,8 +814,26 @@ export function getDecisionRelatedVariableSuggestions(
     if (req.kind === 'requiredDecision' && req.sourceId === decision.id) {
       const downDec = dmnModel.decisions.find((d) => d.id === req.targetDecisionId);
       if (downDec) {
+        const downDirectSuppliers = new Set<string>();
+        for (const downReq of dmnModel.requirements) {
+          if (downReq.targetDecisionId !== downDec.id) continue;
+          if (downReq.kind === 'requiredInput') {
+            const inp = dmnModel.inputData.find((i) => i.id === downReq.sourceId);
+            for (const vp of inp?.variablePaths || []) {
+              if (vp.trim()) downDirectSuppliers.add(vp.trim());
+            }
+          } else if (downReq.kind === 'authorityRequirement') {
+            const ks = dmnModel.knowledgeSources.find((k) => k.id === downReq.sourceId);
+            for (const rp of ks?.referencedPaths || []) {
+              if (rp.trim()) downDirectSuppliers.add(rp.trim());
+            }
+          }
+        }
         for (const inpCol of downDec.inputs) {
-          if (inpCol.schemaPath) {
+          if (
+            inpCol.schemaPath &&
+            !pathMatchesSupplied(inpCol.schemaPath, downDirectSuppliers)
+          ) {
             pushOut({
               path: inpCol.schemaPath,
               variable: varByPath.get(inpCol.schemaPath),
@@ -667,12 +849,15 @@ export function getDecisionRelatedVariableSuggestions(
   // Schema outputs tagged for this DMN decision
   for (const v of schemaVariables) {
     if (v.sourceKind === 'dmnOutput' && v.field.sourceRef === decision.id) {
-      pushOut({
-        path: v.path,
-        variable: v,
-        sourceLabel: `${decision.name} Output`,
-        distance: 0,
-      });
+      pushOut(
+        {
+          path: v.path,
+          variable: v,
+          sourceLabel: `${decision.name} Output`,
+          distance: 0,
+        },
+        true
+      );
     }
   }
 
@@ -688,7 +873,8 @@ export function getDecisionRelatedVariableSuggestions(
           node,
           proc,
           dmnModel,
-          schemaVariables
+          schemaVariables,
+          processes
         );
         for (const m of node.inputMappings) {
           if (m.schemaPath) {

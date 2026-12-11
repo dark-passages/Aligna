@@ -3227,10 +3227,14 @@ export function BpmnWorkbench({
       selectedNode,
       process,
       dmnModel,
-      schemaVariables
+      schemaVariables,
+      allProcesses
     );
     const mappedInPaths = new Set(selectedNode.inputMappings.map((m) => m.schemaPath));
     const mappedOutPaths = new Set(selectedNode.outputMappings.map((m) => m.schemaPath));
+    if (selectedNode.resultVariable?.trim()) {
+      mappedOutPaths.add(selectedNode.resultVariable.trim());
+    }
     return {
       suggestedInputs,
       suggestedOutputs,
@@ -3250,7 +3254,7 @@ export function BpmnWorkbench({
         sourceLabel: s.sourceLabel,
       })),
     };
-  }, [selectedNode, process, dmnModel, schemaVariables]);
+  }, [selectedNode, process, dmnModel, schemaVariables, allProcesses]);
 
   const nodeDrawingRefs = useMemo(() => {
     if (!selectedNode) return [];

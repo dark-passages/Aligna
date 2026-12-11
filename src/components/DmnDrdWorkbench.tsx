@@ -128,6 +128,8 @@ interface DmnDrdWorkbenchProps {
     mode: 'table' | 'drd';
     drdId?: string;
     decisionId?: string;
+    selectedNodeKind?: 'decision' | 'inputData' | 'knowledgeSource';
+    selectedNodeId?: string;
   } | null;
   onChangeDmnModel: (next: DmnModel) => void;
   onChangeDmnAndSchema: (nextDmn: DmnModel, nextSchema: ProcessSchema) => void;
@@ -478,7 +480,18 @@ export function DmnDrdWorkbench({
     }
     lastHandledViewReqIdRef.current = preferredViewRequest.id;
     setViewMode(preferredViewRequest.mode);
-    if (preferredViewRequest.decisionId) {
+    if (preferredViewRequest.selectedNodeKind && preferredViewRequest.selectedNodeId) {
+      setDrdSelected({
+        kind: preferredViewRequest.selectedNodeKind,
+        id: preferredViewRequest.selectedNodeId,
+      });
+      setDrdSelectedItems([
+        {
+          kind: preferredViewRequest.selectedNodeKind,
+          id: preferredViewRequest.selectedNodeId,
+        },
+      ]);
+    } else if (preferredViewRequest.decisionId) {
       setDrdSelected({ kind: 'decision', id: preferredViewRequest.decisionId });
     } else if (preferredViewRequest.mode === 'drd') {
       const targetDrd = preferredViewRequest.drdId || dmnModel.activeDrdId;
@@ -7249,78 +7262,6 @@ export function DmnDrdWorkbench({
                   })()}
                 </div>
 
-                {/* Position, Size & Color */}
-                <div className="pt-3 border-t border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
-                    <ObjectColorPickerButton
-                      value={activeDecision.backgroundColor}
-                      onChange={(color: ObjectBackgroundColor) =>
-                        updateDecision(activeDecision.id, (d) => ({ ...d, backgroundColor: color }))
-                      }
-                    />
-                  </div>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
-                      <input
-                        type="number"
-                        value={Math.round(activeDecision.x)}
-                        onChange={(e) =>
-                          updateDecision(activeDecision.id, (d) => ({
-                            ...d,
-                            x: Number(e.target.value) || 0,
-                          }))
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
-                      <input
-                        type="number"
-                        value={Math.round(activeDecision.y)}
-                        onChange={(e) =>
-                          updateDecision(activeDecision.id, (d) => ({
-                            ...d,
-                            y: Number(e.target.value) || 0,
-                          }))
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
-                      <input
-                        type="number"
-                        min={120}
-                        value={Math.round(activeDecision.width || 204)}
-                        onChange={(e) =>
-                          updateDecision(activeDecision.id, (d) => ({
-                            ...d,
-                            width: Math.max(120, Number(e.target.value) || 204),
-                          }))
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
-                      <input
-                        type="number"
-                        min={56}
-                        value={Math.round(activeDecision.height || 86)}
-                        onChange={(e) =>
-                          updateDecision(activeDecision.id, (d) => ({
-                            ...d,
-                            height: Math.max(56, Number(e.target.value) || 86),
-                          }))
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                  </div>
-                </div>
               </>
             )}
 
@@ -7429,98 +7370,6 @@ export function DmnDrdWorkbench({
                     >
                       <Wand2 className="w-3.5 h-3.5" />
                     </button>
-                  </div>
-                </div>
-                <div className="pt-2 border-t border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
-                    <ObjectColorPickerButton
-                      value={selectedInputData.backgroundColor}
-                      onChange={(color: ObjectBackgroundColor) =>
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          inputData: dmnModel.inputData.map((i) =>
-                            i.id === selectedInputData.id ? { ...i, backgroundColor: color } : i
-                          ),
-                        })
-                      }
-                    />
-                  </div>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedInputData.x)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            inputData: dmnModel.inputData.map((i) =>
-                              i.id === selectedInputData.id
-                                ? { ...i, x: Number(e.target.value) || 0 }
-                                : i
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedInputData.y)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            inputData: dmnModel.inputData.map((i) =>
-                              i.id === selectedInputData.id
-                                ? { ...i, y: Number(e.target.value) || 0 }
-                                : i
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
-                      <input
-                        type="number"
-                        min={100}
-                        value={Math.round(selectedInputData.width || 156)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            inputData: dmnModel.inputData.map((i) =>
-                              i.id === selectedInputData.id
-                                ? { ...i, width: Math.max(100, Number(e.target.value) || 156) }
-                                : i
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
-                      <input
-                        type="number"
-                        min={40}
-                        value={Math.round(selectedInputData.height || 52)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            inputData: dmnModel.inputData.map((i) =>
-                              i.id === selectedInputData.id
-                                ? { ...i, height: Math.max(40, Number(e.target.value) || 52) }
-                                : i
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
                   </div>
                 </div>
                 <div className="space-y-2 pt-2 border-t border-slate-200">
@@ -7785,98 +7634,6 @@ export function DmnDrdWorkbench({
                     placeholder="Describe authority or source document..."
                     className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
-                </div>
-                <div className="pt-2 border-t border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
-                    <ObjectColorPickerButton
-                      value={selectedKnowledgeSource.backgroundColor}
-                      onChange={(color: ObjectBackgroundColor) =>
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          knowledgeSources: dmnModel.knowledgeSources.map((k) =>
-                            k.id === selectedKnowledgeSource.id ? { ...k, backgroundColor: color } : k
-                          ),
-                        })
-                      }
-                    />
-                  </div>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedKnowledgeSource.x)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
-                              k.id === selectedKnowledgeSource.id
-                                ? { ...k, x: Number(e.target.value) || 0 }
-                                : k
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedKnowledgeSource.y)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
-                              k.id === selectedKnowledgeSource.id
-                                ? { ...k, y: Number(e.target.value) || 0 }
-                                : k
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
-                      <input
-                        type="number"
-                        min={110}
-                        value={Math.round(selectedKnowledgeSource.width || 172)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
-                              k.id === selectedKnowledgeSource.id
-                                ? { ...k, width: Math.max(110, Number(e.target.value) || 172) }
-                                : k
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
-                      <input
-                        type="number"
-                        min={48}
-                        value={Math.round(selectedKnowledgeSource.height || 64)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            knowledgeSources: dmnModel.knowledgeSources.map((k) =>
-                              k.id === selectedKnowledgeSource.id
-                                ? { ...k, height: Math.max(48, Number(e.target.value) || 64) }
-                                : k
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                  </div>
                 </div>
 
                 {selectedKnowledgeSource.sourceType === 'database' && (
@@ -8155,104 +7912,6 @@ export function DmnDrdWorkbench({
                     className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                   />
                 </div>
-                <div className="pt-2 border-t border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
-                    <ObjectColorPickerButton
-                      value={selectedBkm.backgroundColor}
-                      onChange={(color: ObjectBackgroundColor) =>
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          businessKnowledgeModels: (
-                            dmnModel.businessKnowledgeModels || []
-                          ).map((b) =>
-                            b.id === selectedBkm.id ? { ...b, backgroundColor: color } : b
-                          ),
-                        })
-                      }
-                    />
-                  </div>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedBkm.x)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            businessKnowledgeModels: (
-                              dmnModel.businessKnowledgeModels || []
-                            ).map((b) =>
-                              b.id === selectedBkm.id ? { ...b, x: Number(e.target.value) || 0 } : b
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedBkm.y)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            businessKnowledgeModels: (
-                              dmnModel.businessKnowledgeModels || []
-                            ).map((b) =>
-                              b.id === selectedBkm.id ? { ...b, y: Number(e.target.value) || 0 } : b
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
-                      <input
-                        type="number"
-                        min={110}
-                        value={Math.round(selectedBkm.width || 170)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            businessKnowledgeModels: (
-                              dmnModel.businessKnowledgeModels || []
-                            ).map((b) =>
-                              b.id === selectedBkm.id
-                                ? { ...b, width: Math.max(110, Number(e.target.value) || 170) }
-                                : b
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
-                      <input
-                        type="number"
-                        min={48}
-                        value={Math.round(selectedBkm.height || 68)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            businessKnowledgeModels: (
-                              dmnModel.businessKnowledgeModels || []
-                            ).map((b) =>
-                              b.id === selectedBkm.id
-                                ? { ...b, height: Math.max(48, Number(e.target.value) || 68) }
-                                : b
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                  </div>
-                </div>
               </div>
             )}
 
@@ -8410,100 +8069,6 @@ export function DmnDrdWorkbench({
                     })}
                   </div>
                 </div>
-                <div className="pt-2 border-t border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
-                    <ObjectColorPickerButton
-                      value={selectedDecisionService.backgroundColor}
-                      onChange={(color: ObjectBackgroundColor) =>
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          decisionServices: (dmnModel.decisionServices || []).map((s) =>
-                            s.id === selectedDecisionService.id
-                              ? { ...s, backgroundColor: color }
-                              : s
-                          ),
-                        })
-                      }
-                    />
-                  </div>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedDecisionService.x)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            decisionServices: (dmnModel.decisionServices || []).map((s) =>
-                              s.id === selectedDecisionService.id
-                                ? { ...s, x: Number(e.target.value) || 0 }
-                                : s
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedDecisionService.y)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            decisionServices: (dmnModel.decisionServices || []).map((s) =>
-                              s.id === selectedDecisionService.id
-                                ? { ...s, y: Number(e.target.value) || 0 }
-                                : s
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
-                      <input
-                        type="number"
-                        min={160}
-                        value={Math.round(selectedDecisionService.width || 280)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            decisionServices: (dmnModel.decisionServices || []).map((s) =>
-                              s.id === selectedDecisionService.id
-                                ? { ...s, width: Math.max(160, Number(e.target.value) || 280) }
-                                : s
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
-                      <input
-                        type="number"
-                        min={120}
-                        value={Math.round(selectedDecisionService.height || 200)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            decisionServices: (dmnModel.decisionServices || []).map((s) =>
-                              s.id === selectedDecisionService.id
-                                ? { ...s, height: Math.max(120, Number(e.target.value) || 200) }
-                                : s
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                  </div>
-                </div>
               </div>
             )}
 
@@ -8572,98 +8137,6 @@ export function DmnDrdWorkbench({
                     }
                     className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
                   />
-                </div>
-                <div className="pt-2 border-t border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs font-semibold text-slate-700">Position, Size &amp; Color</p>
-                    <ObjectColorPickerButton
-                      value={selectedAnnotation.backgroundColor}
-                      onChange={(color: ObjectBackgroundColor) =>
-                        onChangeDmnModel({
-                          ...dmnModel,
-                          textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
-                            a.id === selectedAnnotation.id ? { ...a, backgroundColor: color } : a
-                          ),
-                        })
-                      }
-                    />
-                  </div>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">X</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedAnnotation.x)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
-                              a.id === selectedAnnotation.id
-                                ? { ...a, x: Number(e.target.value) || 0 }
-                                : a
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">Y</label>
-                      <input
-                        type="number"
-                        value={Math.round(selectedAnnotation.y)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
-                              a.id === selectedAnnotation.id
-                                ? { ...a, y: Number(e.target.value) || 0 }
-                                : a
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">W</label>
-                      <input
-                        type="number"
-                        min={100}
-                        value={Math.round(selectedAnnotation.width || 160)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
-                              a.id === selectedAnnotation.id
-                                ? { ...a, width: Math.max(100, Number(e.target.value) || 160) }
-                                : a
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] text-slate-500 mb-0.5">H</label>
-                      <input
-                        type="number"
-                        min={40}
-                        value={Math.round(selectedAnnotation.height || 58)}
-                        onChange={(e) =>
-                          onChangeDmnModel({
-                            ...dmnModel,
-                            textAnnotations: (dmnModel.textAnnotations || []).map((a) =>
-                              a.id === selectedAnnotation.id
-                                ? { ...a, height: Math.max(40, Number(e.target.value) || 58) }
-                                : a
-                            ),
-                          })
-                        }
-                        className="w-full px-1.5 py-1 text-xs font-mono border border-slate-200 rounded"
-                      />
-                    </div>
-                  </div>
                 </div>
               </div>
             )}

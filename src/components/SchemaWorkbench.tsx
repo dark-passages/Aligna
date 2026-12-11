@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Check,
@@ -8,6 +8,7 @@ import {
   ChevronsUpDown,
   Copy,
   Database,
+  GitBranch,
   Layers,
   Lock,
   Plus,
@@ -20,15 +21,20 @@ import {
 } from 'lucide-react';
 import { generateMeaningfulId, generateSnakeId } from '../engine/idGenerator';
 import {
+  analyzeVariableUsages,
   ConvertToDatabaseTablesResult,
   ReferenceTargetKind,
+  UsageNavigationTarget,
+  VariableUsageEntry,
 } from '../engine/referenceSync';
 import {
   buildSampleRecordFromTable,
   coerceValueToType,
   deriveDatabaseTableData,
+  expandDottedFieldNameInSchema,
   isGeneratedOutputObject,
   jsonSchemaToProcessSchema,
+  mergeSchemaFieldTrees,
   schemaToJsonSchema,
 } from '../engine/schemaSync';
 import { sortByAlpha } from '../engine/sortUtils';
@@ -47,6 +53,7 @@ import {
   ProcessSchema,
   SchemaField,
   SchemaFieldType,
+  WorkspaceProject,
 } from '../types/model';
 
 export interface RenameReferenceRequest {
@@ -74,6 +81,11 @@ interface SchemaWorkbenchProps {
   ) => void;
   onRenameLinkedDecision?: (decisionIdOrKey: string, nextName: string) => void;
   onOpenDecision?: (decisionId: string) => void;
+  onOpenDrd?: (
+    drdId?: string,
+    nodeKind?: 'decision' | 'inputData' | 'knowledgeSource',
+    nodeId?: string
+  ) => void;
   onOpenProcess?: (
     processId: string,
     subProcessId?: string | null,
@@ -118,6 +130,7 @@ export function SchemaWorkbench({
   onRenameVariableFriendlyName,
   onRenameLinkedDecision,
   onOpenDecision,
+  onOpenDrd,
   onOpenProcess,
   onRequestReferenceCheck,
   onConvertToDatabaseTables,
@@ -137,9 +150,18 @@ export function SchemaWorkbench({
   const [activeEditGroup, setActiveEditGroup] = useState<string | null>(null);
   const [conversionNotice, setConversionNotice] = useState<{
     targetPath: string;
-    tableNames: string[];
+    createdNames: string[];
+    updatedNames: string[];
     updatedRefCount: number;
   } | null>(null);
+  const [usageModalTarget, setUsageModalTarget] = useState<{
+    title: string;
+    path: string;
+    kindLabel: string;
+    mode: 'variable' | 'databaseColumn' | 'databaseTable';
+    dbSourceId?: string;
+  } | null>(null);
+  const [usageFilter, setUsageFilter] = useState('');
   const frozenOrdersRef = useRef<Record<string, string[]>>({});
   const autoIdSessionRef = useRef<string | null>(null);
   const focusBaselineRef = useRef<Record<string, string>>({});
@@ -155,6 +177,54 @@ export function SchemaWorkbench({
     maxWidth: 720,
     side: 'right',
   });
+
+  const projectSnapshot: WorkspaceProject = useMemo(
+    () => ({
+      id: 'schema_view',
+      name: '',
+      description: '',
+      updatedAt: '',
+      schema,
+      databaseSources,
+      dmnModel: dmnModel || {
+        id: 'empty_dmn',
+        name: '',
+        namespace: '',
+        decisions: [],
+        inputData: [],
+        knowledgeSources: [],
+        requirements: [],
+      },
+      processes,
+      activeProcessId: processes[0]?.id || '',
+      activeDecisionId: dmnModel?.decisions[0]?.id || '',
+    }),
+    [schema, databaseSources, dmnModel, processes]
+  );
+
+  const usageModalSummary = useMemo(() => {
+    if (!usageModalTarget) return null;
+    return analyzeVariableUsages(projectSnapshot, usageModalTarget.path, {
+      mode: usageModalTarget.mode,
+      dbSourceId: usageModalTarget.dbSourceId,
+      includeChildPaths: usageModalTarget.mode === 'variable',
+    });
+  }, [projectSnapshot, usageModalTarget]);
+
+  const navigateToTarget = (target: UsageNavigationTarget) => {
+    if (target.kind === 'decision') {
+      onOpenDecision?.(target.decisionId);
+      setUsageModalTarget(null);
+      return;
+    }
+    if (target.kind === 'drd') {
+      onOpenDrd?.(target.drdId, target.nodeKind, target.nodeId);
+      setUsageModalTarget(null);
+      return;
+    }
+    onOpenProcess?.(target.processId, target.subProcessId, target.nodeId);
+    setUsageModalTarget(null);
+  };
 
   // Sync visual schema changes -> JSON Schema editor
   useEffect(() => {
@@ -284,10 +354,11 @@ export function SchemaWorkbench({
   const handleConvertToDbTables = (fieldId: string) => {
     if (!onConvertToDatabaseTables) return;
     const res = onConvertToDatabaseTables(fieldId);
-    if (res && res.createdTables.length > 0) {
+    if (res && (res.createdTables.length > 0 || res.updatedTables.length > 0)) {
       setConversionNotice({
         targetPath: res.targetPath,
-        tableNames: res.createdTables.map((t) => t.tableName),
+        createdNames: res.createdTables.map((t) => t.tableName),
+        updatedNames: res.updatedTables.map((t) => t.tableName),
         updatedRefCount: res.updatedRefCount,
       });
     }
@@ -520,6 +591,21 @@ export function SchemaWorkbench({
           parts.push(db.name || '', db.tableName || '');
         }
       } else {
+        const usage = analyzeVariableUsages(projectSnapshot, fullPath, {
+          mode: 'variable',
+          includeChildPaths: true,
+        });
+        if (usage.primaryWriter) {
+          parts.push(
+            usage.primaryWriter.objectName,
+            usage.primaryWriter.objectKind,
+            usage.primaryWriter.roleLabel,
+            usage.primaryWriter.contextLabel || ''
+          );
+        }
+        for (const r of usage.readers.slice(0, 3)) {
+          parts.push(r.objectName, r.objectKind);
+        }
         const procTarget = resolveLinkedProcessTarget(field, fullPath);
         if (procTarget) {
           parts.push(
@@ -627,10 +713,10 @@ export function SchemaWorkbench({
             <th className="px-3 py-2 text-left min-w-[165px]">Friendly Name</th>
             <th className="px-3 py-2 text-left min-w-[170px]">Variable Name</th>
             <th className="px-3 py-2 text-left w-32">Type</th>
-            {depth === 0 && <th className="px-3 py-2 text-left w-52 min-w-[190px]">Origin</th>}
+            {depth === 0 && <th className="px-3 py-2 text-left w-56 min-w-[205px]">Origin</th>}
             <th className="px-3 py-2 text-left min-w-[190px]">Default / Options</th>
             <th className="px-2 py-2 text-center w-12">Req</th>
-            <th className="px-3 py-2 text-right w-32">Actions</th>
+            <th className="px-2 py-2 text-right w-px whitespace-nowrap">Actions</th>
           </tr>
         </thead>
         <tbody
@@ -657,13 +743,12 @@ export function SchemaWorkbench({
               depth === 0 && (isGeneratedObj || field.sourceKind === 'dmnOutput')
                 ? resolveLinkedDecision(field, fullPath)
                 : undefined;
-            const linkedProcessTarget =
-              depth === 0 &&
-              !isGeneratedObj &&
-              field.sourceKind !== 'dmnOutput' &&
-              field.sourceKind !== 'database'
-                ? resolveLinkedProcessTarget(field, fullPath)
-                : undefined;
+            const rowUsageSummary = fullPath.trim()
+              ? analyzeVariableUsages(projectSnapshot, fullPath, {
+                  mode: 'variable',
+                  includeChildPaths: true,
+                })
+              : null;
             const hasSubGrid = isFieldExpandable(field);
             const childMatchesSearch =
               Boolean(normalizedQuery) &&
@@ -844,6 +929,55 @@ export function SchemaWorkbench({
                         onBlur={() => {
                           const baseline = focusBaselineRef.current[`var:${field.id}`];
                           delete focusBaselineRef.current[`var:${field.id}`];
+                          if (!isLinkedOutputContainer && field.name.includes('.')) {
+                            const expanded = expandDottedFieldNameInSchema(
+                              schema,
+                              field.id,
+                              field.name
+                            );
+                            if (expanded) {
+                              onChangeSchema(expanded.schema);
+                              if (baseline && baseline !== expanded.expandedPath) {
+                                triggerRenameCheck(
+                                  'variablePath',
+                                  baseline,
+                                  expanded.expandedPath,
+                                  field.friendlyName || expanded.expandedPath,
+                                  () => {}
+                                );
+                              }
+                              return;
+                            }
+                          }
+                          const trimmedName = field.name.trim();
+                          const duplicateSibling =
+                            !isLinkedOutputContainer && trimmedName
+                              ? fields.find(
+                                  (s) =>
+                                    s.id !== field.id &&
+                                    !isGeneratedOutputObject(s) &&
+                                    s.name.trim().toLowerCase() === trimmedName.toLowerCase()
+                                )
+                              : undefined;
+                          if (duplicateSibling) {
+                            const canonicalPath = parentPath
+                              ? `${parentPath}.${duplicateSibling.name.trim()}`
+                              : duplicateSibling.name.trim();
+                            onChangeSchema({
+                              ...schema,
+                              fields: mergeSchemaFieldTrees(schema.fields),
+                            });
+                            if (baseline && baseline !== canonicalPath) {
+                              triggerRenameCheck(
+                                'variablePath',
+                                baseline,
+                                canonicalPath,
+                                duplicateSibling.friendlyName || duplicateSibling.name,
+                                () => {}
+                              );
+                            }
+                            return;
+                          }
                           const latestPath = parentPath
                             ? `${parentPath}.${field.name}`
                             : field.name;
@@ -1004,57 +1138,82 @@ export function SchemaWorkbench({
                   {depth === 0 && (
                     <td className="p-2">
                       {isGeneratedObj || field.sourceKind === 'dmnOutput' ? (
-                        linkedDecision && onOpenDecision ? (
-                          <button
-                            type="button"
-                            onClick={() => onOpenDecision(linkedDecision.id)}
-                            title={`Open ${
-                              linkedDecision.decisionKind === 'literalExpression'
-                                ? 'Expression (FEEL)'
-                                : 'DMN Table'
-                            }: ${linkedDecision.name || linkedDecision.decisionKey}`}
-                            className="group w-full max-w-[210px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded transition-colors cursor-pointer"
-                          >
-                            {linkedDecision.decisionKind === 'literalExpression' ? (
-                              <ExpressionBracesIcon size={13} className="mt-0.5" />
-                            ) : (
-                              <DmnTableIcon size={13} className="mt-0.5" />
-                            )}
-                            <span className="flex-1 min-w-0 leading-tight">
-                              <span className="block font-semibold truncate">
-                                {linkedDecision.name || linkedDecision.decisionKey}
+                        (() => {
+                          const bpmnWriters = (rowUsageSummary?.writers || []).filter(
+                            (w) => w.target.kind === 'process'
+                          );
+                          const primaryBpmnUpdater = bpmnWriters[0];
+                          return linkedDecision && onOpenDecision ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDecision(linkedDecision.id)}
+                              title={`Open ${
+                                linkedDecision.decisionKind === 'literalExpression'
+                                  ? 'FEEL Expression'
+                                  : 'DMN Table'
+                              }: ${linkedDecision.name || linkedDecision.decisionKey}${
+                                primaryBpmnUpdater
+                                  ? ` — also updated by ${primaryBpmnUpdater.objectKind} "${primaryBpmnUpdater.objectName}" (${primaryBpmnUpdater.roleLabel})`
+                                  : ''
+                              }`}
+                              className="group w-full max-w-[235px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded transition-colors cursor-pointer"
+                            >
+                              {linkedDecision.decisionKind === 'literalExpression' ? (
+                                <ExpressionBracesIcon size={13} className="mt-0.5 shrink-0" />
+                              ) : (
+                                <DmnTableIcon size={13} className="mt-0.5 shrink-0" />
+                              )}
+                              <span className="flex-1 min-w-0 leading-tight">
+                                <span className="block font-semibold truncate">
+                                  {linkedDecision.name || linkedDecision.decisionKey}
+                                </span>
+                                <span className="block text-[10px] text-violet-600/85 truncate">
+                                  {linkedDecision.decisionKind === 'literalExpression'
+                                    ? 'FEEL Expression · Computes output'
+                                    : field.type === 'object'
+                                    ? 'DMN Table · Output object'
+                                    : 'DMN Table · Produces output'}
+                                </span>
+                                {primaryBpmnUpdater && (
+                                  <span className="block text-[10px] text-violet-700/90 truncate">
+                                    {primaryBpmnUpdater.role === 'updates'
+                                      ? `Updated by ${primaryBpmnUpdater.objectKind}: ${primaryBpmnUpdater.objectName}`
+                                      : `Mapped by ${primaryBpmnUpdater.objectName}`}
+                                    {bpmnWriters.length > 1 ? ` (+${bpmnWriters.length - 1})` : ''}
+                                  </span>
+                                )}
                               </span>
-                              <span className="block text-[10px] text-violet-600/80 truncate">
-                                {field.type === 'object'
-                                  ? 'Output Object'
-                                  : linkedDecision.decisionKind === 'literalExpression'
-                                  ? 'Expression Output'
-                                  : 'DMN Output'}
+                              <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
+                            </button>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded">
+                              <Lock className="w-3 h-3 shrink-0" />
+                              <span>
+                                {field.type === 'object' ? 'DMN Output Object' : 'DMN Output'}
                               </span>
                             </span>
-                            <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
-                          </button>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded">
-                            <Lock className="w-3 h-3 shrink-0" />
-                            <span>
-                              {field.type === 'object' ? 'Output Object' : 'DMN Output'}
-                            </span>
-                          </span>
-                        )
+                          );
+                        })()
                       ) : field.sourceKind === 'database' ? (
                         (() => {
                           const linkedDb = field.sourceRef
                             ? databaseSources.find((db) => db.id === field.sourceRef)
                             : undefined;
+                          const dbWriter = rowUsageSummary?.primaryWriter;
                           return (
                             <div className="space-y-1">
                               {linkedDb ? (
                                 <button
                                   type="button"
                                   onClick={() => setSubTab('databases')}
-                                  title={`Open Database Source: ${linkedDb.name} (${linkedDb.tableName})`}
-                                  className="group w-full max-w-[210px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded transition-colors cursor-pointer"
+                                  title={`Open Database Source: ${linkedDb.name} (${linkedDb.tableName}${
+                                    field.dbColumn ? `.${field.dbColumn}` : ''
+                                  })${
+                                    dbWriter
+                                      ? ` — populated/updated by ${dbWriter.objectKind} "${dbWriter.objectName}"`
+                                      : ''
+                                  }`}
+                                  className="group w-full max-w-[235px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded transition-colors cursor-pointer"
                                 >
                                   <Database className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
                                   <span className="flex-1 min-w-0 leading-tight">
@@ -1063,7 +1222,13 @@ export function SchemaWorkbench({
                                     </span>
                                     <span className="block text-[10px] text-amber-700/85 truncate">
                                       DB · {linkedDb.tableName}
+                                      {field.dbColumn ? `.${field.dbColumn}` : ''}
                                     </span>
+                                    {dbWriter && (
+                                      <span className="block text-[10px] text-amber-800/90 truncate">
+                                        {dbWriter.objectKind}: {dbWriter.objectName}
+                                      </span>
+                                    )}
                                   </span>
                                   <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
                                 </button>
@@ -1083,7 +1248,7 @@ export function SchemaWorkbench({
                                     })),
                                   })
                                 }
-                                className="w-full max-w-[210px] px-1.5 py-1 text-[11px] bg-white border border-slate-200 rounded text-slate-700"
+                                className="w-full max-w-[235px] px-1.5 py-1 text-[11px] bg-white border border-slate-200 rounded text-slate-700"
                               >
                                 <option value="">Select DB...</option>
                                 {sortByAlpha(
@@ -1098,45 +1263,151 @@ export function SchemaWorkbench({
                             </div>
                           );
                         })()
-                      ) : linkedProcessTarget && onOpenProcess ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenProcess(
-                              linkedProcessTarget.process.id,
-                              linkedProcessTarget.subProcessId,
-                              linkedProcessTarget.node?.id
-                            )
+                      ) : (() => {
+                          const primaryWriter = rowUsageSummary?.primaryWriter;
+                          const allWriters = rowUsageSummary?.writers || [];
+                          const drdInput = rowUsageSummary?.readers.find(
+                            (r) => r.target.kind === 'drd' && r.target.nodeKind === 'inputData'
+                          );
+                          const firstReader = rowUsageSummary?.readers[0];
+
+                          if (primaryWriter) {
+                            const extraWriters = allWriters.length - 1;
+                            const nestedSubPath =
+                              primaryWriter.matchedPath !== fullPath &&
+                              primaryWriter.matchedPath.startsWith(`${fullPath}.`)
+                                ? primaryWriter.matchedPath.slice(fullPath.length + 1)
+                                : '';
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => navigateToTarget(primaryWriter.target)}
+                                title={`${primaryWriter.objectKind} "${primaryWriter.objectName}" (${primaryWriter.roleLabel})${
+                                  primaryWriter.contextLabel
+                                    ? ` in ${primaryWriter.contextLabel}`
+                                    : ''
+                                } — ${primaryWriter.detail}${
+                                  extraWriters > 0
+                                    ? ` (+${extraWriters} other ${
+                                        extraWriters === 1 ? 'object updates' : 'objects update'
+                                      } this)`
+                                    : ''
+                                }`}
+                                className="group w-full max-w-[235px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer"
+                              >
+                                {primaryWriter.target.kind === 'decision' ? (
+                                  <DmnTableIcon size={13} className="mt-0.5 shrink-0" />
+                                ) : (
+                                  <Workflow className="w-3.5 h-3.5 shrink-0 mt-0.5 text-blue-600" />
+                                )}
+                                <span className="flex-1 min-w-0 leading-tight">
+                                  <span className="block font-semibold truncate">
+                                    {primaryWriter.objectName}
+                                  </span>
+                                  <span className="block text-[10px] text-blue-700/85 truncate">
+                                    {primaryWriter.objectKind} · {primaryWriter.roleLabel}
+                                  </span>
+                                  {(nestedSubPath || extraWriters > 0 || processes.length > 1) && (
+                                    <span className="block text-[10px] text-blue-600/80 truncate">
+                                      {nestedSubPath ? `Sets .${nestedSubPath}` : ''}
+                                      {nestedSubPath && extraWriters > 0 ? ' · ' : ''}
+                                      {extraWriters > 0
+                                        ? `+${extraWriters} more writer${extraWriters === 1 ? '' : 's'}`
+                                        : !nestedSubPath && primaryWriter.contextLabel
+                                        ? primaryWriter.contextLabel
+                                        : ''}
+                                    </span>
+                                  )}
+                                </span>
+                                <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
+                              </button>
+                            );
                           }
-                          title={`Open BPMN Process: ${
-                            linkedProcessTarget.process.name ||
-                            linkedProcessTarget.process.processKey
-                          }${
-                            linkedProcessTarget.node?.name
-                              ? ` (${linkedProcessTarget.node.name})`
-                              : ''
-                          }`}
-                          className="group w-full max-w-[210px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer"
-                        >
-                          <Workflow className="w-3.5 h-3.5 shrink-0 mt-0.5 text-blue-600" />
-                          <span className="flex-1 min-w-0 leading-tight">
-                            <span className="block font-semibold truncate">
-                              {linkedProcessTarget.process.name ||
-                                linkedProcessTarget.process.processKey}
-                            </span>
-                            <span className="block text-[10px] text-blue-600/80 truncate">
-                              {linkedProcessTarget.node?.name
-                                ? `Process Var · ${linkedProcessTarget.node.name}`
-                                : 'Process Var'}
-                            </span>
-                          </span>
-                          <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
-                        </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded">
-                          <span>Process Var</span>
-                        </span>
-                      )}
+
+                          if (drdInput) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenDrd
+                                    ? navigateToTarget(drdInput.target)
+                                    : setUsageModalTarget({
+                                        title: field.friendlyName || field.name,
+                                        path: fullPath,
+                                        kindLabel: 'Variable',
+                                        mode: 'variable',
+                                      })
+                                }
+                                title={`Supplied as external input by DRD Input Data "${drdInput.objectName}" (${drdInput.detail}). No task creates or modifies this value.`}
+                                className="group w-full max-w-[235px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded transition-colors cursor-pointer"
+                              >
+                                <GitBranch className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-700" />
+                                <span className="flex-1 min-w-0 leading-tight">
+                                  <span className="block font-semibold truncate">
+                                    {drdInput.objectName}
+                                  </span>
+                                  <span className="block text-[10px] text-emerald-700/90 truncate">
+                                    DRD Input Data · External input
+                                  </span>
+                                  <span className="block text-[10px] text-emerald-700/75 truncate">
+                                    No task writes · Used in {rowUsageSummary?.readers.length || 1} obj
+                                  </span>
+                                </span>
+                                <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
+                              </button>
+                            );
+                          }
+
+                          if (firstReader) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => navigateToTarget(firstReader.target)}
+                                title={`No task or DMN creates/updates "${fullPath}" — supplied as external Process Input and read by ${firstReader.objectKind} "${firstReader.objectName}"`}
+                                className="group w-full max-w-[235px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-slate-700 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded transition-colors cursor-pointer"
+                              >
+                                <Workflow className="w-3.5 h-3.5 shrink-0 mt-0.5 text-slate-500" />
+                                <span className="flex-1 min-w-0 leading-tight">
+                                  <span className="block font-semibold truncate">
+                                    External / Process Input
+                                  </span>
+                                  <span className="block text-[10px] text-slate-600 truncate">
+                                    Read by {firstReader.objectKind}: {firstReader.objectName}
+                                    {(rowUsageSummary?.readers.length || 0) > 1
+                                      ? ` (+${(rowUsageSummary?.readers.length || 1) - 1})`
+                                      : ''}
+                                  </span>
+                                </span>
+                                <ArrowUpRight className="w-3 h-3 shrink-0 mt-0.5 opacity-60 group-hover:opacity-100" />
+                              </button>
+                            );
+                          }
+
+                          return (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setUsageModalTarget({
+                                  title: field.friendlyName || field.name,
+                                  path: fullPath,
+                                  kindLabel: 'Variable',
+                                  mode: 'variable',
+                                })
+                              }
+                              title={`"${fullPath}" is not yet created, updated, or referenced by any task, DMN, or DRD object.`}
+                              className="w-full max-w-[235px] inline-flex items-start gap-1.5 px-2 py-1 text-left text-[11px] text-slate-500 bg-slate-50 hover:bg-slate-100 border border-dashed border-slate-300 rounded transition-colors cursor-pointer"
+                            >
+                              <span className="flex-1 min-w-0 leading-tight">
+                                <span className="block font-medium text-slate-600 truncate">
+                                  Unassigned Variable
+                                </span>
+                                <span className="block text-[10px] text-slate-400 truncate">
+                                  No creator or usage yet
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })()}
                     </td>
                   )}
 
@@ -1284,14 +1555,48 @@ export function SchemaWorkbench({
                   </td>
 
                   {/* Actions */}
-                  <td className="p-2 text-right">
-                    <div className="inline-flex items-center justify-end gap-1">
-                      {hasSubGrid && !isGeneratedObj && onConvertToDatabaseTables && (
+                  <td className="px-2 py-2 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center justify-end gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUsageFilter('');
+                          setUsageModalTarget({
+                            title: field.friendlyName || field.name,
+                            path: fullPath,
+                            kindLabel: depth === 0 ? 'Variable' : 'Nested Property',
+                            mode: 'variable',
+                          });
+                        }}
+                        title={`Find all objects using "${fullPath}" (${
+                          rowUsageSummary?.writers.length || 0
+                        } create/update, ${rowUsageSummary?.readers.length || 0} read/input)`}
+                        aria-label={`Find all usages of ${fullPath}`}
+                        className={`px-1 py-0.5 rounded cursor-pointer inline-flex items-center gap-0.5 text-[11px] font-medium transition-colors ${
+                          rowUsageSummary && rowUsageSummary.totalUsages > 0
+                            ? 'text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200'
+                            : 'text-slate-400 hover:text-slate-700 hover:bg-slate-100 border border-transparent'
+                        }`}
+                      >
+                        <Search className="w-3 h-3 shrink-0" />
+                        {rowUsageSummary && rowUsageSummary.totalUsages > 0 && (
+                          <span className="tabular-nums leading-none">
+                            {rowUsageSummary.totalUsages}
+                          </span>
+                        )}
+                      </button>
+                      {(hasSubGrid || depth > 0) && !isGeneratedObj && onConvertToDatabaseTables && (
                         <button
                           type="button"
                           onClick={() => handleConvertToDbTables(field.id)}
                           className="p-1 text-amber-700 hover:text-amber-900 hover:bg-amber-50 rounded cursor-pointer"
-                          title={`Convert "${fullPath}" and its nested objects to linked Database Tables`}
+                          title={
+                            hasSubGrid
+                              ? `Convert "${fullPath}" and its nested objects to linked Database Tables (merges into existing tables when present)`
+                              : `Map "${fullPath}" to existing or new linked Database Tables (adds column to "${
+                                  parentPath.split('.').pop() || 'table'
+                                }")`
+                          }
                           aria-label={`Convert ${field.name} to database tables`}
                         >
                           <Database className="w-3.5 h-3.5" />
@@ -1301,7 +1606,7 @@ export function SchemaWorkbench({
                         <button
                           type="button"
                           onClick={() => addChildField(field.id)}
-                          className="px-1.5 py-1 text-[11px] font-medium text-blue-600 hover:bg-blue-50 rounded cursor-pointer inline-flex items-center gap-0.5"
+                          className="px-1 py-0.5 text-[11px] font-medium text-blue-600 hover:bg-blue-50 rounded cursor-pointer inline-flex items-center gap-0.5"
                           title="Add nested property"
                         >
                           <Plus className="w-3 h-3" />
@@ -1534,10 +1839,45 @@ export function SchemaWorkbench({
                   <div className="flex items-center gap-2 min-w-0">
                     <Database className="w-4 h-4 text-amber-700 shrink-0" />
                     <span>
-                      Converted <strong className="font-mono">{conversionNotice.targetPath}</strong>{' '}
-                      into <strong>{conversionNotice.tableNames.length}</strong> linked database{' '}
-                      {conversionNotice.tableNames.length === 1 ? 'table' : 'tables'} (
-                      <span className="font-mono">{conversionNotice.tableNames.join(', ')}</span>)
+                      {conversionNotice.createdNames.length > 0 &&
+                      conversionNotice.updatedNames.length > 0 ? (
+                        <>
+                          Mapped <strong className="font-mono">{conversionNotice.targetPath}</strong>
+                          : created <strong>{conversionNotice.createdNames.length}</strong>{' '}
+                          {conversionNotice.createdNames.length === 1 ? 'table' : 'tables'} (
+                          <span className="font-mono">
+                            {conversionNotice.createdNames.join(', ')}
+                          </span>
+                          ) and updated <strong>{conversionNotice.updatedNames.length}</strong>{' '}
+                          existing{' '}
+                          {conversionNotice.updatedNames.length === 1 ? 'table' : 'tables'} (
+                          <span className="font-mono">
+                            {conversionNotice.updatedNames.join(', ')}
+                          </span>
+                          )
+                        </>
+                      ) : conversionNotice.updatedNames.length > 0 ? (
+                        <>
+                          Added <strong className="font-mono">{conversionNotice.targetPath}</strong>{' '}
+                          to existing database{' '}
+                          {conversionNotice.updatedNames.length === 1 ? 'table' : 'tables'} (
+                          <span className="font-mono">
+                            {conversionNotice.updatedNames.join(', ')}
+                          </span>
+                          )
+                        </>
+                      ) : (
+                        <>
+                          Converted{' '}
+                          <strong className="font-mono">{conversionNotice.targetPath}</strong> into{' '}
+                          <strong>{conversionNotice.createdNames.length}</strong> linked database{' '}
+                          {conversionNotice.createdNames.length === 1 ? 'table' : 'tables'} (
+                          <span className="font-mono">
+                            {conversionNotice.createdNames.join(', ')}
+                          </span>
+                          )
+                        </>
+                      )}
                       {conversionNotice.updatedRefCount > 0
                         ? ` and updated ${conversionNotice.updatedRefCount} reference(s)`
                         : ''}
@@ -1646,12 +1986,19 @@ export function SchemaWorkbench({
                       No database sources matching &ldquo;{searchQuery.trim()}&rdquo;.
                     </div>
                   ) : (
-                    orderedDbs.map((db) => (
+                    orderedDbs.map((db) => {
+                      const dbTableUsage = db.tableName.trim()
+                        ? analyzeVariableUsages(projectSnapshot, db.tableName.trim(), {
+                            mode: 'databaseTable',
+                            dbSourceId: db.id,
+                          })
+                        : null;
+                      return (
                       <div
                         key={db.id}
                         className="border border-slate-200 rounded-lg p-4 space-y-3 bg-white"
                       >
-                        <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center justify-between gap-2">
                       <input
                         type="text"
                         value={db.name}
@@ -1718,12 +2065,42 @@ export function SchemaWorkbench({
                       />
                       <button
                         type="button"
+                        onClick={() => {
+                          setUsageFilter('');
+                          setUsageModalTarget({
+                            title: db.name || db.tableName,
+                            path: db.tableName.trim() || db.name,
+                            kindLabel: 'Database Table',
+                            mode: 'databaseTable',
+                            dbSourceId: db.id,
+                          });
+                        }}
+                        title={`Find all objects using "${db.name || db.tableName}" (${
+                          dbTableUsage?.writers.length || 0
+                        } create/update, ${dbTableUsage?.readers.length || 0} read/input)`}
+                        aria-label={`Find all usages of database ${db.name || db.tableName}`}
+                        className={`px-2 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 ${
+                          dbTableUsage && dbTableUsage.totalUsages > 0
+                            ? 'text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200'
+                            : 'text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200'
+                        }`}
+                      >
+                        <Search className="w-3.5 h-3.5" />
+                        <span>Usages</span>
+                        {dbTableUsage && dbTableUsage.totalUsages > 0 && (
+                          <span className="px-1 py-0.5 text-[10px] leading-none rounded bg-white/80 border border-blue-200 tabular-nums">
+                            {dbTableUsage.totalUsages}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
                         onClick={() =>
                           onChangeDatabaseSources(
                             databaseSources.filter((item) => item.id !== db.id)
                           )
                         }
-                        className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                        className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
                         aria-label={`Delete ${db.name}`}
                       >
                         <Trash2 className="w-4 h-4" />
@@ -1834,6 +2211,58 @@ export function SchemaWorkbench({
                       </div>
                     </div>
 
+                    {dbTableUsage && dbTableUsage.totalUsages > 0 && (
+                      <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-md flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="font-semibold text-slate-600 mr-1">
+                          Created / Updated by:
+                        </span>
+                        {dbTableUsage.writers.length > 0 ? (
+                          dbTableUsage.writers.map((w) => (
+                            <button
+                              key={w.id}
+                              type="button"
+                              onClick={() => navigateToTarget(w.target)}
+                              title={`${w.objectKind} "${w.objectName}" (${w.roleLabel}) — ${w.detail}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-medium cursor-pointer"
+                            >
+                              <Workflow className="w-3 h-3 shrink-0" />
+                              <span>
+                                {w.objectKind}: {w.objectName}
+                              </span>
+                              <span className="text-blue-600/80">({w.roleLabel})</span>
+                              <ArrowUpRight className="w-3 h-3 shrink-0 opacity-70" />
+                            </button>
+                          ))
+                        ) : (
+                          <span className="text-slate-500 italic">
+                            External / static lookup (no task creates or updates rows)
+                          </span>
+                        )}
+                        {dbTableUsage.readers.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setUsageFilter('');
+                              setUsageModalTarget({
+                                title: db.name || db.tableName,
+                                path: db.tableName.trim() || db.name,
+                                kindLabel: 'Database Table',
+                                mode: 'databaseTable',
+                                dbSourceId: db.id,
+                              });
+                            }}
+                            className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 font-medium cursor-pointer"
+                          >
+                            <Search className="w-3 h-3" />
+                            <span>
+                              {dbTableUsage.readers.length} input/DRD{' '}
+                              {dbTableUsage.readers.length === 1 ? 'usage' : 'usages'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     <div>
                       <label className="block text-[11px] font-medium text-slate-600 mb-1.5">
                         Table Grid &amp; Sample Data
@@ -1880,10 +2309,22 @@ export function SchemaWorkbench({
                                   </th>
                                   {columns.map((col, colIdx) => {
                                     const isLastCol = colIdx === columns.length - 1;
+                                    const colPath =
+                                      db.tableName.trim() && col.name.trim()
+                                        ? `${db.tableName.trim()}.${col.name.trim()}`
+                                        : '';
+                                    const colUsage = colPath
+                                      ? analyzeVariableUsages(projectSnapshot, colPath, {
+                                          mode: 'databaseColumn',
+                                          dbSourceId: db.id,
+                                          includeChildPaths: false,
+                                        })
+                                      : null;
+                                    const colWriter = colUsage?.primaryWriter;
                                     return (
                                       <th
                                         key={col.id}
-                                        className="min-w-[170px] p-0 text-left align-top border-r border-slate-200 bg-slate-50"
+                                        className="min-w-[195px] p-0 text-left align-top border-r border-slate-200 bg-slate-50"
                                       >
                                         <div className="flex items-stretch h-full">
                                           <div className="flex-1 min-w-0 p-2 space-y-1.5">
@@ -1908,6 +2349,45 @@ export function SchemaWorkbench({
                                                 aria-label="Database column friendly name"
                                                 className="flex-1 min-w-0 px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
                                               />
+                                              <button
+                                                type="button"
+                                                disabled={!colPath}
+                                                onClick={() => {
+                                                  if (!colPath) return;
+                                                  setUsageFilter('');
+                                                  setUsageModalTarget({
+                                                    title: col.friendlyName || col.name,
+                                                    path: colPath,
+                                                    kindLabel: 'Database Field',
+                                                    mode: 'databaseColumn',
+                                                    dbSourceId: db.id,
+                                                  });
+                                                }}
+                                                title={
+                                                  colPath
+                                                    ? `Find all objects using "${colPath}" (${
+                                                        colUsage?.writers.length || 0
+                                                      } create/update, ${
+                                                        colUsage?.readers.length || 0
+                                                      } read/input)`
+                                                    : 'Enter a column name to search usages'
+                                                }
+                                                aria-label={`Find usages of ${
+                                                  colPath || `column ${colIdx + 1}`
+                                                }`}
+                                                className={`px-1.5 py-1 rounded cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed inline-flex items-center gap-0.5 text-[10px] font-semibold shrink-0 transition-colors ${
+                                                  colUsage && colUsage.totalUsages > 0
+                                                    ? 'text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200'
+                                                    : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 border border-transparent'
+                                                }`}
+                                              >
+                                                <Search className="w-3 h-3 shrink-0" />
+                                                {colUsage && colUsage.totalUsages > 0 && (
+                                                  <span className="tabular-nums leading-none">
+                                                    {colUsage.totalUsages}
+                                                  </span>
+                                                )}
+                                              </button>
                                               <button
                                                 type="button"
                                                 disabled={columns.length <= 1}
@@ -2045,6 +2525,28 @@ export function SchemaWorkbench({
                                                 </option>
                                               ))}
                                             </select>
+                                            {colWriter ? (
+                                              <button
+                                                type="button"
+                                                onClick={() => navigateToTarget(colWriter.target)}
+                                                title={`${colWriter.objectKind} "${colWriter.objectName}" (${colWriter.roleLabel}) — ${colWriter.detail}`}
+                                                className="w-full px-1.5 py-0.5 text-left text-[10px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded flex items-center gap-1 cursor-pointer truncate"
+                                              >
+                                                <Workflow className="w-2.5 h-2.5 shrink-0" />
+                                                <span className="truncate flex-1">
+                                                  {colWriter.objectKind}: {colWriter.objectName}
+                                                </span>
+                                                {(colUsage?.writers.length || 0) > 1 && (
+                                                  <span className="shrink-0 text-blue-600">
+                                                    +{(colUsage?.writers.length || 1) - 1}
+                                                  </span>
+                                                )}
+                                              </button>
+                                            ) : !(colUsage && colUsage.readers.length > 0) ? (
+                                              <div className="px-1 py-0.5 text-[10px] font-normal text-slate-400 truncate">
+                                                Static lookup field
+                                              </div>
+                                            ) : null}
                                           </div>
                                           {isLastCol && (
                                             <button
@@ -2196,7 +2698,8 @@ export function SchemaWorkbench({
                       })()}
                     </div>
                   </div>
-                ))
+                      );
+                    })
               )}
             </div>
               );
@@ -2254,6 +2757,227 @@ export function SchemaWorkbench({
           )}
         </div>
       </div>
+
+      {usageModalTarget && usageModalSummary && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setUsageModalTarget(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[82vh] bg-white border border-slate-200 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-start justify-between gap-3 bg-slate-50/70">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Search className="w-4 h-4 text-blue-600 shrink-0" />
+                  <h3 className="font-display text-sm font-semibold text-slate-900 truncate">
+                    Usages of &ldquo;{usageModalTarget.title}&rdquo;
+                  </h3>
+                  <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded bg-slate-200/80 text-slate-700">
+                    {usageModalTarget.kindLabel}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs font-mono text-slate-600 truncate">
+                  {usageModalTarget.path}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUsageModalTarget(null)}
+                aria-label="Close usage search dialog"
+                className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-2.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-3 text-slate-600">
+                <span>
+                  <strong className="text-blue-700 tabular-nums">
+                    {usageModalSummary.writers.length}
+                  </strong>{' '}
+                  {usageModalSummary.writers.length === 1
+                    ? 'object creates / updates'
+                    : 'objects create / update'}
+                </span>
+                <span className="text-slate-300">·</span>
+                <span>
+                  <strong className="text-slate-900 tabular-nums">
+                    {usageModalSummary.readers.length}
+                  </strong>{' '}
+                  {usageModalSummary.readers.length === 1
+                    ? 'object uses as input / DRD'
+                    : 'objects use as input / DRD'}
+                </span>
+              </div>
+              {usageModalSummary.totalUsages > 4 && (
+                <div className="relative">
+                  <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={usageFilter}
+                    onChange={(e) => setUsageFilter(e.target.value)}
+                    placeholder="Filter objects..."
+                    className="pl-6 pr-2 py-1 text-[11px] border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {usageModalSummary.totalUsages === 0 ? (
+                <div className="py-10 text-center border border-dashed border-slate-200 rounded-lg">
+                  <Search className="w-6 h-6 text-slate-300 mx-auto mb-2" />
+                  <p className="text-sm font-medium text-slate-700">
+                    No objects reference this{' '}
+                    {usageModalTarget.kindLabel.toLowerCase()} yet
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Bind it in a BPMN Task input/output mapping, User Task form, DMN Table, FEEL Expression, or DRD node to see usages here.
+                  </p>
+                </div>
+              ) : (
+                (() => {
+                  const q = usageFilter.trim().toLowerCase();
+                  const filterList = (list: VariableUsageEntry[]) =>
+                    q
+                      ? list.filter((item) =>
+                          [
+                            item.objectName,
+                            item.objectKind,
+                            item.roleLabel,
+                            item.contextLabel || '',
+                            item.detail,
+                            item.matchedPath,
+                          ].some((txt) => txt.toLowerCase().includes(q))
+                        )
+                      : list;
+
+                  const filteredWriters = filterList(usageModalSummary.writers);
+                  const filteredReaders = filterList(usageModalSummary.readers);
+
+                  const renderUsageRow = (
+                    entry: VariableUsageEntry,
+                    variant: 'writer' | 'reader'
+                  ) => {
+                    const canOpen =
+                      (entry.target.kind === 'decision' && Boolean(onOpenDecision)) ||
+                      (entry.target.kind === 'drd' && Boolean(onOpenDrd)) ||
+                      (entry.target.kind === 'process' && Boolean(onOpenProcess));
+                    return (
+                      <div
+                        key={entry.id}
+                        className={`p-3 rounded-lg border flex items-start justify-between gap-3 ${
+                          variant === 'writer'
+                            ? 'bg-blue-50/40 border-blue-200'
+                            : 'bg-white border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <div className="mt-0.5 shrink-0">
+                            {entry.target.kind === 'decision' ? (
+                              entry.objectKind === 'FEEL Expression' ? (
+                                <ExpressionBracesIcon size={15} className="text-violet-600" />
+                              ) : (
+                                <DmnTableIcon size={15} className="text-violet-600" />
+                              )
+                            ) : entry.target.kind === 'drd' ? (
+                              <GitBranch className="w-4 h-4 text-emerald-700" />
+                            ) : (
+                              <Workflow className="w-4 h-4 text-blue-600" />
+                            )}
+                          </div>
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-semibold text-slate-900">
+                                {entry.objectName}
+                              </span>
+                              <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                {entry.objectKind}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
+                                  variant === 'writer'
+                                    ? 'bg-blue-100/80 text-blue-800 border-blue-200'
+                                    : entry.role === 'condition'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : entry.role === 'drd'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-slate-50 text-slate-700 border-slate-200'
+                                }`}
+                              >
+                                {entry.roleLabel}
+                              </span>
+                            </div>
+                            {entry.contextLabel && (
+                              <p className="text-[11px] text-slate-500">
+                                {entry.contextLabel}
+                              </p>
+                            )}
+                            <p className="text-[11px] font-mono text-slate-700 break-words">
+                              {entry.detail}
+                            </p>
+                          </div>
+                        </div>
+                        {canOpen && (
+                          <button
+                            type="button"
+                            onClick={() => navigateToTarget(entry.target)}
+                            className="px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-white hover:bg-blue-50 border border-blue-200 rounded-md inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          >
+                            <span>Open</span>
+                            <ArrowUpRight className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  };
+
+                  return (
+                    <>
+                      <div className="space-y-2">
+                        <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                          Creates / Updates Value ({filteredWriters.length})
+                        </h4>
+                        {filteredWriters.length === 0 ? (
+                          <p className="text-xs text-slate-400 italic py-2">
+                            {usageModalSummary.writers.length === 0
+                              ? 'No task, DMN output, or expression creates or updates this value.'
+                              : 'No matching creator/updater objects.'}
+                          </p>
+                        ) : (
+                          <div className="space-y-2">
+                            {filteredWriters.map((w) => renderUsageRow(w, 'writer'))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="space-y-2">
+                        <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                          Uses as Input / Condition / DRD ({filteredReaders.length})
+                        </h4>
+                        {filteredReaders.length === 0 ? (
+                          <p className="text-xs text-slate-400 italic py-2">
+                            {usageModalSummary.readers.length === 0
+                              ? 'No task input, DMN input, condition, or DRD node reads this value.'
+                              : 'No matching input/condition objects.'}
+                          </p>
+                        ) : (
+                          <div className="space-y-2">
+                            {filteredReaders.map((r) => renderUsageRow(r, 'reader'))}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
