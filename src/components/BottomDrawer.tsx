@@ -241,20 +241,32 @@ export function BottomDrawer({
                   </div>
                   <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
                   <div className="flex items-center gap-1">
-                    {(['all', 'bpmn', 'dmn', 'drd', 'schema'] as const).map((sc) => (
-                      <button
-                        key={sc}
-                        type="button"
-                        onClick={() => setScopeFilter(sc)}
-                        className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer uppercase ${
-                          scopeFilter === sc
-                            ? 'bg-blue-600 text-white'
-                            : 'text-slate-600 hover:bg-slate-100'
-                        }`}
-                      >
-                        {sc}
-                      </button>
-                    ))}
+                    {(['all', 'bpmn', 'dmn', 'drd', 'schema'] as const).map((sc) => {
+                      const activeCls =
+                        sc === 'dmn'
+                          ? 'bg-blue-600 text-white'
+                          : sc === 'drd'
+                          ? 'bg-amber-600 text-white'
+                          : sc === 'schema'
+                          ? 'bg-emerald-600 text-white'
+                          : sc === 'bpmn'
+                          ? 'bg-slate-700 text-white'
+                          : 'bg-slate-900 text-white';
+                      return (
+                        <button
+                          key={sc}
+                          type="button"
+                          onClick={() => setScopeFilter(sc)}
+                          className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer uppercase ${
+                            scopeFilter === sc
+                              ? activeCls
+                              : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          {sc}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -295,7 +307,17 @@ export function BottomDrawer({
                           )}
                           <div className="min-w-0">
                             <p className="font-medium text-slate-900">
-                              <span className="uppercase text-[10px] font-mono text-slate-500 mr-2">
+                              <span
+                                className={`uppercase text-[10px] font-mono px-1.5 py-0.5 rounded border mr-2 ${
+                                  d.scope === 'dmn'
+                                    ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                    : d.scope === 'drd'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : d.scope === 'schema'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-slate-100 text-slate-700 border-slate-300'
+                                }`}
+                              >
                                 {d.scope}
                               </span>
                               {d.title}

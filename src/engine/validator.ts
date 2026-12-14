@@ -11,7 +11,11 @@ import {
   WorkspaceProject,
 } from '../types/model';
 import { mergeConsistencyRules } from './consistencyRules';
-import { sortDecisionsTopologically, validateFeelExpression } from './dmnEvaluator';
+import {
+  analyzeFeelDecisionExpression,
+  sortDecisionsTopologically,
+  validateFeelExpression,
+} from './dmnEvaluator';
 import {
   normalizeBooleanKeywords,
   normalizeDmnBooleanCell,
@@ -671,7 +675,7 @@ function validateDecisionTable(
           title: `Empty DMN input expression "${inp.label || inp.inputVariable || inp.id}"`,
           message: `Input "${inp.label || inp.id}" in "${decision.name}" is set to Expression mode and needs a valid FEEL expression.`,
         });
-      } else {
+      } else if (decision.decisionKind !== 'literalExpression') {
         const knownFns = (dmnModel.businessKnowledgeModels || []).flatMap((b) =>
           [b.name, b.key].filter(Boolean)
         );
@@ -790,6 +794,7 @@ function validateDecisionTable(
   }
 
   if (decision.decisionKind === 'literalExpression') {
+    const analysis = analyzeFeelDecisionExpression(decision, dmnModel, varByPath);
     if (!decision.expressionText || !decision.expressionText.trim()) {
       diagnostics.push({
         id: `diag_expr_empty_${decision.id}`,
@@ -799,19 +804,45 @@ function validateDecisionTable(
         title: `Empty FEEL expression on "${decision.name}"`,
         message: 'Enter a FEEL expression formula for this Expression task.',
       });
-    } else {
-      const knownFns = (dmnModel.businessKnowledgeModels || []).flatMap((b) =>
-        [b.name, b.key].filter(Boolean)
-      );
-      const syntax = validateFeelExpression(decision.expressionText, knownFns);
-      if (!syntax.valid) {
+      for (const issue of analysis.issues) {
         diagnostics.push({
-          id: `diag_expr_syntax_${decision.id}`,
-          severity: 'error',
+          id: issue.id,
+          severity: issue.severity,
           scope: 'dmn',
           targetId: decision.id,
-          title: `Invalid FEEL syntax in "${decision.name}"`,
-          message: syntax.error || 'Unable to parse FEEL expression.',
+          subTargetId: issue.subTargetId,
+          title: issue.title,
+          message: issue.message,
+        });
+      }
+    } else if (!analysis.validSyntax) {
+      diagnostics.push({
+        id: `diag_expr_syntax_${decision.id}`,
+        severity: 'error',
+        scope: 'dmn',
+        targetId: decision.id,
+        title: `Invalid FEEL syntax in "${decision.name}"`,
+        message: analysis.syntaxError || 'Unable to parse FEEL expression.',
+      });
+    } else {
+      for (const issue of analysis.issues) {
+        diagnostics.push({
+          id: issue.id,
+          severity: issue.severity,
+          scope: 'dmn',
+          targetId: decision.id,
+          subTargetId: issue.subTargetId,
+          title: issue.title,
+          message: issue.message,
+          fixAction: issue.suggestedSchemaPath
+            ? {
+                label: `Add Input "${issue.suggestedSchemaPath}"`,
+                kind: 'addDmnInputCol',
+                decisionId: decision.id,
+                schemaPath: issue.suggestedSchemaPath,
+                drawerOnly: true,
+              }
+            : undefined,
         });
       }
     }

@@ -230,7 +230,9 @@ export function TaskCreationModal({
               }}
               className={`flex-1 px-3 py-1.5 text-xs font-medium rounded-md flex items-center justify-center gap-1 cursor-pointer transition-colors ${
                 mode === 'new'
-                  ? 'bg-white text-blue-700 shadow-sm'
+                  ? isExpr
+                    ? 'bg-white text-violet-700 shadow-sm'
+                    : 'bg-white text-blue-700 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -249,7 +251,11 @@ export function TaskCreationModal({
                   <button
                     type="button"
                     onClick={() => setMode('new')}
-                    className="px-3 py-1.5 text-xs font-semibold text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-md cursor-pointer"
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+                      isExpr
+                        ? 'text-violet-700 bg-violet-50 hover:bg-violet-100'
+                        : 'text-blue-600 bg-blue-50 hover:bg-blue-100'
+                    }`}
                   >
                     Create New {isExpr ? 'Expression' : 'DMN Table'}
                   </button>
@@ -290,7 +296,11 @@ export function TaskCreationModal({
                             type="button"
                             onClick={() => setSelectedExistingId(dec.id)}
                             className={`w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
-                              isSel ? 'bg-blue-50 text-blue-900' : 'hover:bg-slate-50'
+                              isSel
+                                ? isExpr
+                                  ? 'bg-violet-50 text-violet-900'
+                                  : 'bg-blue-50 text-blue-900'
+                                : 'hover:bg-slate-50'
                             }`}
                           >
                             <div className="flex items-center gap-2.5 min-w-0">

@@ -196,7 +196,9 @@ export function DecisionRefPicker({
                           }}
                           className={`w-full text-left px-4 py-2.5 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
                             isSelected
-                              ? 'bg-blue-50 text-blue-900'
+                              ? isExpr
+                                ? 'bg-violet-50 text-violet-900'
+                                : 'bg-blue-50 text-blue-900'
                               : 'hover:bg-slate-50'
                           }`}
                         >
@@ -212,7 +214,11 @@ export function DecisionRefPicker({
                                   {dec.name}
                                 </span>
                                 {isSelected && (
-                                  <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                  <Check
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      isExpr ? 'text-violet-600' : 'text-blue-600'
+                                    }`}
+                                  />
                                 )}
                               </div>
                               <p className="text-[11px] font-mono text-slate-500 truncate">

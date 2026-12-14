@@ -6,7 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  FolderOpen,
+  CornerDownRight,
   LayoutGrid,
   MessageSquarePlus,
   Minus,
@@ -14,6 +14,7 @@ import {
   Sparkles,
   Trash2,
   Wand2,
+  Workflow,
 } from 'lucide-react';
 import { reorganiseBpmnProcessLayout } from '../engine/bpmnAutoLayout';
 import { defaultBpmnNodeSize } from '../engine/camundaXml';
@@ -115,7 +116,11 @@ import { TaskDrawingReferencesList } from './TaskDrawingReferencesList';
 import {
   CanvasDecisionGlyph,
   DmnTableIcon,
+  DrdFolderIcon,
   ExpressionBracesIcon,
+  OBJECT_REF_STYLES,
+  ObjectRefIcon,
+  ObjectRefKind,
 } from './TaskIcons';
 import { NewVariableInput, VariablePicker } from './VariablePicker';
 import { BpmnAddCommand } from './WorkspaceSidebar';
@@ -3300,8 +3305,12 @@ export function BpmnWorkbench({
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-slate-50">
       {/* Canvas Action Bar */}
       <div className="px-4 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-xs font-semibold text-slate-800 truncate">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <ObjectRefIcon
+            kind={activeSubProcessNode ? 'subprocess' : 'bpmn'}
+            size={18}
+          />
+          <span className="font-display text-sm font-bold text-slate-900 leading-snug truncate">
             {activeSubProcessNode ? activeSubProcessNode.name : process.name}
           </span>
         </div>
@@ -5548,9 +5557,9 @@ export function BpmnWorkbench({
                             title="Open sub-process drawing"
                             aria-label="Open sub-process drawing"
                             onClick={() => onChangeActiveSubProcessId(selectedNode.id)}
-                            className="p-1.5 rounded text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors cursor-pointer"
+                            className="p-1.5 rounded text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors cursor-pointer"
                           >
-                            <FolderOpen className="w-3.5 h-3.5" />
+                            <CornerDownRight className="w-3.5 h-3.5" />
                           </button>
                         )}
                         {selectedNode.type === 'callActivity' && onJumpToProcess && (
@@ -5564,9 +5573,9 @@ export function BpmnWorkbench({
                             }
                             aria-label="Open called process"
                             onClick={() => calledProc && onJumpToProcess(calledProc.id)}
-                            className="p-1.5 rounded text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                            className="p-1.5 rounded text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                           >
-                            <FolderOpen className="w-3.5 h-3.5" />
+                            <Workflow className="w-3.5 h-3.5" />
                           </button>
                         )}
                         <button
@@ -6314,7 +6323,11 @@ export function BpmnWorkbench({
                         <DmnTableIcon size={14} />
                       ) : effectiveSelectedType === 'expressionTask' ? (
                         <ExpressionBracesIcon size={14} />
-                      ) : undefined
+                      ) : effectiveSelectedType === 'subProcess' ? (
+                        <CornerDownRight className="w-3.5 h-3.5 text-slate-500" />
+                      ) : (
+                        <Workflow className="w-3.5 h-3.5 text-slate-500" />
+                      )
                     }
                     onChange={(nextName) => {
                       const siblingIds = process.nodes
@@ -6593,7 +6606,11 @@ export function BpmnWorkbench({
                           <button
                             type="button"
                             onClick={() => onJumpToDecision(linkedDrdTask.id)}
-                            className="text-blue-600 hover:underline font-medium cursor-pointer"
+                            className={`hover:underline font-medium cursor-pointer ${
+                              linkedDrdTask.decisionKind === 'literalExpression'
+                                ? 'text-violet-700'
+                                : 'text-blue-600'
+                            }`}
                           >
                             {linkedDrdTask.name || linkedDrdTask.decisionKey}
                           </button>{' '}
@@ -6826,12 +6843,16 @@ export function BpmnWorkbench({
                               <button
                                 type="button"
                                 onClick={() => onJumpToDrd(linkedDrd.id, linkedDec.id)}
-                                className="text-blue-600 hover:underline shrink-0 cursor-pointer"
+                                className="inline-flex items-center gap-1 text-amber-700 hover:underline font-medium shrink-0 cursor-pointer"
                               >
-                                DRD: {linkedDrd.name}
+                                <DrdFolderIcon size={11} />
+                                <span>DRD: {linkedDrd.name}</span>
                               </button>
                             ) : (
-                              <span className="shrink-0">DRD: {linkedDrd.name}</span>
+                              <span className="inline-flex items-center gap-1 text-amber-800 shrink-0">
+                                <DrdFolderIcon size={11} />
+                                <span>DRD: {linkedDrd.name}</span>
+                              </span>
                             )}
                           </div>
                         )}
@@ -6945,10 +6966,14 @@ export function BpmnWorkbench({
                               {isExpr || linkedDec.outputs.length <= 1 ? (
                                 <div
                                   title="Derived from Output Parameter below"
-                                  className="w-full px-2 py-1.5 text-xs font-mono text-emerald-800 bg-emerald-50/70 border border-emerald-200 rounded-md truncate"
+                                  className="w-full px-2 py-1.5 text-xs text-emerald-800 bg-emerald-50/70 border border-emerald-200 rounded-md truncate"
                                 >
-                                  {linkedDec.outputs[0]?.schemaPath ||
+                                  {linkedDec.outputs[0]?.label ||
+                                    (linkedDec.outputs[0]?.schemaPath
+                                      ? varByPath.get(linkedDec.outputs[0].schemaPath)?.friendlyName
+                                      : undefined) ||
                                     linkedDec.outputs[0]?.name ||
+                                    linkedDec.outputs[0]?.schemaPath ||
                                     '(unbound)'}
                                 </div>
                               ) : (
@@ -7057,6 +7082,14 @@ export function BpmnWorkbench({
                                     upKs?.name ||
                                     upBkm?.name ||
                                     req.sourceId;
+                                  const depRefKind: ObjectRefKind = upDec
+                                    ? upDec.decisionKind === 'literalExpression'
+                                      ? 'expression'
+                                      : 'dmn'
+                                    : upInp || upBkm || upKs
+                                    ? 'drd'
+                                    : 'unknown';
+                                  const depStyle = OBJECT_REF_STYLES[depRefKind];
                                   const depKind = upDec
                                     ? upDec.decisionKind === 'literalExpression'
                                       ? 'Expression'
@@ -7073,18 +7106,27 @@ export function BpmnWorkbench({
                                       key={req.id}
                                       className="px-2 py-1 bg-slate-50 border border-slate-200 rounded flex items-center justify-between gap-2 text-[11px]"
                                     >
-                                      <span className="truncate text-slate-800">
-                                        {depLabel}
+                                      <span className="flex items-center gap-1.5 min-w-0">
+                                        <ObjectRefIcon kind={depRefKind} size={12} />
+                                        <span className="truncate text-slate-800">
+                                          {depLabel}
+                                        </span>
                                       </span>
                                       <div className="flex items-center gap-1.5 shrink-0">
-                                        <span className="px-1 py-0.5 text-[9px] font-semibold uppercase bg-slate-200/80 text-slate-600 rounded">
+                                        <span
+                                          className={`px-1 py-0.5 text-[9px] font-semibold uppercase border rounded ${depStyle.badgeClass}`}
+                                        >
                                           {depKind}
                                         </span>
                                         {upDec && (
                                           <button
                                             type="button"
                                             onClick={() => onJumpToDecision(upDec.id)}
-                                            className="text-[10px] text-blue-600 hover:underline cursor-pointer"
+                                            className={`text-[10px] hover:underline font-medium cursor-pointer ${
+                                              depRefKind === 'expression'
+                                                ? 'text-violet-700'
+                                                : 'text-blue-600'
+                                            }`}
                                           >
                                             Open
                                           </button>
@@ -7371,9 +7413,13 @@ export function BpmnWorkbench({
                               onJumpToProcess?.(calledTarget.id);
                             }
                           }}
-                          className="w-full px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md flex items-center justify-center gap-1.5 cursor-pointer"
+                          className="w-full px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md flex items-center justify-center gap-1.5 cursor-pointer"
                         >
-                          <FolderOpen className="w-3.5 h-3.5" />
+                          {selectedNode.type === 'subProcess' ? (
+                            <CornerDownRight className="w-3.5 h-3.5 text-slate-600" />
+                          ) : (
+                            <Workflow className="w-3.5 h-3.5 text-slate-600" />
+                          )}
                           <span>
                             {selectedNode.type === 'subProcess'
                               ? 'Open Sub-Process Drawing'
@@ -7797,19 +7843,19 @@ export function BpmnWorkbench({
                                 </div>
                                 <input
                                   type="text"
-                                  value={inp.inputVariable}
+                                  value={inp.label}
                                   onChange={(e) =>
                                     updateLinkedDecision((d) => ({
                                       ...d,
                                       inputs: d.inputs.map((c) =>
                                         c.id === inp.id
-                                          ? { ...c, inputVariable: e.target.value }
+                                          ? { ...c, label: e.target.value }
                                           : c
                                       ),
                                     }))
                                   }
-                                  className="w-full px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
-                                  placeholder="inputVar"
+                                  className="w-full px-2 py-1 text-xs text-slate-800 bg-white border border-slate-200 rounded"
+                                  placeholder={vMeta?.friendlyName || inp.inputVariable || 'Input name'}
                                 />
                                 {isExprInput ? (
                                   <input
@@ -7926,18 +7972,18 @@ export function BpmnWorkbench({
                                 </div>
                                 <input
                                   type="text"
-                                  value={out.name}
+                                  value={out.label}
                                   onChange={(e) => {
-                                    const nextName = e.target.value;
-                                    updateLinkedDecisionOutputs((d) => ({
+                                    const nextLabel = e.target.value;
+                                    updateLinkedDecision((d) => ({
                                       ...d,
                                       outputs: d.outputs.map((c) =>
-                                        c.id === out.id ? { ...c, name: nextName } : c
+                                        c.id === out.id ? { ...c, label: nextLabel } : c
                                       ),
                                     }));
                                   }}
-                                  className="w-full px-2 py-1 text-xs font-mono bg-white border border-slate-200 rounded"
-                                  placeholder="outputName"
+                                  className="w-full px-2 py-1 text-xs text-slate-800 bg-white border border-slate-200 rounded"
+                                  placeholder={vMeta?.friendlyName || out.name || 'Output name'}
                                 />
                                 <VariablePicker
                                   value={out.schemaPath}
@@ -8811,7 +8857,7 @@ export function BpmnWorkbench({
                         key={lane.id}
                         type="button"
                         onClick={() => onSelectElement(lane.id)}
-                        className="w-full text-left px-2.5 py-1.5 text-xs bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded flex items-center justify-between cursor-pointer"
+                        className="w-full text-left px-2.5 py-1.5 text-xs bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded flex items-center justify-between cursor-pointer"
                       >
                         <span className="truncate font-medium text-slate-800">
                           {lane.name || lane.elementId}
@@ -8934,7 +8980,7 @@ export function BpmnWorkbench({
               <button
                 type="button"
                 onClick={() => onSelectElement(selectedLaneInfo.pool.id)}
-                className="text-xs text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
+                className="text-xs text-slate-700 hover:text-slate-900 hover:underline flex items-center gap-1 cursor-pointer"
               >
                 <span>Inspect Parent Pool</span>
                 <ArrowRight className="w-3 h-3" />

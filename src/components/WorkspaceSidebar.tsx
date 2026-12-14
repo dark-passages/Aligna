@@ -9,9 +9,6 @@ import {
   Diamond,
   FileInput,
   FileText,
-  Folder,
-  FolderOpen,
-  GitBranch,
   Layers,
   Plus,
   Rows2,
@@ -35,7 +32,7 @@ import {
   WorkspaceProject,
 } from '../types/model';
 import { PanelResizeHandle } from './PanelResizeHandle';
-import { DmnTableIcon, ExpressionBracesIcon } from './TaskIcons';
+import { DmnTableIcon, DrdFolderIcon, ExpressionBracesIcon } from './TaskIcons';
 
 export interface BpmnAddCommand {
   id: number;
@@ -313,19 +310,19 @@ export function WorkspaceSidebar({
                           : btn.hint
                       }
                       onClick={() => onAddBpmnObject(btn.kind, btn.nodeType)}
-                      className="w-full px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-white hover:bg-blue-50 hover:text-blue-700 hover:border-blue-200 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-200 rounded-md flex items-center gap-1.5 transition-colors cursor-grab active:cursor-grabbing truncate"
+                      className="w-full px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-white hover:bg-slate-100 hover:text-slate-900 hover:border-slate-300 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-200 rounded-md flex items-center gap-1.5 transition-colors cursor-grab active:cursor-grabbing truncate"
                     >
                       {btn.key === 'startEvent' && (
                         <Circle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                       )}
                       {btn.key === 'task' && (
-                        <Square className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <Square className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                       )}
                       {btn.key === 'exclusiveGateway' && (
                         <Diamond className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                       )}
                       {btn.key === 'subProcess' && (
-                        <SquarePlus className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                        <SquarePlus className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                       )}
                       {btn.key === 'pool' && (
                         <Rows2 className="w-3.5 h-3.5 text-slate-700 shrink-0" />
@@ -446,7 +443,7 @@ export function WorkspaceSidebar({
               <button
                 type="button"
                 onClick={() => onAddDrd?.()}
-                className="p-1 text-slate-600 hover:text-blue-600 hover:bg-slate-200/70 rounded cursor-pointer"
+                className="p-1 text-slate-600 hover:text-amber-700 hover:bg-amber-50 rounded cursor-pointer"
                 title="Add DRD"
                 aria-label="Add DRD"
               >
@@ -470,8 +467,8 @@ export function WorkspaceSidebar({
                     <div
                       className={`w-full px-1.5 py-1.5 rounded-md text-xs flex items-center justify-between gap-1 transition-colors ${
                         isActiveDrd
-                          ? 'bg-slate-100 text-slate-900 font-medium'
-                          : 'text-slate-700 hover:bg-slate-50'
+                          ? 'bg-amber-50 text-amber-900 font-medium'
+                          : 'text-slate-700 hover:bg-amber-50/50'
                       }`}
                     >
                       <div className="flex items-center gap-1 min-w-0 flex-1">
@@ -501,11 +498,7 @@ export function WorkspaceSidebar({
                           title={`Open DRD "${drd.name}"`}
                           className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
                         >
-                          {isExpanded ? (
-                            <FolderOpen className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                          ) : (
-                            <Folder className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                          )}
+                          <DrdFolderIcon size={14} open={isExpanded} />
                           <span className="truncate">{drd.name}</span>
                         </button>
                       </div>
@@ -520,7 +513,7 @@ export function WorkspaceSidebar({
                             }));
                             onAddDecision('decisionTable', drd.id);
                           }}
-                          className="p-1 text-slate-500 hover:text-blue-600 rounded cursor-pointer"
+                          className="p-1 text-blue-600 hover:bg-blue-50 rounded cursor-pointer"
                           title={`Add DMN Decision Table to "${drd.name}"`}
                           aria-label={`Add DMN Decision Table to ${drd.name}`}
                         >
@@ -648,7 +641,7 @@ export function WorkspaceSidebar({
             <button
               type="button"
               onClick={onAddProcess}
-              className="p-1 text-slate-600 hover:text-blue-600 hover:bg-slate-200/70 rounded cursor-pointer"
+              className="p-1 text-slate-600 hover:text-slate-900 hover:bg-slate-200/70 rounded cursor-pointer"
               title="Add BPMN Process"
               aria-label="Add BPMN Process"
             >
@@ -702,12 +695,12 @@ export function WorkspaceSidebar({
                             onClick={() => onSelectSubProcess(proc.id, sub.id)}
                             className={`w-full pr-2.5 py-1.5 ${indentCls} rounded-md text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
                               isSubSelected
-                                ? 'bg-blue-50 text-blue-700 font-medium'
-                                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                                ? 'bg-slate-200/80 text-slate-900 font-medium'
+                                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                             }`}
                           >
                             <span className="flex items-center gap-1.5 min-w-0">
-                              <CornerDownRight className="w-3 h-3 text-slate-400 shrink-0" />
+                              <CornerDownRight className="w-3 h-3 text-slate-500 shrink-0" />
                               <span className="truncate">{sub.name || sub.elementId}</span>
                             </span>
                             <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
@@ -725,8 +718,8 @@ export function WorkspaceSidebar({
                       <div
                         className={`w-full pl-2.5 pr-1 py-1 rounded-md text-xs flex items-center justify-between gap-1 transition-colors ${
                           isSelected
-                            ? 'bg-blue-50 text-blue-700 font-medium'
-                            : 'text-slate-700 hover:bg-slate-50'
+                            ? 'bg-slate-200/80 text-slate-900 font-medium'
+                            : 'text-slate-700 hover:bg-slate-100'
                         }`}
                       >
                         <button
@@ -749,7 +742,7 @@ export function WorkspaceSidebar({
                           className="flex-1 min-w-0 py-0.5 flex items-center justify-between gap-2 text-left cursor-grab active:cursor-grabbing"
                         >
                           <span className="flex items-center gap-2 min-w-0">
-                            <Workflow className="w-3.5 h-3.5 shrink-0" />
+                            <Workflow className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                             <span className="truncate">{proc.name}</span>
                           </span>
                           <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
@@ -786,7 +779,7 @@ export function WorkspaceSidebar({
                 <button
                   type="button"
                   onClick={() => setShowAllProcesses(true)}
-                  className="w-full mt-1.5 px-2.5 py-1.5 text-[11px] font-medium text-blue-700 bg-blue-50/70 hover:bg-blue-100 rounded-md text-center cursor-pointer"
+                  className="w-full mt-1.5 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md text-center cursor-pointer"
                 >
                   Show all {filteredProcesses.length} processes (+{hiddenProcessesCount} more)
                 </button>

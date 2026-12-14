@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import {
   ChevronDown,
   Database,
-  GitBranch,
   Layers,
   Plus,
   Search,
@@ -21,6 +20,7 @@ import {
   SchemaFieldType,
   VariableSourceKind,
 } from '../types/model';
+import { DmnTableIcon } from './TaskIcons';
 
 export interface NewVariableInput {
   path: string;
@@ -276,8 +276,8 @@ export function VariablePicker({
           }`}
         >
           {icon === 'suggested' && <Sparkles className="w-3.5 h-3.5 text-blue-600" />}
-          {icon === 'database' && <Database className="w-3.5 h-3.5 text-slate-400" />}
-          {icon === 'dmn' && <GitBranch className="w-3.5 h-3.5 text-slate-400" />}
+          {icon === 'database' && <Database className="w-3.5 h-3.5 text-emerald-700" />}
+          {icon === 'dmn' && <DmnTableIcon size={13} />}
           {icon === 'process' && <Layers className="w-3.5 h-3.5 text-slate-400" />}
           <span>{title}</span>
           <span

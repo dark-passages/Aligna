@@ -1,12 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowRight,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Copy,
   Database,
-  GitBranch,
   GripVertical,
   MessageSquarePlus,
   Minus,
@@ -23,7 +27,11 @@ import {
   ensureDecisionMinimumStructure,
   ensureDmnDrds,
 } from '../engine/dmnDefaults';
-import { evaluateFeelExpression, validateFeelExpression } from '../engine/dmnEvaluator';
+import {
+  analyzeFeelDecisionExpression,
+  evaluateFeelExpression,
+  validateFeelExpression,
+} from '../engine/dmnEvaluator';
 import {
   clearModelerDrag,
   getActiveModelerDragPayload,
@@ -106,9 +114,12 @@ import { TaskDrawingReferencesList } from './TaskDrawingReferencesList';
 import {
   CanvasDecisionGlyph,
   DmnTableIcon,
+  DrdFolderIcon,
   ExpressionBracesIcon,
+  OBJECT_REF_STYLES,
+  ObjectRefIcon,
+  ObjectRefKind,
 } from './TaskIcons';
-import { TaskSelectorDropdown } from './TaskSelectorDropdown';
 import { NewVariableInput, VariablePicker } from './VariablePicker';
 import { DrdAddCommand } from './WorkspaceSidebar';
 
@@ -378,6 +389,11 @@ export function DmnDrdWorkbench({
   const [canvasViewport, setCanvasViewport] = useState<CanvasViewportBox | null>(null);
   const [draggingRuleId, setDraggingRuleId] = useState<string | null>(null);
   const [dragOverRuleId, setDragOverRuleId] = useState<string | null>(null);
+  const [draggingColumn, setDraggingColumn] = useState<{
+    kind: 'input' | 'output';
+    id: string;
+  } | null>(null);
+  const [dragOverColumnId, setDragOverColumnId] = useState<string | null>(null);
   const [editingParam, setEditingParam] = useState<EditingParamTarget>(null);
 
   const svgRef = useRef<SVGSVGElement>(null);
@@ -754,10 +770,70 @@ export function DmnDrdWorkbench({
     };
   }, [draggingRuleId, dragOverRuleId, activeDecision, dmnModel, onChangeDmnModel]);
 
+  useEffect(() => {
+    if (!draggingColumn) return;
+    document.body.classList.add('select-none');
+    const handleMouseUp = () => {
+      if (
+        activeDecision &&
+        dragOverColumnId &&
+        draggingColumn.id !== dragOverColumnId
+      ) {
+        if (draggingColumn.kind === 'input') {
+          const fromIdx = activeDecision.inputs.findIndex(
+            (c) => c.id === draggingColumn.id
+          );
+          const toIdx = activeDecision.inputs.findIndex(
+            (c) => c.id === dragOverColumnId
+          );
+          if (fromIdx !== -1 && toIdx !== -1) {
+            const nextInputs = [...activeDecision.inputs];
+            const [moved] = nextInputs.splice(fromIdx, 1);
+            nextInputs.splice(toIdx, 0, moved);
+            onChangeDmnModel({
+              ...dmnModel,
+              decisions: dmnModel.decisions.map((d) =>
+                d.id === activeDecision.id ? { ...d, inputs: nextInputs } : d
+              ),
+            });
+          }
+        } else {
+          const fromIdx = activeDecision.outputs.findIndex(
+            (c) => c.id === draggingColumn.id
+          );
+          const toIdx = activeDecision.outputs.findIndex(
+            (c) => c.id === dragOverColumnId
+          );
+          if (fromIdx !== -1 && toIdx !== -1) {
+            const nextOutputs = [...activeDecision.outputs];
+            const [moved] = nextOutputs.splice(fromIdx, 1);
+            nextOutputs.splice(toIdx, 0, moved);
+            onChangeDmnModel({
+              ...dmnModel,
+              decisions: dmnModel.decisions.map((d) =>
+                d.id === activeDecision.id ? { ...d, outputs: nextOutputs } : d
+              ),
+            });
+          }
+        }
+      }
+      setDraggingColumn(null);
+      setDragOverColumnId(null);
+    };
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      document.body.classList.remove('select-none');
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [draggingColumn, dragOverColumnId, activeDecision, dmnModel, onChangeDmnModel]);
+
   const feelPreview = useMemo(() => {
     if (!activeDecision || activeDecision.decisionKind !== 'literalExpression') return null;
     const text = (activeDecision.expressionText || '').trim();
-    if (!text) return { ok: true as const, empty: true as const, value: undefined };
+    if (!text) {
+      const analysis = analyzeFeelDecisionExpression(activeDecision, dmnModel, varByPath);
+      return { ok: true as const, empty: true as const, value: undefined, analysis };
+    }
 
     const bkmNames = (dmnModel.businessKnowledgeModels || []).flatMap((b) =>
       [b.name, b.key].filter(Boolean)
@@ -770,6 +846,8 @@ export function DmnDrdWorkbench({
       };
     }
 
+    let evaluatedVal: unknown = undefined;
+    let runtimeNote: string | undefined = undefined;
     try {
       const scope: Record<string, unknown> = buildDefaultPayload(schema, databaseSources);
       for (const bkm of dmnModel.businessKnowledgeModels || []) {
@@ -822,17 +900,26 @@ export function DmnDrdWorkbench({
           }
         }
       }
-      const val = evaluateFeelExpression(text, scope);
-      return { ok: true as const, empty: false as const, value: val };
+      evaluatedVal = evaluateFeelExpression(text, scope);
     } catch (err) {
-      return {
-        ok: true as const,
-        empty: false as const,
-        value: undefined,
-        runtimeNote: err instanceof Error ? err.message : 'Unable to evaluate against default payload',
-      };
+      runtimeNote =
+        err instanceof Error ? err.message : 'Unable to evaluate against default payload';
     }
-  }, [activeDecision, dmnModel.businessKnowledgeModels, dmnModel.inputData, schema, databaseSources, varByPath]);
+
+    const analysis = analyzeFeelDecisionExpression(
+      activeDecision,
+      dmnModel,
+      varByPath,
+      runtimeNote ? undefined : evaluatedVal
+    );
+    return {
+      ok: true as const,
+      empty: false as const,
+      value: evaluatedVal,
+      runtimeNote,
+      analysis,
+    };
+  }, [activeDecision, dmnModel, schema, databaseSources, varByPath]);
 
   const updateDecision = (
     decisionId: string,
@@ -992,6 +1079,49 @@ export function DmnDrdWorkbench({
     }));
   };
 
+  const addSchemaPathAsInput = (path: string) => {
+    if (!activeDecision) return;
+    const variable = varByPath.get(path);
+    const producerDecision = dmnModel.decisions.find(
+      (d) => d.id !== activeDecision.id && d.outputs.some((o) => o.schemaPath === path)
+    );
+    const col = {
+      ...createEmptyInputColumn(activeDecision.inputs.length + 1),
+      schemaPath: path,
+      label: variable?.friendlyName || path.split('.').pop() || path,
+      inputVariable: path.split('.').pop() || path,
+      typeRef: variable?.camundaType || ('string' as CamundaTypeRef),
+      sourceKind: producerDecision
+        ? ('dmnOutput' as const)
+        : variable?.sourceKind || ('process' as const),
+      requiredDecisionId: producerDecision?.id,
+    };
+    const nextDmnBase: DmnModel = {
+      ...dmnModel,
+      decisions: dmnModel.decisions.map((d) =>
+        d.id === activeDecision.id
+          ? {
+              ...d,
+              inputs: [...d.inputs, col],
+              rules: d.rules.map((r) => ({
+                ...r,
+                inputEntries: { ...r.inputEntries, [col.id]: '' },
+              })),
+            }
+          : d
+      ),
+    };
+    onChangeDmnModel(
+      syncInputBindingToDrd(
+        nextDmnBase,
+        activeDecision.id,
+        col,
+        schemaVariables,
+        databaseSources
+      )
+    );
+  };
+
   const addOutputColumn = () => {
     if (!activeDecision) return;
     const col = createEmptyOutputColumn(activeDecision.outputs.length + 1);
@@ -1016,6 +1146,47 @@ export function DmnDrdWorkbench({
       },
       nextSchema
     );
+  };
+
+  const moveDecisionColumn = (
+    kind: 'input' | 'output',
+    fromIdx: number,
+    toIdx: number
+  ) => {
+    if (!activeDecision || fromIdx === toIdx) return;
+    if (kind === 'input') {
+      if (
+        fromIdx < 0 ||
+        toIdx < 0 ||
+        fromIdx >= activeDecision.inputs.length ||
+        toIdx >= activeDecision.inputs.length
+      ) {
+        return;
+      }
+      const nextInputs = [...activeDecision.inputs];
+      const [moved] = nextInputs.splice(fromIdx, 1);
+      nextInputs.splice(toIdx, 0, moved);
+      updateDecision(activeDecision.id, (d) => ({
+        ...d,
+        inputs: nextInputs,
+      }));
+    } else {
+      if (
+        fromIdx < 0 ||
+        toIdx < 0 ||
+        fromIdx >= activeDecision.outputs.length ||
+        toIdx >= activeDecision.outputs.length
+      ) {
+        return;
+      }
+      const nextOutputs = [...activeDecision.outputs];
+      const [moved] = nextOutputs.splice(fromIdx, 1);
+      nextOutputs.splice(toIdx, 0, moved);
+      updateDecision(activeDecision.id, (d) => ({
+        ...d,
+        outputs: nextOutputs,
+      }));
+    }
   };
 
   const addRuleRow = () => {
@@ -2809,9 +2980,9 @@ export function DmnDrdWorkbench({
       {/* Toolbar */}
       {viewMode === 'drd' ? (
         <div className="px-4 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="text-xs font-semibold text-slate-800 truncate">
-              <GitBranch className="w-3.5 h-3.5" />
+          <div className="flex items-center gap-2.5 min-w-0">
+            <DrdFolderIcon size={18} open />
+            <span className="font-display text-sm font-bold text-slate-900 leading-snug truncate">
               {drds.find((g) => g.id === activeDrdId)?.name ?? dmnModel.name}
             </span>
           </div>
@@ -2851,16 +3022,23 @@ export function DmnDrdWorkbench({
         </div>
       ) : (
         <div className="px-5 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-3 flex-wrap">
-
-            {activeDecision && (
-              <div className="flex items-center gap-2 flex-wrap">
-                <TaskSelectorDropdown
-                  decisions={dmnModel.decisions}
-                  activeDecisionId={activeDecision.id}
-                  onSelect={onSelectDecision}
+          {activeDecision && (
+            <>
+              <div className="min-w-0 flex-1 max-w-md flex items-center gap-2.5">
+                {isActiveExpression ? (
+                  <ExpressionBracesIcon size={18} />
+                ) : (
+                  <DmnTableIcon size={18} />
+                )}
+                <EditablePanelTitle
+                  value={activeDecision.name}
+                  placeholder={isActiveExpression ? 'Unnamed Expression' : 'Unnamed Decision'}
+                  ariaLabel={isActiveExpression ? 'Expression Name' : 'Decision Name'}
+                  onChange={(nextName) => commitDrdDecisionRename(activeDecision, nextName)}
                 />
+              </div>
 
+              <div className="flex items-center gap-3 flex-wrap">
                 {!isActiveExpression && (
                   <>
                     <select
@@ -2901,43 +3079,13 @@ export function DmnDrdWorkbench({
                     )}
                   </>
                 )}
-              </div>
-            )}
-          </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setFeelGuideOpen(true)}
-                className="px-3 py-1.5 text-xs font-medium text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>FEEL Guide</span>
-              </button>
-            </div>
-        </div>
-      )}
 
-      {/* Main Area */}
-      {viewMode === 'table' && activeDecision ? (
-        isActiveExpression ? (
-          /* FEEL Expression Editor View */
-          <div className="flex-1 overflow-auto p-5 space-y-4">
-            {/* Expression Metadata Strip */}
-            <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-end gap-4">
-              <div className="flex-1 min-w-[220px]">
-                <EditablePanelTitle
-                  value={activeDecision.name}
-                  subtitle="Expression (FEEL)"
-                  placeholder="Unnamed Expression"
-                  ariaLabel="Expression Name"
-                  onChange={(nextName) => commitDrdDecisionRename(activeDecision, nextName)}
-                />
-              </div>
-              <div className="w-64">
-                <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                  Expression ID (decisionRef)
-                </label>
                 <div className="flex items-center gap-1.5">
+                  <label className="text-[11px] font-medium text-slate-500 whitespace-nowrap">
+                    {isActiveExpression
+                      ? 'Expression ID (decisionRef)'
+                      : 'Decision ID (decisionRef)'}
+                  </label>
                   <input
                     type="text"
                     value={activeDecision.decisionKey}
@@ -2969,7 +3117,12 @@ export function DmnDrdWorkbench({
                         );
                       }
                     }}
-                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono text-slate-900 border border-slate-200 rounded-md"
+                    placeholder={
+                      isActiveExpression
+                        ? undefined
+                        : 'Auto-generated from name when empty'
+                    }
+                    className="w-56 px-2.5 py-1.5 text-xs font-mono text-slate-900 border border-slate-200 rounded-md"
                   />
                   <button
                     type="button"
@@ -2978,9 +3131,10 @@ export function DmnDrdWorkbench({
                       const siblingIds = dmnModel.decisions
                         .filter((d) => d.id !== activeDecision.id)
                         .map((d) => d.decisionKey);
+                      const prefix = isActiveExpression ? 'Expression' : 'Decision';
                       const nextKey = generatePrefixedId(
-                        'Expression',
-                        activeDecision.name || 'Expression',
+                        prefix,
+                        activeDecision.name || prefix,
                         siblingIds
                       );
                       if (nextKey === oldKey) return;
@@ -3000,35 +3154,58 @@ export function DmnDrdWorkbench({
                           }))
                       );
                     }}
-                    title="Auto-generate Expression ID"
-                    aria-label="Auto-generate Expression ID"
+                    title={
+                      isActiveExpression
+                        ? 'Auto-generate Expression ID'
+                        : 'Auto-generate Decision ID'
+                    }
+                    aria-label={
+                      isActiveExpression
+                        ? 'Auto-generate Expression ID'
+                        : 'Auto-generate Decision ID'
+                    }
                     className="p-1.5 text-slate-600 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 border border-slate-200 rounded-md cursor-pointer shrink-0"
                   >
                     <Wand2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
-            </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Main Area */}
+      {viewMode === 'table' && activeDecision ? (
+        isActiveExpression ? (
+          /* FEEL Expression Editor View */
+          <div className="flex-1 overflow-auto p-5 space-y-4">
 
             {decisionDrawingRefs.length > 0 && (
               <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center gap-2">
                 <span className="text-[11px] font-semibold text-slate-600 shrink-0">
                   Referencing Drawings:
                 </span>
-                {sortByAlpha(decisionDrawingRefs, (item) => item.name).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleOpenDrawingReference(item)}
-                    className="px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md flex items-center gap-1.5 cursor-pointer"
-                    title={`Open ${item.name}`}
-                  >
-                    <span className="text-[9px] font-bold uppercase text-blue-500">
-                      {item.badge}
-                    </span>
-                    <span>{item.name}</span>
-                  </button>
-                ))}
+                {sortByAlpha(decisionDrawingRefs, (item) => item.name).map((item) => {
+                  const style = OBJECT_REF_STYLES[item.kind];
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleOpenDrawingReference(item)}
+                      className={`px-2.5 py-1 text-xs font-medium border rounded-md flex items-center gap-1.5 cursor-pointer transition-colors ${style.buttonClass}`}
+                      title={`Open ${item.name}`}
+                    >
+                      <ObjectRefIcon kind={item.kind} size={13} />
+                      <span
+                        className={`text-[9px] font-bold uppercase ${style.subtextClass}`}
+                      >
+                        {item.badge}
+                      </span>
+                      <span>{item.name}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -3080,10 +3257,25 @@ export function DmnDrdWorkbench({
                         const token = isExprMode
                           ? col.inputVariable || col.label || `expr${colIdx + 1}`
                           : col.schemaPath || col.inputVariable;
+                        const hasExprText = Boolean((activeDecision.expressionText || '').trim());
+                        const analysis = feelPreview?.ok ? feelPreview.analysis : undefined;
+                        const colError = analysis?.issues.find(
+                          (iss) => iss.subTargetId === col.id && iss.severity === 'error'
+                        );
+                        const isUnusedInput =
+                          hasExprText && analysis?.unusedInputIds.includes(col.id);
+                        const isUsedInput =
+                          hasExprText && analysis?.usedInputIds.includes(col.id);
                         return (
                           <div
                             key={col.id}
-                            className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2"
+                            className={`p-2.5 border rounded-md space-y-2 ${
+                              colError
+                                ? 'bg-red-50/40 border-red-300'
+                                : isUnusedInput
+                                ? 'bg-amber-50/40 border-amber-300'
+                                : 'bg-slate-50 border-slate-200'
+                            }`}
                           >
                             <div className="flex items-center justify-between gap-2">
                               <div className="min-w-0 flex items-center gap-1.5">
@@ -3098,6 +3290,25 @@ export function DmnDrdWorkbench({
                                 <span className="px-1 py-0.5 text-[9px] font-mono bg-slate-200/80 text-slate-700 rounded shrink-0">
                                   {liveType}
                                 </span>
+                                {colError ? (
+                                  <span
+                                    title={colError.message}
+                                    className="px-1 py-0.5 text-[9px] font-semibold bg-red-100 text-red-700 rounded shrink-0"
+                                  >
+                                    Type issue
+                                  </span>
+                                ) : isUnusedInput ? (
+                                  <span
+                                    title="This input parameter is not referenced in the expression"
+                                    className="px-1 py-0.5 text-[9px] font-semibold bg-amber-100 text-amber-800 rounded shrink-0"
+                                  >
+                                    Unused
+                                  </span>
+                                ) : isUsedInput ? (
+                                  <span className="px-1 py-0.5 text-[9px] font-semibold bg-emerald-100 text-emerald-800 rounded shrink-0">
+                                    Used
+                                  </span>
+                                ) : null}
                                 {(boundVar?.friendlyName || col.label) && (
                                   <span className="text-[10px] font-medium text-slate-600 truncate">
                                     {boundVar?.friendlyName || col.label}
@@ -3105,6 +3316,30 @@ export function DmnDrdWorkbench({
                                 )}
                               </div>
                               <div className="flex items-center gap-1 shrink-0">
+                                {activeDecision.inputs.length > 1 && (
+                                  <div className="inline-flex items-center mr-0.5 rounded border border-slate-200 bg-white overflow-hidden">
+                                    <button
+                                      type="button"
+                                      disabled={colIdx === 0}
+                                      onClick={() => moveDecisionColumn('input', colIdx, colIdx - 1)}
+                                      title="Move input up"
+                                      aria-label="Move input up"
+                                      className="p-0.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                                    >
+                                      <ChevronUp className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={colIdx === activeDecision.inputs.length - 1}
+                                      onClick={() => moveDecisionColumn('input', colIdx, colIdx + 1)}
+                                      title="Move input down"
+                                      aria-label="Move input down"
+                                      className="p-0.5 border-l border-slate-200 text-slate-500 hover:text-blue-700 hover:bg-blue-50 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                                    >
+                                      <ChevronDown className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
                                 <div className="inline-flex rounded border border-slate-300 bg-white overflow-hidden text-[10px] font-semibold">
                                   <button
                                     type="button"
@@ -3311,17 +3546,33 @@ export function DmnDrdWorkbench({
                     </button>
                   </div>
                   <div className="p-3 space-y-2.5">
-                    {activeDecision.outputs.map((col) => {
+                    {activeDecision.outputs.map((col, colIdx) => {
                       const boundVar = varByPath.get(col.schemaPath);
                       const liveType = boundVar?.camundaType || col.typeRef;
                       const token =
                         (col.name || col.schemaPath || '').split('.').pop() ||
                         col.name ||
                         'result';
+                      const hasExprText = Boolean((activeDecision.expressionText || '').trim());
+                      const analysis = feelPreview?.ok ? feelPreview.analysis : undefined;
+                      const outTypeErr = analysis?.issues.find(
+                        (iss) =>
+                          iss.subTargetId === col.id &&
+                          iss.category === 'outputType' &&
+                          iss.severity === 'error'
+                      );
+                      const isMissingOut =
+                        hasExprText && analysis?.unusedOutputIds.includes(col.id);
+                      const isMappedOut =
+                        hasExprText && analysis?.usedOutputIds.includes(col.id);
                       return (
                         <div
                           key={col.id}
-                          className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2"
+                          className={`p-2.5 border rounded-md space-y-2 ${
+                            outTypeErr || isMissingOut
+                              ? 'bg-red-50/40 border-red-300'
+                              : 'bg-slate-50 border-slate-200'
+                          }`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="min-w-0 flex items-center gap-1.5">
@@ -3336,8 +3587,51 @@ export function DmnDrdWorkbench({
                               <span className="px-1 py-0.5 text-[9px] font-mono bg-emerald-100 text-emerald-800 rounded shrink-0">
                                 {liveType}
                               </span>
+                              {outTypeErr ? (
+                                <span
+                                  title={outTypeErr.message}
+                                  className="px-1 py-0.5 text-[9px] font-semibold bg-red-100 text-red-700 rounded shrink-0"
+                                >
+                                  Type mismatch
+                                </span>
+                              ) : isMissingOut ? (
+                                <span
+                                  title="This output parameter is not set by the expression"
+                                  className="px-1 py-0.5 text-[9px] font-semibold bg-red-100 text-red-700 rounded shrink-0"
+                                >
+                                  Not set
+                                </span>
+                              ) : isMappedOut ? (
+                                <span className="px-1 py-0.5 text-[9px] font-semibold bg-emerald-100 text-emerald-800 rounded shrink-0">
+                                  Mapped
+                                </span>
+                              ) : null}
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
+                              {activeDecision.outputs.length > 1 && (
+                                <div className="inline-flex items-center mr-0.5 rounded border border-slate-200 bg-white overflow-hidden">
+                                  <button
+                                    type="button"
+                                    disabled={colIdx === 0}
+                                    onClick={() => moveDecisionColumn('output', colIdx, colIdx - 1)}
+                                    title="Move output up"
+                                    aria-label="Move output up"
+                                    className="p-0.5 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                                  >
+                                    <ChevronUp className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={colIdx === activeDecision.outputs.length - 1}
+                                    onClick={() => moveDecisionColumn('output', colIdx, colIdx + 1)}
+                                    title="Move output down"
+                                    aria-label="Move output down"
+                                    className="p-0.5 border-l border-slate-200 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                                  >
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => openEditParamModal('output', col.id)}
@@ -3522,29 +3816,49 @@ export function DmnDrdWorkbench({
                   className="w-full p-3.5 font-mono text-xs leading-relaxed text-slate-900 bg-slate-50/60 border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-violet-600 focus:bg-white"
                 />
 
-                {feelPreview && (
-                  <div
-                    className={`p-3 rounded-md text-xs flex items-start gap-2 border ${
-                      feelPreview.ok
-                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
-                        : 'bg-red-50 border-red-200 text-red-700'
-                    }`}
-                  >
-                    {feelPreview.ok ? (
-                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
-                    ) : (
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      {feelPreview.ok ? (
-                        feelPreview.empty ? (
+                {feelPreview && (() => {
+                  const issues = feelPreview.ok ? feelPreview.analysis.issues : [];
+                  const errorIssues = issues.filter((i) => i.severity === 'error');
+                  const warningIssues = issues.filter((i) => i.severity === 'warning');
+                  const hasErrors = !feelPreview.ok || errorIssues.length > 0;
+                  const hasWarnings = !hasErrors && warningIssues.length > 0;
+                  return (
+                    <div
+                      className={`p-3 rounded-md text-xs flex items-start gap-2 border ${
+                        hasErrors
+                          ? 'bg-red-50 border-red-200 text-red-800'
+                          : hasWarnings
+                          ? 'bg-amber-50/85 border-amber-200 text-amber-900'
+                          : 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                      }`}
+                    >
+                      {hasErrors ? (
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                      ) : hasWarnings ? (
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        {!feelPreview.ok ? (
+                          <div>
+                            <span className="font-semibold">FEEL Syntax Error: </span>
+                            <span>{feelPreview.error}</span>
+                          </div>
+                        ) : feelPreview.empty ? (
                           <span className="text-slate-600">
-                            Enter a FEEL expression to evaluate against your Schema default payload.
+                            Enter a FEEL expression to evaluate and validate input/output parameter usage and types.
                           </span>
-                        ) : 'runtimeNote' in feelPreview && feelPreview.runtimeNote ? (
+                        ) : feelPreview.runtimeNote ? (
                           <div className="space-y-0.5">
-                            <span className="font-semibold">FEEL Syntax Valid</span>
-                            <p className="text-[11px] text-emerald-800/80">
+                            <span className="font-semibold">
+                              {hasErrors
+                                ? 'Parameter or Type Check Failed'
+                                : hasWarnings
+                                ? 'FEEL Syntax Valid (with parameter warnings)'
+                                : 'FEEL Syntax Valid'}
+                            </span>
+                            <p className="text-[11px] opacity-80">
                               Preview skipped with current sample defaults ({feelPreview.runtimeNote}).
                             </p>
                           </div>
@@ -3555,130 +3869,78 @@ export function DmnDrdWorkbench({
                               {JSON.stringify(feelPreview.value)}
                             </code>
                           </div>
-                        )
-                      ) : (
-                        <div>
-                          <span className="font-semibold">FEEL Syntax Error: </span>
-                          <span>{feelPreview.error}</span>
-                        </div>
-                      )}
+                        )}
+
+                        {issues.length > 0 && (
+                          <ul className="space-y-1 pt-1 border-t border-current/15">
+                            {issues.map((iss) => (
+                              <li
+                                key={iss.id}
+                                className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                              >
+                                <span className="flex items-start gap-1.5 min-w-0">
+                                  <span
+                                    className={`px-1 py-0.2 rounded text-[9px] font-bold uppercase shrink-0 mt-0.5 ${
+                                      iss.severity === 'error'
+                                        ? 'bg-red-200/80 text-red-900'
+                                        : 'bg-amber-200/80 text-amber-900'
+                                    }`}
+                                  >
+                                    {iss.severity}
+                                  </span>
+                                  <span className="min-w-0">{iss.message}</span>
+                                </span>
+                                {iss.suggestedSchemaPath && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      addSchemaPathAsInput(iss.suggestedSchemaPath!)
+                                    }
+                                    className="px-2 py-0.5 text-[10px] font-semibold bg-white hover:bg-blue-50 text-blue-700 border border-blue-300 rounded cursor-pointer shrink-0"
+                                  >
+                                    + Add Input
+                                  </button>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             </div>
           </div>
         ) : (
           /* DMN Decision Table View */
           <div className="flex-1 overflow-auto p-5">
-            {/* Decision Metadata Strip */}
-            <div className="bg-white border border-slate-200 rounded-lg p-4 mb-4 flex flex-wrap items-end gap-4">
-              <div className="flex-1 min-w-[220px]">
-                <EditablePanelTitle
-                  value={activeDecision.name}
-                  subtitle="DMN Decision Table"
-                  placeholder="Unnamed Decision"
-                  ariaLabel="Decision Name"
-                  onChange={(nextName) => commitDrdDecisionRename(activeDecision, nextName)}
-                />
-              </div>
-              <div className="w-64">
-                <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                  Decision ID (decisionRef)
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={activeDecision.decisionKey}
-                    onFocus={() => {
-                      focusBaselineRef.current[`deckey:${activeDecision.id}`] =
-                        activeDecision.decisionKey;
-                    }}
-                    onChange={(e) => {
-                      updateDecision(activeDecision.id, (d) => ({
-                        ...d,
-                        decisionKey: e.target.value,
-                      }));
-                    }}
-                    onBlur={() => {
-                      const baseline =
-                        focusBaselineRef.current[`deckey:${activeDecision.id}`];
-                      delete focusBaselineRef.current[`deckey:${activeDecision.id}`];
-                      if (baseline && baseline !== activeDecision.decisionKey) {
-                        triggerRenameCheck(
-                          'decisionKey',
-                          baseline,
-                          activeDecision.decisionKey,
-                          activeDecision.name,
-                          () =>
-                            updateDecision(activeDecision.id, (d) => ({
-                              ...d,
-                              decisionKey: baseline,
-                            }))
-                        );
-                      }
-                    }}
-                    placeholder="Auto-generated from name when empty"
-                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono text-slate-900 border border-slate-200 rounded-md"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const oldKey = activeDecision.decisionKey;
-                      const siblingIds = dmnModel.decisions
-                        .filter((d) => d.id !== activeDecision.id)
-                        .map((d) => d.decisionKey);
-                      const nextKey = generatePrefixedId(
-                        'Decision',
-                        activeDecision.name || 'Decision',
-                        siblingIds
-                      );
-                      if (nextKey === oldKey) return;
-                      updateDecision(activeDecision.id, (d) => ({
-                        ...d,
-                        decisionKey: nextKey,
-                      }));
-                      triggerRenameCheck(
-                        'decisionKey',
-                        oldKey,
-                        nextKey,
-                        activeDecision.name,
-                        () =>
-                          updateDecision(activeDecision.id, (d) => ({
-                            ...d,
-                            decisionKey: oldKey,
-                          }))
-                      );
-                    }}
-                    title="Auto-generate Decision ID"
-                    aria-label="Auto-generate Decision ID"
-                    className="p-1.5 text-slate-600 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 border border-slate-200 rounded-md cursor-pointer shrink-0"
-                  >
-                    <Wand2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
 
             {decisionDrawingRefs.length > 0 && (
               <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 mb-4 flex flex-wrap items-center gap-2">
                 <span className="text-[11px] font-semibold text-slate-600 shrink-0">
                   Referencing Drawings:
                 </span>
-                {sortByAlpha(decisionDrawingRefs, (item) => item.name).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleOpenDrawingReference(item)}
-                    className="px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md flex items-center gap-1.5 cursor-pointer"
-                    title={`Open ${item.name}`}
-                  >
-                    <span className="text-[9px] font-bold uppercase text-blue-500">
-                      {item.badge}
-                    </span>
-                    <span>{item.name}</span>
-                  </button>
-                ))}
+                {sortByAlpha(decisionDrawingRefs, (item) => item.name).map((item) => {
+                  const style = OBJECT_REF_STYLES[item.kind];
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleOpenDrawingReference(item)}
+                      className={`px-2.5 py-1 text-xs font-medium border rounded-md flex items-center gap-1.5 cursor-pointer transition-colors ${style.buttonClass}`}
+                      title={`Open ${item.name}`}
+                    >
+                      <ObjectRefIcon kind={item.kind} size={13} />
+                      <span
+                        className={`text-[9px] font-bold uppercase ${style.subtextClass}`}
+                      >
+                        {item.badge}
+                      </span>
+                      <span>{item.name}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -3703,10 +3965,33 @@ export function DmnDrdWorkbench({
                       const isExprMode = col.inputMode === 'expression';
                       const boundVar = isExprMode ? undefined : varByPath.get(col.schemaPath);
                       const isLastInput = colIdx === activeDecision.inputs.length - 1;
+                      const dragFromIdx =
+                        draggingColumn?.kind === 'input'
+                          ? activeDecision.inputs.findIndex((c) => c.id === draggingColumn.id)
+                          : -1;
+                      const isDraggingCol =
+                        draggingColumn?.kind === 'input' && draggingColumn.id === col.id;
+                      const isDropTarget =
+                        draggingColumn?.kind === 'input' &&
+                        dragOverColumnId === col.id &&
+                        draggingColumn.id !== col.id;
+                      const dropIndicatorClass = isDropTarget
+                        ? dragFromIdx < colIdx
+                          ? 'shadow-[inset_-3px_0_0_0_#2563eb]'
+                          : 'shadow-[inset_3px_0_0_0_#2563eb]'
+                        : '';
                       return (
                         <th
                           key={col.id}
-                          className={`min-w-[235px] p-0 text-left align-top ${
+                          onMouseEnter={() => {
+                            if (draggingColumn?.kind === 'input') setDragOverColumnId(col.id);
+                          }}
+                          onMouseMove={() => {
+                            if (draggingColumn?.kind === 'input' && dragOverColumnId !== col.id) {
+                              setDragOverColumnId(col.id);
+                            }
+                          }}
+                          className={`min-w-[280px] p-0 text-left align-top transition-opacity ${
                             isExprMode ? 'bg-violet-50/90' : 'bg-blue-100/80'
                           } ${
                             isLastInput
@@ -3714,63 +3999,102 @@ export function DmnDrdWorkbench({
                               : isExprMode
                               ? 'border-r border-violet-200'
                               : 'border-r border-blue-200'
-                          }`}
+                          } ${isDraggingCol ? 'opacity-60' : ''} ${dropIndicatorClass}`}
                         >
                           <div className="flex items-stretch h-full">
                             <div className="flex-1 min-w-0 p-2.5">
                               <div className="flex items-center justify-between gap-1.5 mb-1.5">
-                                {isExprMode ? (
-                                  <div className="flex items-center gap-1 min-w-0">
-                                    <span className="text-[11px] font-bold text-violet-900 shrink-0">
-                                      INPUT · Expr
+                                <div className="flex items-center gap-1 min-w-0">
+                                  {activeDecision.inputs.length > 1 && (
+                                    <div className="inline-flex items-center shrink-0 rounded border border-blue-300/70 bg-white/75 overflow-hidden">
+                                      <button
+                                        type="button"
+                                        onMouseDown={(e) => {
+                                          e.preventDefault();
+                                          setDraggingColumn({ kind: 'input', id: col.id });
+                                          setDragOverColumnId(col.id);
+                                        }}
+                                        className="p-0.5 text-blue-600 hover:text-blue-900 hover:bg-blue-100/80 cursor-grab active:cursor-grabbing"
+                                        title="Drag to reorder input column"
+                                        aria-label={`Drag to reorder input column ${colIdx + 1}`}
+                                      >
+                                        <GripVertical className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={colIdx === 0}
+                                        onClick={() => moveDecisionColumn('input', colIdx, colIdx - 1)}
+                                        className="p-0.5 border-l border-blue-200/80 text-blue-700 hover:text-blue-950 hover:bg-blue-100/80 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                                        title="Move input column left"
+                                        aria-label={`Move input column ${colIdx + 1} left`}
+                                      >
+                                        <ChevronLeft className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={colIdx === activeDecision.inputs.length - 1}
+                                        onClick={() => moveDecisionColumn('input', colIdx, colIdx + 1)}
+                                        className="p-0.5 border-l border-blue-200/80 text-blue-700 hover:text-blue-950 hover:bg-blue-100/80 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                                        title="Move input column right"
+                                        aria-label={`Move input column ${colIdx + 1} right`}
+                                      >
+                                        <ChevronRight className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  )}
+                                  {isExprMode ? (
+                                    <div className="flex items-center gap-1 min-w-0">
+                                      <span className="text-[11px] font-bold text-violet-900 shrink-0">
+                                        INPUT · Expr
+                                      </span>
+                                      <select
+                                        value={col.typeRef}
+                                        onChange={(e) => {
+                                          const nextType = e.target.value as CamundaTypeRef;
+                                          updateDecision(activeDecision.id, (d) => ({
+                                            ...d,
+                                            inputs: d.inputs.map((c) =>
+                                              c.id === col.id
+                                                ? {
+                                                    ...c,
+                                                    typeRef: nextType,
+                                                  }
+                                                : c
+                                            ),
+                                            rules:
+                                              nextType === 'boolean'
+                                                ? d.rules.map((r) => ({
+                                                    ...r,
+                                                    inputEntries: {
+                                                      ...r.inputEntries,
+                                                      [col.id]: normalizeDmnBooleanCell(
+                                                        r.inputEntries[col.id] ?? '',
+                                                        'boolean'
+                                                      ),
+                                                    },
+                                                  }))
+                                                : d.rules,
+                                          }));
+                                        }}
+                                        aria-label="Expression input return type"
+                                        className="px-1 py-0.5 text-[10px] font-mono font-semibold text-violet-900 bg-white/80 border border-violet-300 rounded cursor-pointer"
+                                      >
+                                        <option value="string">string</option>
+                                        <option value="integer">integer</option>
+                                        <option value="long">long</option>
+                                        <option value="double">double</option>
+                                        <option value="boolean">boolean</option>
+                                        <option value="date">date</option>
+                                      </select>
+                                    </div>
+                                  ) : (
+                                    <span className="text-[11px] font-bold text-blue-900 truncate">
+                                      INPUT · {boundVar?.camundaType || col.typeRef}
+                                      {col.requiredDecisionId ? ' · Chained DMN' : ''}
+                                      {col.sourceKind === 'database' ? ' · DB' : ''}
                                     </span>
-                                    <select
-                                      value={col.typeRef}
-                                      onChange={(e) => {
-                                        const nextType = e.target.value as CamundaTypeRef;
-                                        updateDecision(activeDecision.id, (d) => ({
-                                          ...d,
-                                          inputs: d.inputs.map((c) =>
-                                            c.id === col.id
-                                              ? {
-                                                  ...c,
-                                                  typeRef: nextType,
-                                                }
-                                              : c
-                                          ),
-                                          rules:
-                                            nextType === 'boolean'
-                                              ? d.rules.map((r) => ({
-                                                  ...r,
-                                                  inputEntries: {
-                                                    ...r.inputEntries,
-                                                    [col.id]: normalizeDmnBooleanCell(
-                                                      r.inputEntries[col.id] ?? '',
-                                                      'boolean'
-                                                    ),
-                                                  },
-                                                }))
-                                              : d.rules,
-                                        }));
-                                      }}
-                                      aria-label="Expression input return type"
-                                      className="px-1 py-0.5 text-[10px] font-mono font-semibold text-violet-900 bg-white/80 border border-violet-300 rounded cursor-pointer"
-                                    >
-                                      <option value="string">string</option>
-                                      <option value="integer">integer</option>
-                                      <option value="long">long</option>
-                                      <option value="double">double</option>
-                                      <option value="boolean">boolean</option>
-                                      <option value="date">date</option>
-                                    </select>
-                                  </div>
-                                ) : (
-                                  <span className="text-[11px] font-bold text-blue-900 truncate">
-                                    INPUT · {boundVar?.camundaType || col.typeRef}
-                                    {col.requiredDecisionId ? ' · Chained DMN' : ''}
-                                    {col.sourceKind === 'database' ? ' · DB' : ''}
-                                  </span>
-                                )}
+                                  )}
+                                </div>
                                 <div className="flex items-center gap-1 shrink-0">
                                   <div className="inline-flex rounded border border-blue-300/80 bg-white overflow-hidden text-[10px] font-semibold">
                                     <button
@@ -3979,21 +4303,83 @@ export function DmnDrdWorkbench({
                     {activeDecision.outputs.map((col, colIdx) => {
                       const boundVar = varByPath.get(col.schemaPath);
                       const isLastOutput = colIdx === activeDecision.outputs.length - 1;
+                      const dragFromIdx =
+                        draggingColumn?.kind === 'output'
+                          ? activeDecision.outputs.findIndex((c) => c.id === draggingColumn.id)
+                          : -1;
+                      const isDraggingCol =
+                        draggingColumn?.kind === 'output' && draggingColumn.id === col.id;
+                      const isDropTarget =
+                        draggingColumn?.kind === 'output' &&
+                        dragOverColumnId === col.id &&
+                        draggingColumn.id !== col.id;
+                      const dropIndicatorClass = isDropTarget
+                        ? dragFromIdx < colIdx
+                          ? 'shadow-[inset_-3px_0_0_0_#059669]'
+                          : 'shadow-[inset_3px_0_0_0_#059669]'
+                        : '';
                       return (
                         <th
                           key={col.id}
-                          className={`min-w-[235px] p-0 text-left align-top bg-emerald-100/80 ${
+                          onMouseEnter={() => {
+                            if (draggingColumn?.kind === 'output') setDragOverColumnId(col.id);
+                          }}
+                          onMouseMove={() => {
+                            if (draggingColumn?.kind === 'output' && dragOverColumnId !== col.id) {
+                              setDragOverColumnId(col.id);
+                            }
+                          }}
+                          className={`min-w-[250px] p-0 text-left align-top bg-emerald-100/80 transition-opacity ${
                             isLastOutput
                               ? 'border-r-4 border-slate-500'
                               : 'border-r border-emerald-200'
-                          }`}
+                          } ${isDraggingCol ? 'opacity-60' : ''} ${dropIndicatorClass}`}
                         >
                           <div className="flex items-stretch h-full">
                             <div className="flex-1 min-w-0 p-2.5">
                               <div className="flex items-center justify-between gap-1.5 mb-1.5">
-                                <span className="text-[11px] font-bold text-emerald-900 truncate">
-                                  OUTPUT · {boundVar?.camundaType || col.typeRef}
-                                </span>
+                                <div className="flex items-center gap-1 min-w-0">
+                                  {activeDecision.outputs.length > 1 && (
+                                    <div className="inline-flex items-center shrink-0 rounded border border-emerald-300/80 bg-white/75 overflow-hidden">
+                                      <button
+                                        type="button"
+                                        onMouseDown={(e) => {
+                                          e.preventDefault();
+                                          setDraggingColumn({ kind: 'output', id: col.id });
+                                          setDragOverColumnId(col.id);
+                                        }}
+                                        className="p-0.5 text-emerald-700 hover:text-emerald-950 hover:bg-emerald-100/80 cursor-grab active:cursor-grabbing"
+                                        title="Drag to reorder output column"
+                                        aria-label={`Drag to reorder output column ${colIdx + 1}`}
+                                      >
+                                        <GripVertical className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={colIdx === 0}
+                                        onClick={() => moveDecisionColumn('output', colIdx, colIdx - 1)}
+                                        className="p-0.5 border-l border-emerald-200/80 text-emerald-700 hover:text-emerald-950 hover:bg-emerald-100/80 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                                        title="Move output column left"
+                                        aria-label={`Move output column ${colIdx + 1} left`}
+                                      >
+                                        <ChevronLeft className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={colIdx === activeDecision.outputs.length - 1}
+                                        onClick={() => moveDecisionColumn('output', colIdx, colIdx + 1)}
+                                        className="p-0.5 border-l border-emerald-200/80 text-emerald-700 hover:text-emerald-950 hover:bg-emerald-100/80 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                                        title="Move output column right"
+                                        aria-label={`Move output column ${colIdx + 1} right`}
+                                      >
+                                        <ChevronRight className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  )}
+                                  <span className="text-[11px] font-bold text-emerald-900 truncate">
+                                    OUTPUT · {boundVar?.camundaType || col.typeRef}
+                                  </span>
+                                </div>
                                 <div className="flex items-center gap-1 shrink-0">
                                   <button
                                     type="button"
@@ -7224,41 +7610,75 @@ export function DmnDrdWorkbench({
                     DRD Dependencies
                   </p>
                   {(() => {
-                    const resolveDepName = (sourceId: string) =>
-                      dmnModel.decisions.find((d) => d.id === sourceId)?.name ||
-                      dmnModel.inputData.find((i) => i.id === sourceId)?.name ||
-                      dmnModel.knowledgeSources.find((k) => k.id === sourceId)?.name ||
-                      (dmnModel.businessKnowledgeModels || []).find((b) => b.id === sourceId)?.name ||
-                      (dmnModel.decisionServices || []).find((s) => s.id === sourceId)?.name ||
-                      (dmnModel.textAnnotations || []).find((a) => a.id === sourceId)?.text ||
-                      sourceId;
+                    const resolveDepMeta = (sourceId: string): {
+                      name: string;
+                      kind: ObjectRefKind;
+                      badge: string;
+                    } => {
+                      const dec = dmnModel.decisions.find((d) => d.id === sourceId);
+                      if (dec) {
+                        const isExpr = dec.decisionKind === 'literalExpression';
+                        return {
+                          name: dec.name,
+                          kind: isExpr ? 'expression' : 'dmn',
+                          badge: isExpr ? 'FEEL' : 'DMN',
+                        };
+                      }
+                      const inp = dmnModel.inputData.find((i) => i.id === sourceId);
+                      if (inp) return { name: inp.name, kind: 'drd', badge: 'Input' };
+                      const ks = dmnModel.knowledgeSources.find((k) => k.id === sourceId);
+                      if (ks) return { name: ks.name, kind: 'drd', badge: 'Knowledge' };
+                      const bkm = (dmnModel.businessKnowledgeModels || []).find(
+                        (b) => b.id === sourceId
+                      );
+                      if (bkm) return { name: bkm.name, kind: 'drd', badge: 'BKM' };
+                      const ds = (dmnModel.decisionServices || []).find(
+                        (s) => s.id === sourceId
+                      );
+                      if (ds) return { name: ds.name, kind: 'drd', badge: 'Service' };
+                      const ann = (dmnModel.textAnnotations || []).find(
+                        (a) => a.id === sourceId
+                      );
+                      if (ann) return { name: ann.text, kind: 'unknown', badge: 'Note' };
+                      return { name: sourceId, kind: 'unknown', badge: 'Ref' };
+                    };
                     return sortByAlpha(
                       dmnModel.requirements.filter((r) => r.targetDecisionId === activeDecision.id),
-                      (req) => resolveDepName(req.sourceId)
-                    ).map((req) => (
-                      <div
-                        key={req.id}
-                        className="flex items-center justify-between text-xs p-2 bg-slate-50 border border-slate-200 rounded"
-                      >
-                        <span className="truncate text-slate-700">
-                          {resolveDepName(req.sourceId)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onChangeDmnModel({
-                              ...dmnModel,
-                              requirements: dmnModel.requirements.filter(
-                                (item) => item.id !== req.id
-                              ),
-                            })
-                          }
-                          className="text-slate-400 hover:text-red-600 cursor-pointer"
+                      (req) => resolveDepMeta(req.sourceId).name
+                    ).map((req) => {
+                      const dep = resolveDepMeta(req.sourceId);
+                      const depStyle = OBJECT_REF_STYLES[dep.kind];
+                      return (
+                        <div
+                          key={req.id}
+                          className="flex items-center justify-between gap-2 text-xs p-2 bg-slate-50 border border-slate-200 rounded"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ));
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            <ObjectRefIcon kind={dep.kind} size={13} />
+                            <span className="truncate text-slate-700">{dep.name}</span>
+                            <span
+                              className={`px-1 py-0.5 text-[9px] font-semibold uppercase border rounded shrink-0 ${depStyle.badgeClass}`}
+                            >
+                              {dep.badge}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeDmnModel({
+                                ...dmnModel,
+                                requirements: dmnModel.requirements.filter(
+                                  (item) => item.id !== req.id
+                                ),
+                              })
+                            }
+                            className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    });
                   })()}
                 </div>
 

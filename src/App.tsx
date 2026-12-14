@@ -1128,27 +1128,47 @@ export default function App() {
     ) {
       const decisionId = d.fixAction.decisionId;
       const isInput = d.fixAction.kind === 'addDmnInputCol';
-      commitProjectUpdate((prev) => ({
-        ...prev,
-        dmnModel: {
-          ...prev.dmnModel,
-          decisions: prev.dmnModel.decisions.map((dec) => {
-            if (dec.id !== decisionId) return dec;
-            if (isInput) {
-              const newCol = createEmptyInputColumn(dec.inputs.length + 1);
+      const targetSchemaPath = d.fixAction.schemaPath;
+      commitProjectUpdate((prev) => {
+        const schemaVars = targetSchemaPath ? flattenSchemaVariables(prev.schema) : [];
+        const matchedVar = targetSchemaPath
+          ? schemaVars.find((v) => v.path === targetSchemaPath)
+          : undefined;
+        return {
+          ...prev,
+          dmnModel: {
+            ...prev.dmnModel,
+            decisions: prev.dmnModel.decisions.map((dec) => {
+              if (dec.id !== decisionId) return dec;
+              if (isInput) {
+                const newCol = createEmptyInputColumn(dec.inputs.length + 1);
+                const populatedCol = targetSchemaPath
+                  ? {
+                      ...newCol,
+                      schemaPath: targetSchemaPath,
+                      label:
+                        matchedVar?.friendlyName ||
+                        targetSchemaPath.split('.').pop() ||
+                        targetSchemaPath,
+                      inputVariable: targetSchemaPath.split('.').pop() || targetSchemaPath,
+                      typeRef: matchedVar?.camundaType || newCol.typeRef,
+                      sourceKind: matchedVar?.sourceKind || newCol.sourceKind,
+                    }
+                  : newCol;
+                return ensureDecisionMinimumStructure({
+                  ...dec,
+                  inputs: [...dec.inputs, populatedCol],
+                });
+              }
+              const newCol = createEmptyOutputColumn(dec.outputs.length + 1);
               return ensureDecisionMinimumStructure({
                 ...dec,
-                inputs: [...dec.inputs, newCol],
+                outputs: [...dec.outputs, newCol],
               });
-            }
-            const newCol = createEmptyOutputColumn(dec.outputs.length + 1);
-            return ensureDecisionMinimumStructure({
-              ...dec,
-              outputs: [...dec.outputs, newCol],
-            });
-          }),
-        },
-      }));
+            }),
+          },
+        };
+      });
     } else if (
       d.fixAction.kind === 'setServiceTopic' &&
       d.fixAction.nodeId &&

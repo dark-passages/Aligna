@@ -1,20 +1,13 @@
 import { ArrowUpRight, Layers } from 'lucide-react';
 import { DrawingReferenceItem } from '../engine/drawingReferences';
 import { sortByAlpha } from '../engine/sortUtils';
+import { OBJECT_REF_STYLES, ObjectRefIcon } from './TaskIcons';
 
 interface TaskDrawingReferencesListProps {
   references: DrawingReferenceItem[];
   onOpenReference: (ref: DrawingReferenceItem) => void;
   title?: string;
 }
-
-const BADGE_CLASSES: Record<DrawingReferenceItem['kind'], string> = {
-  drd: 'bg-indigo-50 text-indigo-700 border-indigo-200',
-  dmn: 'bg-blue-50 text-blue-700 border-blue-200',
-  expression: 'bg-violet-50 text-violet-700 border-violet-200',
-  bpmn: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  subprocess: 'bg-amber-50 text-amber-800 border-amber-200',
-};
 
 export function TaskDrawingReferencesList({
   references,
@@ -39,41 +32,47 @@ export function TaskDrawingReferencesList({
         </p>
       ) : (
         <div className="space-y-1.5">
-          {sortByAlpha(references, (item) => item.name).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onOpenReference(item)}
-              title={`Open drawing: ${item.name}`}
-              className="w-full text-left px-2.5 py-2 rounded-md border border-slate-200 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 transition-colors flex items-center justify-between gap-2 cursor-pointer group"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span
-                    className={`px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide border rounded shrink-0 ${
-                      BADGE_CLASSES[item.kind]
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                  <span className="text-xs font-medium text-slate-800 group-hover:text-blue-700 group-hover:underline truncate">
-                    {item.name}
-                  </span>
-                  {item.isCurrent && (
-                    <span className="text-[9px] font-medium text-slate-500 shrink-0">
-                      (Current)
+          {sortByAlpha(references, (item) => item.name).map((item) => {
+            const style = OBJECT_REF_STYLES[item.kind];
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onOpenReference(item)}
+                title={`Open drawing: ${item.name}`}
+                className={`w-full text-left px-2.5 py-2 rounded-md border transition-colors flex items-center justify-between gap-2 cursor-pointer group ${style.buttonClass}`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <ObjectRefIcon kind={item.kind} size={13} />
+                    <span
+                      className={`px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide border rounded shrink-0 bg-white/80 ${style.badgeClass}`}
+                    >
+                      {item.badge}
                     </span>
+                    <span
+                      className={`text-xs font-medium text-slate-800 group-hover:underline truncate ${style.titleHoverClass}`}
+                    >
+                      {item.name}
+                    </span>
+                    {item.isCurrent && (
+                      <span className="text-[9px] font-medium text-slate-500 shrink-0">
+                        (Current)
+                      </span>
+                    )}
+                  </div>
+                  {item.subtitle && (
+                    <p className={`text-[10px] truncate mt-0.5 ${style.subtextClass}`}>
+                      {item.subtitle}
+                    </p>
                   )}
                 </div>
-                {item.subtitle && (
-                  <p className="text-[10px] text-slate-500 truncate mt-0.5">
-                    {item.subtitle}
-                  </p>
-                )}
-              </div>
-              <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-blue-600 shrink-0" />
-            </button>
-          ))}
+                <ArrowUpRight
+                  className={`w-3.5 h-3.5 opacity-70 group-hover:opacity-100 shrink-0 ${style.iconColorClass}`}
+                />
+              </button>
+            );
+          })}
         </div>
       )}
     </div>

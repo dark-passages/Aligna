@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import JSZip from 'jszip';
-import { Archive, Database, Download, FileCode2, Search, X } from 'lucide-react';
+import { Archive, Database, Download, FileCode2, Search, Workflow, X } from 'lucide-react';
 import {
   exportBpmnXml,
   exportDmnXml,
@@ -9,6 +9,7 @@ import {
 import { schemaToJsonSchema } from '../engine/schemaSync';
 import { sortByAlpha } from '../engine/sortUtils';
 import { ValidationDiagnostic, WorkspaceProject } from '../types/model';
+import { DmnTableIcon } from './TaskIcons';
 
 interface ExportModalProps {
   project: WorkspaceProject;
@@ -150,7 +151,7 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
               className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <FileCode2 className="w-4 h-4 text-blue-600 shrink-0" />
+                <Workflow className="w-4 h-4 text-slate-600 shrink-0" />
                 <div className="min-w-0">
                   <p className="font-mono font-medium text-slate-900 truncate">
                     {proc.processKey}.bpmn
@@ -190,7 +191,7 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
 
           <div className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2.5 min-w-0">
-              <FileCode2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <DmnTableIcon size={15} />
               <div className="min-w-0">
                 <p className="font-mono font-medium text-slate-900 truncate">
                   {project.dmnModel.id}.dmn
@@ -250,7 +251,7 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
 
           <div className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2.5 min-w-0">
-              <Database className="w-4 h-4 text-amber-600 shrink-0" />
+              <Database className="w-4 h-4 text-emerald-700 shrink-0" />
               <div className="min-w-0">
                 <p className="font-mono font-medium text-slate-900 truncate">
                   {companionFilename}

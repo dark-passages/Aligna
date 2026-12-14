@@ -1,9 +1,92 @@
 import React from 'react';
+import {
+  CornerDownRight,
+  Database,
+  Folder,
+  FolderOpen,
+  HelpCircle,
+  Workflow,
+} from 'lucide-react';
 
 interface IconProps {
   size?: number;
   className?: string;
 }
+
+export type ObjectRefKind =
+  | 'drd'
+  | 'dmn'
+  | 'expression'
+  | 'bpmn'
+  | 'subprocess'
+  | 'database'
+  | 'unknown';
+
+export interface ObjectRefStyle {
+  buttonClass: string;
+  badgeClass: string;
+  subtextClass: string;
+  titleHoverClass: string;
+  iconColorClass: string;
+}
+
+export const OBJECT_REF_STYLES: Record<ObjectRefKind, ObjectRefStyle> = {
+  drd: {
+    buttonClass:
+      'text-amber-800 bg-amber-50 hover:bg-amber-100 border-amber-200',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+    subtextClass: 'text-amber-700/85',
+    titleHoverClass: 'group-hover:text-amber-900',
+    iconColorClass: 'text-amber-600',
+  },
+  dmn: {
+    buttonClass: 'text-blue-700 bg-blue-50 hover:bg-blue-100 border-blue-200',
+    badgeClass: 'bg-blue-50 text-blue-700 border-blue-200',
+    subtextClass: 'text-blue-700/85',
+    titleHoverClass: 'group-hover:text-blue-700',
+    iconColorClass: 'text-blue-600',
+  },
+  expression: {
+    buttonClass:
+      'text-violet-700 bg-violet-50 hover:bg-violet-100 border-violet-200',
+    badgeClass: 'bg-violet-50 text-violet-700 border-violet-200',
+    subtextClass: 'text-violet-600/85',
+    titleHoverClass: 'group-hover:text-violet-700',
+    iconColorClass: 'text-violet-600',
+  },
+  bpmn: {
+    buttonClass:
+      'text-slate-700 bg-slate-100 hover:bg-slate-200/80 border-slate-300',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-300',
+    subtextClass: 'text-slate-600',
+    titleHoverClass: 'group-hover:text-slate-900',
+    iconColorClass: 'text-slate-600',
+  },
+  subprocess: {
+    buttonClass:
+      'text-slate-700 bg-slate-100 hover:bg-slate-200/80 border-slate-300',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-300',
+    subtextClass: 'text-slate-600',
+    titleHoverClass: 'group-hover:text-slate-900',
+    iconColorClass: 'text-slate-600',
+  },
+  database: {
+    buttonClass:
+      'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border-emerald-200',
+    badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+    subtextClass: 'text-emerald-700/85',
+    titleHoverClass: 'group-hover:text-emerald-900',
+    iconColorClass: 'text-emerald-700',
+  },
+  unknown: {
+    buttonClass:
+      'text-slate-600 bg-slate-100 hover:bg-slate-200/80 border-slate-300',
+    badgeClass: 'bg-slate-100 text-slate-600 border-slate-300',
+    subtextClass: 'text-slate-500',
+    titleHoverClass: 'group-hover:text-slate-900',
+    iconColorClass: 'text-slate-500',
+  },
+};
 
 export function DmnTableIcon({ size = 14, className = '' }: IconProps) {
   return (
@@ -63,6 +146,75 @@ export function ExpressionBracesIcon({ size = 14, className = '' }: IconProps) {
       </text>
     </svg>
   );
+}
+
+export function DrdFolderIcon({
+  size = 14,
+  open = false,
+  className = '',
+}: IconProps & { open?: boolean }) {
+  const Icon = open ? FolderOpen : Folder;
+  return (
+    <Icon
+      style={{ width: size, height: size }}
+      aria-hidden="true"
+      className={`text-amber-600 shrink-0 ${className}`}
+    />
+  );
+}
+
+export function ObjectRefIcon({
+  kind,
+  size = 14,
+  className = '',
+  open = false,
+}: {
+  kind: ObjectRefKind;
+  size?: number;
+  className?: string;
+  open?: boolean;
+}) {
+  switch (kind) {
+    case 'drd':
+      return <DrdFolderIcon size={size} open={open} className={className} />;
+    case 'dmn':
+      return <DmnTableIcon size={size} className={className} />;
+    case 'expression':
+      return <ExpressionBracesIcon size={size} className={className} />;
+    case 'subprocess':
+      return (
+        <CornerDownRight
+          style={{ width: size, height: size }}
+          aria-hidden="true"
+          className={`text-slate-600 shrink-0 ${className}`}
+        />
+      );
+    case 'bpmn':
+      return (
+        <Workflow
+          style={{ width: size, height: size }}
+          aria-hidden="true"
+          className={`text-slate-600 shrink-0 ${className}`}
+        />
+      );
+    case 'database':
+      return (
+        <Database
+          style={{ width: size, height: size }}
+          aria-hidden="true"
+          className={`text-emerald-700 shrink-0 ${className}`}
+        />
+      );
+    case 'unknown':
+    default:
+      return (
+        <HelpCircle
+          style={{ width: size, height: size }}
+          aria-hidden="true"
+          className={`text-slate-500 shrink-0 ${className}`}
+        />
+      );
+  }
 }
 
 export function UserTaskIcon({ size = 13, className = '' }: IconProps) {

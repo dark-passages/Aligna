@@ -151,7 +151,9 @@ export function TaskSelectorDropdown({
                   }}
                   className={`w-full px-2.5 py-1.5 text-left text-xs rounded flex items-center gap-2 cursor-pointer transition-colors ${
                     isSel
-                      ? 'bg-blue-50 text-blue-800 font-semibold'
+                      ? isExpr
+                        ? 'bg-violet-50 text-violet-800 font-semibold'
+                        : 'bg-blue-50 text-blue-800 font-semibold'
                       : 'text-slate-800 hover:bg-slate-50 font-medium'
                   }`}
                 >
@@ -166,7 +168,13 @@ export function TaskSelectorDropdown({
                       </span>
                     )}
                   </div>
-                  {isSel && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                  {isSel && (
+                    <Check
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        isExpr ? 'text-violet-600' : 'text-blue-600'
+                      }`}
+                    />
+                  )}
                 </button>
               );
             })}
