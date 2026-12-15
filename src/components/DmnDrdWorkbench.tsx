@@ -7356,7 +7356,7 @@ export function DmnDrdWorkbench({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className={engineProfile === 'functional' ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2'}>
                     <div>
                       <label className="block text-[11px] font-medium text-slate-700 mb-1">
                         {isActiveExpression || activeDecision.outputs.length <= 1
@@ -7387,31 +7387,33 @@ export function DmnDrdWorkbench({
                         />
                       )}
                     </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                        mapDecisionResult
-                      </label>
-                      <select
-                        value={
-                          activeDecision.mapDecisionResult ||
-                          (activeDecision.outputs.length <= 1 ? 'singleEntry' : 'singleResult')
-                        }
-                        onChange={(e) =>
-                          updateDecision(activeDecision.id, (d) => ({
-                            ...d,
-                            mapDecisionResult: e.target.value as CamundaMapDecisionResult,
-                          }))
-                        }
-                        className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
-                      >
-                        <option value="singleEntry">singleEntry</option>
-                        <option value="singleResult">singleResult</option>
-                        <option value="collectEntries">collectEntries</option>
-                        <option value="resultList">resultList</option>
-                      </select>
-                    </div>
+                    {engineProfile !== 'functional' && (
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          mapDecisionResult
+                        </label>
+                        <select
+                          value={
+                            activeDecision.mapDecisionResult ||
+                            (activeDecision.outputs.length <= 1 ? 'singleEntry' : 'singleResult')
+                          }
+                          onChange={(e) =>
+                            updateDecision(activeDecision.id, (d) => ({
+                              ...d,
+                              mapDecisionResult: e.target.value as CamundaMapDecisionResult,
+                            }))
+                          }
+                          className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
+                        >
+                          <option value="singleEntry">singleEntry</option>
+                          <option value="singleResult">singleResult</option>
+                          <option value="collectEntries">collectEntries</option>
+                          <option value="resultList">resultList</option>
+                        </select>
+                      </div>
+                    )}
                   </div>
-                  {engineProfile !== 'camunda8' && (
+                  {engineProfile !== 'camunda8' && engineProfile !== 'functional' && (
                     <div className="grid grid-cols-2 gap-2">
                       <div>
                         <label className="block text-[11px] font-medium text-slate-700 mb-1">

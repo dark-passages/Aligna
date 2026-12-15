@@ -2,14 +2,17 @@ import { useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import { Archive, Database, Download, FileCode2, Search, Workflow, X } from 'lucide-react';
 import {
+  allocateUniqueHumanFilename,
+  buildDrdDmnModels,
   exportBpmnXml,
   exportDmnXml,
   exportProjectCompanionJson,
+  sanitizeHumanExportFilename,
 } from '../engine/camundaXml';
 import { schemaToJsonSchema } from '../engine/schemaSync';
 import { sortByAlpha } from '../engine/sortUtils';
 import { ValidationDiagnostic, WorkspaceProject } from '../types/model';
-import { DmnTableIcon } from './TaskIcons';
+import { DmnTableIcon, DrdFolderIcon } from './TaskIcons';
 
 interface ExportModalProps {
   project: WorkspaceProject;
@@ -48,17 +51,33 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
       .replace(/^_|_$/g, '') || 'project';
   const companionFilename = `${projectSlug}.environment-data.json`;
 
+  const processExports = useMemo(() => {
+    const used = new Set<string>();
+    return project.processes.map((proc, idx) => {
+      const base = sanitizeHumanExportFilename(
+        proc.name,
+        proc.processKey || `Process ${idx + 1}`
+      );
+      const uniqueBase = allocateUniqueHumanFilename(base, used);
+      return {
+        proc,
+        fileName: `${uniqueBase}.bpmn`,
+      };
+    });
+  }, [project.processes]);
+
   const filteredProcesses = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = !q
-      ? project.processes
-      : project.processes.filter(
-          (p) =>
-            p.name.toLowerCase().includes(q) ||
-            p.processKey.toLowerCase().includes(q)
+      ? processExports
+      : processExports.filter(
+          ({ proc, fileName }) =>
+            proc.name.toLowerCase().includes(q) ||
+            proc.processKey.toLowerCase().includes(q) ||
+            fileName.toLowerCase().includes(q)
         );
-    return sortByAlpha(list, (p) => `${p.processKey}.bpmn`);
-  }, [project.processes, searchQuery]);
+    return sortByAlpha(list, (item) => item.fileName);
+  }, [processExports, searchQuery]);
 
   const visibleProcesses = useMemo(() => {
     if (showAllProcs || filteredProcesses.length <= MAX_EXPORT_ROWS) {
@@ -67,27 +86,46 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
     return filteredProcesses.slice(0, MAX_EXPORT_ROWS);
   }, [filteredProcesses, showAllProcs]);
 
+  const drdExports = useMemo(
+    () => buildDrdDmnModels(project.dmnModel),
+    [project.dmnModel]
+  );
+
+  const filteredDrdExports = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = !q
+      ? drdExports
+      : drdExports.filter(
+          (slice) =>
+            slice.drd.name.toLowerCase().includes(q) ||
+            slice.fileName.toLowerCase().includes(q)
+        );
+    return sortByAlpha(list, (slice) => slice.fileName);
+  }, [drdExports, searchQuery]);
+
   const handleDownloadZip = async () => {
     setZipBusy(true);
     try {
       const zip = new JSZip();
       const procFolder = zip.folder('processes');
-      for (const proc of project.processes) {
+      for (const { proc, fileName } of processExports) {
         procFolder?.file(
-          `${proc.processKey}.bpmn`,
+          fileName,
           exportBpmnXml(proc, engineProfile, project.dmnModel, project.processes)
         );
       }
       const dmnFolder = zip.folder('decisions');
-      dmnFolder?.file(
-        `${project.dmnModel.id}.dmn`,
-        exportDmnXml(
-          project.dmnModel,
-          engineProfile,
-          project.schema,
-          project.databaseSources
-        )
-      );
+      for (const slice of drdExports) {
+        dmnFolder?.file(
+          slice.fileName,
+          exportDmnXml(
+            slice.model,
+            engineProfile,
+            project.schema,
+            project.databaseSources
+          )
+        );
+      }
       zip.file(
         `${project.schema.title || 'process'}.schema.json`,
         schemaToJsonSchema(project.schema)
@@ -131,21 +169,21 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
           </div>
         )}
 
-        {project.processes.length > 5 && (
+        {(project.processes.length > 5 || drdExports.length > 3) && (
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={`Search ${project.processes.length} BPMN processes...`}
+              placeholder={`Search ${project.processes.length} BPMN and ${drdExports.length} DRD files...`}
               className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-md bg-slate-50 focus:bg-white focus:outline-none focus:border-blue-400"
             />
           </div>
         )}
 
         <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-lg">
-          {visibleProcesses.map((proc) => (
+          {visibleProcesses.map(({ proc, fileName }) => (
             <div
               key={proc.id}
               className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
@@ -153,11 +191,11 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
               <div className="flex items-center gap-2.5 min-w-0">
                 <Workflow className="w-4 h-4 text-slate-600 shrink-0" />
                 <div className="min-w-0">
-                  <p className="font-mono font-medium text-slate-900 truncate">
-                    {proc.processKey}.bpmn
+                  <p className="font-medium text-slate-900 truncate">
+                    {fileName}
                   </p>
                   <p className="text-[11px] text-slate-500 truncate">
-                    {proc.name} · {proc.nodes.length} elements
+                    <span className="font-mono">{proc.processKey}</span> · {proc.nodes.length} elements
                   </p>
                 </div>
               </div>
@@ -165,7 +203,7 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
                 type="button"
                 onClick={() =>
                   downloadFile(
-                    `${proc.processKey}.bpmn`,
+                    fileName,
                     exportBpmnXml(proc, engineProfile, project.dmnModel, project.processes)
                   )
                 }
@@ -189,37 +227,46 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
             </div>
           )}
 
-          <div className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <DmnTableIcon size={15} />
-              <div className="min-w-0">
-                <p className="font-mono font-medium text-slate-900 truncate">
-                  {project.dmnModel.id}.dmn
-                </p>
-                <p className="text-[11px] text-slate-500">
-                  DMN 1.3 · {project.dmnModel.decisions.length} decision(s)
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() =>
-                downloadFile(
-                  `${project.dmnModel.id}.dmn`,
-                  exportDmnXml(
-                    project.dmnModel,
-                    engineProfile,
-                    project.schema,
-                    project.databaseSources
-                  )
-                )
-              }
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md flex items-center gap-1 cursor-pointer shrink-0"
+          {filteredDrdExports.map((slice) => (
+            <div
+              key={slice.drd.id}
+              className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download</span>
-            </button>
-          </div>
+              <div className="flex items-center gap-2.5 min-w-0">
+                {drdExports.length > 1 ? (
+                  <DrdFolderIcon size={15} />
+                ) : (
+                  <DmnTableIcon size={15} />
+                )}
+                <div className="min-w-0">
+                  <p className="font-medium text-slate-900 truncate">
+                    {slice.fileName}
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    DMN 1.3 · {slice.decisionCount} decision(s)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadFile(
+                    slice.fileName,
+                    exportDmnXml(
+                      slice.model,
+                      engineProfile,
+                      project.schema,
+                      project.databaseSources
+                    )
+                  )
+                }
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download</span>
+              </button>
+            </div>
+          ))}
 
           <div className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -280,7 +327,7 @@ export function ExportModal({ project, diagnostics, onClose }: ExportModalProps)
 
         <div className="flex items-center justify-between gap-2 pt-1">
           <span className="text-[11px] text-slate-500 tabular-nums">
-            {project.processes.length} BPMN + {project.dmnModel.decisions.length} DMN
+            {project.processes.length} BPMN + {drdExports.length} DRD ({project.dmnModel.decisions.length} DMN)
           </span>
           <div className="flex items-center gap-2">
             <button

@@ -1,13 +1,12 @@
+# Import
+* When importing, make sure all ID's of BPMN, DRD, DMN, Expressions and connections are unique.
 
-
-# Schema
+# Export 
+* I want to exported my project but there is only 1 .dmn file in the .zip file, where are the other DRD's? 
+* When Importing the .zip file all BPMN drawings containing a Pool had their human friendly name replaced by the ID. Make sure the human name can be imported too. 
 
 
 # BPMN
-
-* For Tasks there is a sugestion for input and output parameters, this list needs to be filtered, when there is already an object that supplies the data, it should not be sugested on all other objects as output.
-
-
 * Reorganise layout should minimize the number of crossing lines.
 
 

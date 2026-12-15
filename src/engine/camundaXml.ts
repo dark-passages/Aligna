@@ -13,6 +13,7 @@ import {
   DatabaseSource,
   DmnCollectAggregator,
   DmnDecisionTable,
+  DmnDrdGraph,
   DmnHitPolicy,
   DmnInputColumn,
   DmnInputData,
@@ -31,7 +32,7 @@ import {
   WorkspaceProject,
 } from '../types/model';
 import { mergeConsistencyRules } from './consistencyRules';
-import { ensureDecisionMinimumStructure } from './dmnDefaults';
+import { ensureDecisionMinimumStructure, ensureDmnDrds } from './dmnDefaults';
 import { generateMeaningfulId } from './idGenerator';
 import { normalizeBooleanKeywords, normalizeDmnBooleanCell } from './juel';
 import {
@@ -1103,6 +1104,129 @@ export function exportBpmnXml(
 
   lines.push('</bpmn:definitions>');
   return lines.join('\n');
+}
+
+export function sanitizeHumanExportFilename(
+  name: string | undefined,
+  fallback: string
+): string {
+  const cleaned = (name || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  return cleaned || fallback;
+}
+
+export function allocateUniqueHumanFilename(
+  baseName: string,
+  usedLower: Set<string>
+): string {
+  let candidate = baseName;
+  let suffix = 2;
+  while (usedLower.has(candidate.toLowerCase())) {
+    candidate = `${baseName} (${suffix})`;
+    suffix += 1;
+  }
+  usedLower.add(candidate.toLowerCase());
+  return candidate;
+}
+
+export interface DrdExportSlice {
+  drd: DmnDrdGraph;
+  fileBaseName: string;
+  fileName: string;
+  model: DmnModel;
+  decisionCount: number;
+}
+
+export function buildDrdDmnModels(dmnModel: DmnModel): DrdExportSlice[] {
+  const { drds } = ensureDmnDrds(dmnModel);
+  const firstDrdId = drds[0].id;
+
+  if (drds.length <= 1) {
+    const fileBaseName = sanitizeHumanExportFilename(
+      drds[0].name || dmnModel.name,
+      dmnModel.id || drds[0].id || 'decisions'
+    );
+    return [
+      {
+        drd: drds[0],
+        fileBaseName,
+        fileName: `${fileBaseName}.dmn`,
+        model: dmnModel,
+        decisionCount: dmnModel.decisions.length,
+      },
+    ];
+  }
+
+  const usedFileNames = new Set<string>();
+  return drds.map((drd, idx) => {
+    const baseCandidate = sanitizeHumanExportFilename(
+      drd.name,
+      drd.id || `DRD ${idx + 1}`
+    );
+    const fileBaseName = allocateUniqueHumanFilename(baseCandidate, usedFileNames);
+
+    const inDrd = (itemDrdId?: string) => (itemDrdId || firstDrdId) === drd.id;
+    const decisions = dmnModel.decisions.filter((d) => inDrd(d.drdId));
+    const inputData = dmnModel.inputData.filter((i) => inDrd(i.drdId));
+    const knowledgeSources = dmnModel.knowledgeSources.filter((k) => inDrd(k.drdId));
+    const businessKnowledgeModels = (dmnModel.businessKnowledgeModels || []).filter((b) =>
+      inDrd(b.drdId)
+    );
+    const decisionServices = (dmnModel.decisionServices || []).filter((s) =>
+      inDrd(s.drdId)
+    );
+    const textAnnotations = (dmnModel.textAnnotations || []).filter((a) =>
+      inDrd(a.drdId)
+    );
+
+    const nodeIds = new Set<string>([
+      ...decisions.map((d) => d.id),
+      ...inputData.map((i) => i.id),
+      ...knowledgeSources.map((k) => k.id),
+      ...businessKnowledgeModels.map((b) => b.id),
+      ...decisionServices.map((s) => s.id),
+      ...textAnnotations.map((a) => a.id),
+    ]);
+
+    const requirements = dmnModel.requirements.filter(
+      (r) =>
+        inDrd(r.drdId) ||
+        (nodeIds.has(r.sourceId) && nodeIds.has(r.targetDecisionId))
+    );
+    const associations = (dmnModel.associations || []).filter(
+      (a) => inDrd(a.drdId) || (nodeIds.has(a.sourceId) && nodeIds.has(a.targetId))
+    );
+
+    const safeXmlId =
+      (drd.id || '').replace(/[^A-Za-z0-9_.-]+/g, '_') || `drd_${idx + 1}`;
+
+    const scopedModel: DmnModel = {
+      id: safeXmlId,
+      name: drd.name || dmnModel.name,
+      namespace: dmnModel.namespace,
+      drds: [drd],
+      activeDrdId: drd.id,
+      decisions,
+      inputData,
+      knowledgeSources,
+      businessKnowledgeModels,
+      decisionServices,
+      textAnnotations,
+      requirements,
+      associations,
+    };
+
+    return {
+      drd,
+      fileBaseName,
+      fileName: `${fileBaseName}.dmn`,
+      model: scopedModel,
+      decisionCount: decisions.length,
+    };
+  });
 }
 
 export function exportDmnXml(
@@ -3018,7 +3142,8 @@ export function importCamundaFiles(
       const shapeBounds = diagramDi.shapeBounds;
       const edgeWaypoints = diagramDi.edgeWaypoints;
       const processKey = procEl.getAttribute('id') || `Process_${processes.length + 1}`;
-      const processName = procEl.getAttribute('name') || file.name.replace(/\.bpmn$/i, '');
+      const rawProcessName = procEl.getAttribute('name')?.trim() || '';
+      const processName = rawProcessName || file.name.replace(/\.bpmn$/i, '');
       const isExecutable = procEl.getAttribute('isExecutable') !== 'false';
       const procHistoryTimeToLive = getCamundaAttr(procEl, 'historyTimeToLive');
       const procVersionTag = getCamundaAttr(procEl, 'versionTag');
@@ -3678,6 +3803,7 @@ export function importCamundaFiles(
 
       return {
         processKey,
+        rawProcessName,
         processName,
         isExecutable,
         historyTimeToLive: procHistoryTimeToLive,
@@ -3735,10 +3861,11 @@ export function importCamundaFiles(
 
       for (const part of collabParticipants) {
         const partElId = part.getAttribute('id') || `Participant_${pools.length + 1}`;
-        const partName = part.getAttribute('name') || partElId;
         const procRef = part.getAttribute('processRef') || undefined;
         const pb = collabDiagram.shapeBounds.get(partElId);
         const matchingProc = parsedProcs.find((p) => p.processKey === procRef);
+        const partName =
+          part.getAttribute('name')?.trim() || matchingProc?.rawProcessName || partElId;
         const poolId = `pool_${Math.random().toString(36).slice(2, 8)}`;
         poolByElementId.set(partElId, poolId);
         pools.push({
@@ -3872,10 +3999,19 @@ export function importCamundaFiles(
         });
       }
 
+      const resolvedCollabProcessName =
+        parsedProcs.find((p) => p.rawProcessName)?.rawProcessName ||
+        collabEl?.getAttribute('name')?.trim() ||
+        (pools.length === 1 && pools[0].name.trim() !== pools[0].elementId
+          ? pools[0].name.trim()
+          : '') ||
+        file.name.replace(/\.bpmn$/i, '') ||
+        parsedProcs[0].processKey;
+
       processes.push({
         id: `proc_${Math.random().toString(36).slice(2, 8)}`,
         processKey: parsedProcs[0].processKey,
-        name: file.name.replace(/\.bpmn$/i, '') || parsedProcs[0].processName,
+        name: resolvedCollabProcessName,
         isExecutable: parsedProcs.some((p) => p.isExecutable),
         historyTimeToLive: parsedProcs[0].historyTimeToLive,
         versionTag: parsedProcs[0].versionTag,

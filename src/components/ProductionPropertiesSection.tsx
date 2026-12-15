@@ -75,7 +75,12 @@ export function ProcessProductionSection({
   onChangeProcess: (next: BpmnProcess) => void;
 }) {
   const ext = prefixLabel(engineProfile);
+  const isFunctional = engineProfile === 'functional';
   const listeners = process.executionListeners || [];
+
+  if (isFunctional) {
+    return null;
+  }
 
   const addListener = () => {
     const next: BpmnExecutionListener = {
@@ -94,18 +99,14 @@ export function ProcessProductionSection({
     <>
       <CollapsibleBlock
         title={`Deployment & ${
-          engineProfile === 'functional'
-            ? 'Functional Design'
-            : engineProfile === 'operaton'
+          engineProfile === 'operaton'
             ? 'Operaton'
             : engineProfile === 'camunda7'
             ? 'Camunda 7'
             : 'Camunda 8'
         } Engine`}
         badge={
-          engineProfile === 'functional'
-            ? 'Functional'
-            : process.historyTimeToLive || (engineProfile === 'camunda8' ? 'Zeebe' : 'No TTL')
+          process.historyTimeToLive || (engineProfile === 'camunda8' ? 'Zeebe' : 'No TTL')
         }
         defaultOpen
       >
@@ -335,11 +336,14 @@ export function NodeProductionSection({
   onJumpToProcess?: (processId: string) => void;
 }) {
   const ext = prefixLabel(engineProfile);
+  const isFunctional = engineProfile === 'functional';
   const execListeners = node.executionListeners || [];
   const taskListeners = node.taskListeners || [];
 
   const showAsyncAndListeners =
-    node.type !== 'dataObjectReference' && node.type !== 'dataStoreReference';
+    !isFunctional &&
+    node.type !== 'dataObjectReference' &&
+    node.type !== 'dataStoreReference';
   const showMultiInstance =
     node.type === 'task' ||
     node.type === 'userTask' ||
@@ -430,7 +434,7 @@ export function NodeProductionSection({
                 </select>
               </div>
 
-              {engineProfile !== 'camunda8' && (
+              {engineProfile !== 'camunda8' && !isFunctional && (
                 <>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
@@ -527,22 +531,24 @@ export function NodeProductionSection({
             </label>
           )}
 
-          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={Boolean(node.inheritVariables)}
-              onChange={(e) =>
-                onUpdateNode((n) => ({ ...n, inheritVariables: e.target.checked }))
-              }
-              className="rounded border-slate-300 text-blue-600"
-            />
-            <span>Pass all variables in/out ({ext}:in / out variables=&quot;all&quot;)</span>
-          </label>
+          {!isFunctional && (
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(node.inheritVariables)}
+                onChange={(e) =>
+                  onUpdateNode((n) => ({ ...n, inheritVariables: e.target.checked }))
+                }
+                className="rounded border-slate-300 text-blue-600"
+              />
+              <span>Pass all variables in/out ({ext}:in / out variables=&quot;all&quot;)</span>
+            </label>
+          )}
         </CollapsibleBlock>
       )}
 
       {/* Enhanced Service / Send Task Implementation */}
-      {(node.type === 'serviceTask' || node.type === 'sendTask') && (
+      {!isFunctional && (node.type === 'serviceTask' || node.type === 'sendTask') && (
         <CollapsibleBlock
           title="Service Implementation Mode"
           badge={implType}
@@ -682,7 +688,8 @@ export function NodeProductionSection({
 
       {/* Enhanced DMN Binding Versioning */}
       {(node.type === 'businessRuleTask' || node.type === 'expressionTask') &&
-        engineProfile !== 'camunda8' && (
+        engineProfile !== 'camunda8' &&
+        !isFunctional && (
           <CollapsibleBlock
             title="Decision Version Binding"
             badge={node.decisionRefBinding || 'latest'}
@@ -773,24 +780,22 @@ export function NodeProductionSection({
       {/* Enhanced User Task Routing, Dates, Forms & Task Listeners */}
       {node.type === 'userTask' && (
         <CollapsibleBlock
-          title="Routing, Dates, Forms & Task Listeners"
+          title={isFunctional ? 'Assignees, Dates & Form Fields' : 'Routing, Dates, Forms & Task Listeners'}
           badge={
-            taskListeners.length > 0
+            !isFunctional && taskListeners.length > 0
               ? `${taskListeners.length} lst`
-              : node.candidateGroups || node.formKey || node.formRef || undefined
+              : node.candidateGroups || (!isFunctional && (node.formKey || node.formRef)) || undefined
           }
           defaultOpen={Boolean(
             node.candidateUsers ||
               node.candidateGroups ||
-              node.formKey ||
-              node.formRef ||
-              taskListeners.length > 0
+              (!isFunctional && (node.formKey || node.formRef || taskListeners.length > 0))
           )}
         >
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                {ext}:candidateUsers
+                {isFunctional ? 'Candidate Users' : `${ext}:candidateUsers`}
               </label>
               <input
                 type="text"
@@ -804,7 +809,7 @@ export function NodeProductionSection({
             </div>
             <div>
               <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                {ext}:candidateGroups
+                {isFunctional ? 'Candidate Groups' : `${ext}:candidateGroups`}
               </label>
               <input
                 type="text"
@@ -863,58 +868,62 @@ export function NodeProductionSection({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                {ext}:formKey
-              </label>
-              <input
-                type="text"
-                value={node.formKey || ''}
-                onChange={(e) =>
-                  onUpdateNode((n) => ({ ...n, formKey: e.target.value }))
-                }
-                placeholder="embedded:app:..."
-                className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                {ext}:formRef
-              </label>
-              <input
-                type="text"
-                value={node.formRef || ''}
-                onChange={(e) =>
-                  onUpdateNode((n) => ({ ...n, formRef: e.target.value }))
-                }
-                placeholder="review-form"
-                className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
-              />
-            </div>
-          </div>
+          {!isFunctional && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {ext}:formKey
+                  </label>
+                  <input
+                    type="text"
+                    value={node.formKey || ''}
+                    onChange={(e) =>
+                      onUpdateNode((n) => ({ ...n, formKey: e.target.value }))
+                    }
+                    placeholder="embedded:app:..."
+                    className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {ext}:formRef
+                  </label>
+                  <input
+                    type="text"
+                    value={node.formRef || ''}
+                    onChange={(e) =>
+                      onUpdateNode((n) => ({ ...n, formRef: e.target.value }))
+                    }
+                    placeholder="review-form"
+                    className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md"
+                  />
+                </div>
+              </div>
 
-          {node.formRef && engineProfile !== 'camunda8' && (
-            <div>
-              <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                {ext}:formRefBinding
-              </label>
-              <select
-                value={node.formRefBinding || 'latest'}
-                onChange={(e) =>
-                  onUpdateNode((n) => ({
-                    ...n,
-                    formRefBinding: e.target.value as VersionedBindingKind,
-                  }))
-                }
-                className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
-              >
-                <option value="latest">latest</option>
-                <option value="deployment">deployment</option>
-                <option value="version">version</option>
-                <option value="versionTag">versionTag</option>
-              </select>
-            </div>
+              {node.formRef && engineProfile !== 'camunda8' && (
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    {ext}:formRefBinding
+                  </label>
+                  <select
+                    value={node.formRefBinding || 'latest'}
+                    onChange={(e) =>
+                      onUpdateNode((n) => ({
+                        ...n,
+                        formRefBinding: e.target.value as VersionedBindingKind,
+                      }))
+                    }
+                    className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
+                  >
+                    <option value="latest">latest</option>
+                    <option value="deployment">deployment</option>
+                    <option value="version">version</option>
+                    <option value="versionTag">versionTag</option>
+                  </select>
+                </div>
+              )}
+            </>
           )}
 
           <div className="pt-1 space-y-1.5">
@@ -1036,11 +1045,12 @@ export function NodeProductionSection({
             ))}
           </div>
 
-          <div className="pt-1 space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-slate-700">
-                Task Listeners ({taskListeners.length})
-              </span>
+          {!isFunctional && (
+            <div className="pt-1 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-slate-700">
+                  Task Listeners ({taskListeners.length})
+                </span>
               <button
                 type="button"
                 onClick={() =>
@@ -1140,7 +1150,8 @@ export function NodeProductionSection({
                 />
               </div>
             ))}
-          </div>
+            </div>
+          )}
         </CollapsibleBlock>
       )}
 
@@ -1328,7 +1339,7 @@ export function NodeProductionSection({
               <option value="sequential">Sequential Multi-Instance (≡)</option>
             </select>
           </div>
-          {miMode !== 'none' && (
+          {miMode !== 'none' && !isFunctional && (
             <>
               <div className="grid grid-cols-2 gap-2">
                 <div>
