@@ -1,15 +1,17 @@
 import { useMemo, useRef, useState } from 'react';
-import { AlertTriangle, FileCode2, Trash2, Upload, X } from 'lucide-react';
+import { FileCode2, Trash2, Upload, X } from 'lucide-react';
 import {
   detectImportConflicts,
   DuplicateIdStrategy,
   ImportConflict,
   ImportConflictPolicy,
   ImportConflictResolution,
+  validateConflictResolutions,
 } from '../engine/mergeImport';
 import { sortByAlpha } from '../engine/sortUtils';
 import { readUploadedModelFiles, UploadedModelFile } from '../engine/zipUpload';
 import { WorkspaceProject } from '../types/model';
+import { ImportConflictList } from './ImportConflictList';
 
 interface ImportIntoWorkspaceModalProps {
   project: WorkspaceProject;
@@ -65,26 +67,47 @@ export function ImportIntoWorkspaceModal({
 
   const getEffectiveResolution = (c: ImportConflict): ImportConflictResolution => {
     const stored = resolutions[c.conflictKey];
-    if (stored) return stored;
+    if (stored) {
+      if (stored.strategy === 'overwrite' && !c.allowOverwrite) {
+        return { strategy: 'rename_new', newId: c.suggestedNewId };
+      }
+      return stored;
+    }
     if (conflictPolicy === 'keepBoth') {
       return { strategy: 'rename_new', newId: c.suggestedNewId };
     }
     if (conflictPolicy === 'skip') {
       return { strategy: 'skip' };
     }
-    return { strategy: 'overwrite' };
+    return c.allowOverwrite
+      ? { strategy: 'overwrite' }
+      : { strategy: 'rename_new', newId: c.suggestedNewId };
   };
 
+  const validationErrors = useMemo(() => {
+    if (conflicts.length === 0) return {};
+    return validateConflictResolutions(
+      project,
+      queuedFiles,
+      conflicts,
+      getEffectiveResolution
+    );
+  }, [project, queuedFiles, conflicts, resolutions, conflictPolicy]);
+
+  const hasValidationErrors = Object.keys(validationErrors).length > 0;
+
   const setConflictStrategy = (c: ImportConflict, strategy: DuplicateIdStrategy) => {
+    const safeStrategy: DuplicateIdStrategy =
+      strategy === 'overwrite' && !c.allowOverwrite ? 'rename_new' : strategy;
     setResolutions((prev) => {
       const existing = prev[c.conflictKey];
       let newId = existing?.newId;
-      if (strategy === 'rename_existing') {
+      if (safeStrategy === 'rename_existing') {
         newId =
           existing?.strategy === 'rename_existing' && existing.newId
             ? existing.newId
             : c.suggestedExistingId;
-      } else if (strategy === 'rename_new') {
+      } else if (safeStrategy === 'rename_new') {
         newId =
           existing?.strategy === 'rename_new' && existing.newId
             ? existing.newId
@@ -94,7 +117,7 @@ export function ImportIntoWorkspaceModal({
       }
       return {
         ...prev,
-        [c.conflictKey]: { strategy, ...(newId !== undefined ? { newId } : {}) },
+        [c.conflictKey]: { strategy: safeStrategy, ...(newId !== undefined ? { newId } : {}) },
       };
     });
   };
@@ -124,7 +147,9 @@ export function ImportIntoWorkspaceModal({
       } else if (strategy === 'skip') {
         next[c.conflictKey] = { strategy: 'skip' };
       } else {
-        next[c.conflictKey] = { strategy: 'overwrite' };
+        next[c.conflictKey] = c.allowOverwrite
+          ? { strategy: 'overwrite' }
+          : { strategy: 'rename_new', newId: c.suggestedNewId };
       }
     }
     setResolutions(next);
@@ -149,6 +174,10 @@ export function ImportIntoWorkspaceModal({
   const handleConfirmImport = () => {
     if (queuedFiles.length === 0) {
       setErrorMsg('Select at least one .zip, .bpmn, .dmn, or .json file.');
+      return;
+    }
+    if (hasValidationErrors) {
+      setErrorMsg('Resolve duplicate or empty custom IDs highlighted below before merging.');
       return;
     }
     const finalResolutions: Record<string, ImportConflictResolution> = {};
@@ -305,175 +334,14 @@ export function ImportIntoWorkspaceModal({
           </div>
 
           {conflicts.length > 0 && (
-            <div className="space-y-2.5 border border-amber-200 bg-amber-50/40 rounded-lg p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <div>
-                    <p className="text-xs font-semibold text-slate-900">
-                      {conflicts.length} Duplicate Object ID{conflicts.length === 1 ? '' : 's'} Detected
-                    </p>
-                    <p className="text-[11px] text-slate-600">
-                      Choose for each duplicate whether to overwrite the existing object, rename the existing object ID, rename the new object ID, or do not import it.
-                    </p>
-                  </div>
-                </div>
-                {conflicts.length > 1 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => applyStrategyToAllConflicts('overwrite')}
-                      className="px-2 py-1 text-[10px] font-medium bg-white border border-slate-200 rounded hover:bg-slate-50 text-slate-700 cursor-pointer"
-                    >
-                      Overwrite all
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => applyStrategyToAllConflicts('rename_existing')}
-                      className="px-2 py-1 text-[10px] font-medium bg-white border border-slate-200 rounded hover:bg-slate-50 text-slate-700 cursor-pointer"
-                    >
-                      Rename existing
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => applyStrategyToAllConflicts('rename_new')}
-                      className="px-2 py-1 text-[10px] font-medium bg-white border border-slate-200 rounded hover:bg-slate-50 text-slate-700 cursor-pointer"
-                    >
-                      Rename new
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => applyStrategyToAllConflicts('skip')}
-                      className="px-2 py-1 text-[10px] font-medium bg-white border border-slate-200 rounded hover:bg-slate-50 text-slate-700 cursor-pointer"
-                    >
-                      Do not import all
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-2.5 max-h-[54vh] overflow-y-auto pr-1">
-                {conflicts.map((c) => {
-                  const res = getEffectiveResolution(c);
-                  return (
-                    <div
-                      key={c.conflictKey}
-                      className="bg-white border border-slate-200 rounded-md p-3 space-y-2 text-xs"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2 min-w-0">
-                          <span className="px-1.5 py-0.5 text-[10px] font-medium bg-slate-100 text-slate-700 rounded shrink-0">
-                            {c.categoryLabel}
-                          </span>
-                          <span className="font-mono font-semibold text-slate-900 break-all whitespace-normal">
-                            {c.id}
-                          </span>
-                        </div>
-                        <span className="text-[11px] text-slate-500 break-words whitespace-normal">
-                          Existing: &ldquo;{c.existingName}&rdquo; &middot; New: &ldquo;{c.incomingName}&rdquo;
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-                        <label
-                          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border cursor-pointer transition-colors ${
-                            res.strategy === 'overwrite'
-                              ? 'border-blue-500 bg-blue-50/60 text-blue-900 font-medium'
-                              : 'border-slate-200 hover:bg-slate-50 text-slate-700'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            name={`conflict_${c.conflictKey}`}
-                            checked={res.strategy === 'overwrite'}
-                            onChange={() => setConflictStrategy(c, 'overwrite')}
-                            className="text-blue-600"
-                          />
-                          <span className="text-[11px] whitespace-nowrap">Overwrite existing</span>
-                        </label>
-
-                        <label
-                          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border cursor-pointer transition-colors ${
-                            res.strategy === 'rename_existing'
-                              ? 'border-blue-500 bg-blue-50/60 text-blue-900 font-medium'
-                              : 'border-slate-200 hover:bg-slate-50 text-slate-700'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            name={`conflict_${c.conflictKey}`}
-                            checked={res.strategy === 'rename_existing'}
-                            onChange={() => setConflictStrategy(c, 'rename_existing')}
-                            className="text-blue-600"
-                          />
-                          <span className="text-[11px] whitespace-nowrap">Rename existing ID</span>
-                        </label>
-
-                        <label
-                          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border cursor-pointer transition-colors ${
-                            res.strategy === 'rename_new'
-                              ? 'border-blue-500 bg-blue-50/60 text-blue-900 font-medium'
-                              : 'border-slate-200 hover:bg-slate-50 text-slate-700'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            name={`conflict_${c.conflictKey}`}
-                            checked={res.strategy === 'rename_new'}
-                            onChange={() => setConflictStrategy(c, 'rename_new')}
-                            className="text-blue-600"
-                          />
-                          <span className="text-[11px] whitespace-nowrap">Rename new ID</span>
-                        </label>
-
-                        <label
-                          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border cursor-pointer transition-colors ${
-                            res.strategy === 'skip'
-                              ? 'border-blue-500 bg-blue-50/60 text-blue-900 font-medium'
-                              : 'border-slate-200 hover:bg-slate-50 text-slate-700'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            name={`conflict_${c.conflictKey}`}
-                            checked={res.strategy === 'skip'}
-                            onChange={() => setConflictStrategy(c, 'skip')}
-                            className="text-blue-600"
-                          />
-                          <span className="text-[11px] whitespace-nowrap">Do not import</span>
-                        </label>
-                      </div>
-
-                      {(res.strategy === 'rename_existing' || res.strategy === 'rename_new') && (
-                        <div className="flex items-center gap-2 pt-0.5">
-                          <label className="text-[11px] font-medium text-slate-600 shrink-0">
-                            {res.strategy === 'rename_existing'
-                              ? 'New ID for existing object:'
-                              : 'New ID for incoming object:'}
-                          </label>
-                          <input
-                            type="text"
-                            value={
-                              res.newId ??
-                              (res.strategy === 'rename_existing'
-                                ? c.suggestedExistingId
-                                : c.suggestedNewId)
-                            }
-                            onChange={(e) => setConflictNewId(c, e.target.value)}
-                            placeholder={
-                              res.strategy === 'rename_existing'
-                                ? c.suggestedExistingId
-                                : c.suggestedNewId
-                            }
-                            className="flex-1 px-2 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:border-blue-500"
-                          />
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+            <ImportConflictList
+              conflicts={conflicts}
+              getResolution={getEffectiveResolution}
+              validationErrors={validationErrors}
+              onSetStrategy={setConflictStrategy}
+              onSetNewId={setConflictNewId}
+              onApplyAll={applyStrategyToAllConflicts}
+            />
           )}
 
           {errorMsg && <p className="text-xs text-red-600">{errorMsg}</p>}
@@ -489,7 +357,7 @@ export function ImportIntoWorkspaceModal({
           </button>
           <button
             type="button"
-            disabled={queuedFiles.length === 0}
+            disabled={queuedFiles.length === 0 || hasValidationErrors}
             onClick={handleConfirmImport}
             className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed rounded-md flex items-center gap-1.5 cursor-pointer"
           >

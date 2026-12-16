@@ -1,9 +1,3 @@
-# Import
-* When importing, make sure all ID's of BPMN, DRD, DMN, Expressions and connections are unique.
-
-# Export 
-* I want to exported my project but there is only 1 .dmn file in the .zip file, where are the other DRD's? 
-* When Importing the .zip file all BPMN drawings containing a Pool had their human friendly name replaced by the ID. Make sure the human name can be imported too. 
 
 
 # BPMN

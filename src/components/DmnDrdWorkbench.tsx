@@ -7120,7 +7120,7 @@ export function DmnDrdWorkbench({
                     <div>
                       <p className="text-[10px] font-medium text-slate-500">Requirement ID</p>
                       <p className="font-mono text-[11px] text-slate-600">
-                        {selectedRequirement.id}
+                        {selectedRequirement.key || selectedRequirement.id}
                       </p>
                     </div>
                   </div>

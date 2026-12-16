@@ -3,6 +3,7 @@ import {
   DatabaseColumnType,
   DatabaseSampleRow,
   DatabaseSource,
+  DmnInputData,
   DmnKnowledgeSource,
   DmnRequirementEdge,
   SchemaField,
@@ -1187,21 +1188,40 @@ export function normalizeSingleOutputDmnSchemas(
 export interface ConvertToDatabaseTablesResult {
   project: WorkspaceProject;
   targetPath: string;
+  targetDbName?: string;
+  targetColumnPath?: string;
   createdTables: DatabaseSource[];
   updatedTables: DatabaseSource[];
   updatedRefCount: number;
 }
 
+export interface ConvertDbColumnToVariableResult {
+  project: WorkspaceProject;
+  variableName: string;
+  variablePath: string;
+  friendlyName: string;
+  sourceTableName: string;
+  updatedRefCount: number;
+}
+
+export interface MoveDatabaseColumnResult {
+  project: WorkspaceProject;
+  columnName: string;
+  sourceTableName: string;
+  targetTableName: string;
+  reordered: boolean;
+  updatedRefCount: number;
+}
+
 /**
- * Converts a nested object/array SchemaField subtree (e.g. "zaak.aanvraag.persoon.adreshouding.huisvesting")
- * OR maps a nested leaf SchemaField (e.g. "zaak.aanvraag.persoon.adreshouding.huisvesting.Begindatum")
- * into linked DatabaseSource tables—reusing and adding columns to any already-existing matching tables
- * instead of duplicating the table hierarchy—then removes converted empty nodes from schema.fields,
+ * Converts a variable or nested object/array SchemaField subtree into linked DatabaseSource tables
+ * (or directly into an explicit target DatabaseSource table via `targetDbId`, or `'__new__'` for a new table),
  * rewrites all variable/expression references across DMN & BPMN, and updates DRD nodes.
  */
 export function convertObjectSubtreeToDatabaseTables(
   project: WorkspaceProject,
-  targetFieldId: string
+  targetFieldId: string,
+  targetDbId?: string
 ): ConvertToDatabaseTablesResult | null {
   const isContainerNode = (f: SchemaField): boolean =>
     f.type === 'object' ||
@@ -1232,8 +1252,7 @@ export function convertObjectSubtreeToDatabaseTables(
 
   if (
     isGeneratedOutputObject(targetField) ||
-    ancestors.some((a) => isGeneratedOutputObject(a)) ||
-    (isLeafTarget && ancestors.length === 0)
+    ancestors.some((a) => isGeneratedOutputObject(a))
   ) {
     return null;
   }
@@ -1249,6 +1268,15 @@ export function convertObjectSubtreeToDatabaseTables(
       : [],
     sampleRecord: { ...(db.sampleRecord || {}) },
   }));
+
+  const createNewTableMode = targetDbId === '__new__';
+  const explicitTargetDb =
+    targetDbId && !createNewTableMode
+      ? workingDbs.find((d) => d.id === targetDbId)
+      : undefined;
+  if (targetDbId && !createNewTableMode && !explicitTargetDb) {
+    return null;
+  }
 
   const createdDbIds = new Set<string>();
   const updatedDbIds = new Set<string>();
@@ -1588,36 +1616,109 @@ export function convertObjectSubtreeToDatabaseTables(
     return workingDbs.find((d) => d.id === targetDb!.id) || targetDb;
   };
 
+  let primaryTargetDbName: string | undefined;
+  let primaryTargetColPath: string | undefined;
+
   if (isLeafTarget) {
-    // Ensure/reuse every ancestor table in the chain, then add the leaf as a column on its immediate parent table
+    const colSpec = schemaFieldToColSpec(targetField);
+    if (!colSpec.name) {
+      colSpec.name =
+        (targetField.friendlyName || 'field')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'field';
+    }
     let curParentDb: DatabaseSource | undefined;
-    let curPrefix = '';
-    for (const anc of ancestors) {
-      curPrefix = curPrefix ? `${curPrefix}.${anc.name.trim()}` : anc.name.trim();
-      curParentDb = ensureTableForContainer(anc, curPrefix, curParentDb, false);
+
+    if (explicitTargetDb) {
+      curParentDb = explicitTargetDb;
+    } else if (createNewTableMode || ancestors.length === 0) {
+      const baseName = colSpec.name || 'lookup_table';
+      const tableName = pickUniqueTableName(baseName);
+      const dbId = makeDbId('db');
+      const displayName =
+        targetField.friendlyName?.trim() || humanizeVariableName(baseName);
+      const newDb: DatabaseSource = {
+        id: dbId,
+        name: displayName,
+        tableName,
+        connectionName: 'jdbc/PrimaryDS',
+        columns: [],
+        rows: [{ id: makeDbId('dbr'), values: {} }],
+        sampleRecord: {},
+      };
+      workingDbs.push(newDb);
+      createdDbIds.add(dbId);
+      curParentDb = newDb;
+    } else {
+      // Ensure/reuse every ancestor table in the chain, then add the leaf as a column on its immediate parent table
+      let curPrefix = '';
+      for (const anc of ancestors) {
+        curPrefix = curPrefix ? `${curPrefix}.${anc.name.trim()}` : anc.name.trim();
+        curParentDb = ensureTableForContainer(anc, curPrefix, curParentDb, false);
+      }
     }
 
     if (!curParentDb) return null;
-    const colSpec = schemaFieldToColSpec(targetField);
+
+    if (explicitTargetDb) {
+      // Avoid overwriting an unrelated existing column of the same name when user drops into a chosen table
+      const { columns: existingCols } = deriveDatabaseTableData(curParentDb);
+      const existingNamesLower = new Set(
+        existingCols
+          .map((c) => c.name.trim().toLowerCase())
+          .filter(Boolean)
+      );
+      if (existingNamesLower.has(colSpec.name.toLowerCase())) {
+        let suffix = 2;
+        while (existingNamesLower.has(`${colSpec.name}_${suffix}`.toLowerCase())) {
+          suffix += 1;
+        }
+        colSpec.name = `${colSpec.name}_${suffix}`;
+      }
+    }
+
     const colRes = upsertColumnIntoDb(curParentDb, colSpec, false);
     curParentDb = colRes.nextDb;
+    const mappedPath = `${curParentDb.tableName}.${colRes.resolvedColName}`;
+    primaryTargetDbName = curParentDb.name || curParentDb.tableName;
+    primaryTargetColPath = mappedPath;
     pathRemaps.push({
       oldPath: targetPath,
-      newPath: `${curParentDb.tableName}.${colRes.resolvedColName}`,
+      newPath: mappedPath,
       dbId: curParentDb.id,
     });
   } else {
-    // If any immediate ancestor already exists in Database Sources, link to it via FK
-    let existingParentDb: DatabaseSource | undefined;
-    for (const anc of ancestors) {
-      const matched = findMatchingExistingDb(anc.name, existingParentDb);
-      if (!matched) {
-        existingParentDb = undefined;
-        break;
+    if (explicitTargetDb) {
+      const rootDb = ensureTableForContainer(
+        targetField,
+        targetPath,
+        explicitTargetDb,
+        true
+      );
+      primaryTargetDbName = rootDb.name || rootDb.tableName;
+    } else {
+      // If any immediate ancestor already exists in Database Sources, link to it via FK
+      let existingParentDb: DatabaseSource | undefined;
+      if (!createNewTableMode) {
+        for (const anc of ancestors) {
+          const matched = findMatchingExistingDb(anc.name, existingParentDb);
+          if (!matched) {
+            existingParentDb = undefined;
+            break;
+          }
+          existingParentDb = matched;
+        }
       }
-      existingParentDb = matched;
+      const rootDb = ensureTableForContainer(
+        targetField,
+        targetPath,
+        existingParentDb,
+        true
+      );
+      primaryTargetDbName = rootDb.name || rootDb.tableName;
     }
-    ensureTableForContainer(targetField, targetPath, existingParentDb, true);
   }
 
   const createdTables = workingDbs.filter((d) => createdDbIds.has(d.id));
@@ -1977,10 +2078,941 @@ export function convertObjectSubtreeToDatabaseTables(
   return {
     project: nextProject,
     targetPath,
+    targetDbName: primaryTargetDbName,
+    targetColumnPath: primaryTargetColPath,
     createdTables,
     updatedTables,
     updatedRefCount,
   };
 }
+
+/**
+ * Converts a single DatabaseSource column into a Process Variable (top-level or under `targetParentFieldId`),
+ * removes the column from the database table, rewrites all DMN/BPMN references,
+ * and updates DRD KnowledgeSources / InputData nodes cleanly.
+ */
+export function convertDatabaseColumnToVariable(
+  project: WorkspaceProject,
+  dbSourceId: string,
+  columnId: string,
+  targetParentFieldId?: string
+): ConvertDbColumnToVariableResult | null {
+  const db = project.databaseSources.find((d) => d.id === dbSourceId);
+  if (!db) return null;
+
+  const { columns, rows } = deriveDatabaseTableData(db);
+  const col = columns.find((c) => c.id === columnId);
+  if (!col) return null;
+
+  const cleanColName = col.name.trim();
+  const rawLabel = cleanColName || col.friendlyName?.trim() || '';
+  if (!rawLabel) return null;
+
+  const makeLocalId = (prefix: string) =>
+    `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
+
+  const toVarIdent = (txt: string): string => {
+    const clean = txt
+      .trim()
+      .replace(/[^a-zA-Z0-9_]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return clean || 'variable';
+  };
+
+  let baseVarName = toVarIdent(cleanColName || rawLabel);
+  if (/^\d/.test(baseVarName)) baseVarName = `var_${baseVarName}`;
+
+  const oldPath =
+    db.tableName.trim() && cleanColName
+      ? `${db.tableName.trim()}.${cleanColName}`
+      : '';
+
+  // Determine destination parent container (if any) & resolve unique variable name
+  let parentPath = '';
+  let siblings: SchemaField[] = project.schema.fields;
+  if (targetParentFieldId) {
+    const findContainer = (
+      fields: SchemaField[],
+      prefix: string
+    ): { node: SchemaField; path: string } | null => {
+      for (const f of fields) {
+        const fp = prefix ? `${prefix}.${f.name.trim()}` : f.name.trim();
+        if (f.id === targetParentFieldId) return { node: f, path: fp };
+        if (f.children?.length) {
+          const hit = findContainer(f.children, fp);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    const foundParent = findContainer(project.schema.fields, '');
+    if (foundParent) {
+      parentPath = foundParent.path;
+      siblings = foundParent.node.children || [];
+    }
+  }
+
+  // Check if a legacy schema field already aliased this exact DB column
+  const existingAlias = project.schema.fields.find(
+    (f) =>
+      f.sourceKind === 'database' &&
+      f.sourceRef === db.id &&
+      (f.dbColumn || f.name) === cleanColName
+  );
+
+  const takenLower = new Set(
+    siblings
+      .filter((s) => !existingAlias || s.id !== existingAlias.id)
+      .map((s) => s.name.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  let resolvedVarName = baseVarName;
+  if (takenLower.has(resolvedVarName.toLowerCase())) {
+    const tblPrefixed = db.tableName.trim()
+      ? `${toVarIdent(db.tableName)}_${baseVarName}`
+      : `${baseVarName}_var`;
+    if (!takenLower.has(tblPrefixed.toLowerCase())) {
+      resolvedVarName = tblPrefixed;
+    } else {
+      let suffix = 2;
+      while (takenLower.has(`${baseVarName}_${suffix}`.toLowerCase())) {
+        suffix += 1;
+      }
+      resolvedVarName = `${baseVarName}_${suffix}`;
+    }
+  }
+
+  const newPath = parentPath ? `${parentPath}.${resolvedVarName}` : resolvedVarName;
+  const friendlyName =
+    col.friendlyName?.trim() || humanizeVariableName(resolvedVarName);
+
+  // Extract default value from first populated sample row or column sampleValue
+  let sampleRaw: unknown = col.sampleValue;
+  for (const r of rows) {
+    const v = r.values[col.id];
+    if (v !== undefined && v !== '') {
+      sampleRaw = v;
+      break;
+    }
+  }
+  const coercedDefault =
+    sampleRaw !== undefined && sampleRaw !== ''
+      ? (coerceValueToType(sampleRaw, col.type) as string | number | boolean)
+      : undefined;
+
+  const newField: SchemaField = {
+    id: existingAlias ? existingAlias.id : makeLocalId('fld'),
+    name: resolvedVarName,
+    friendlyName,
+    type: col.type,
+    sourceKind: 'process',
+    required: true,
+    ...(coercedDefault !== undefined ? { defaultValue: coercedDefault } : {}),
+  };
+
+  // Update schema.fields
+  let nextFields: SchemaField[];
+  if (existingAlias && !targetParentFieldId) {
+    nextFields = project.schema.fields.map((f) =>
+      f.id === existingAlias.id ? newField : f
+    );
+  } else {
+    const withoutAlias = existingAlias
+      ? project.schema.fields.filter((f) => f.id !== existingAlias.id)
+      : project.schema.fields;
+    if (targetParentFieldId) {
+      const insertChild = (fields: SchemaField[]): SchemaField[] =>
+        fields.map((f) => {
+          if (f.id === targetParentFieldId) {
+            return { ...f, children: [...(f.children || []), newField] };
+          }
+          return f.children ? { ...f, children: insertChild(f.children) } : f;
+        });
+      nextFields = insertChild(withoutAlias);
+    } else {
+      nextFields = [...withoutAlias, newField];
+    }
+  }
+
+  // Update databaseSources (remove column from db, clean cell values, preserve table with clean placeholder if empty)
+  const remainingCols = columns
+    .filter((c) => c.id !== columnId && (c.name.trim().length > 0 || (c.friendlyName || '').trim().length > 0))
+    .map((c) => ({ ...c }));
+  const remainingRows = rows.map((r) => {
+    const nextVals = { ...r.values };
+    delete nextVals[columnId];
+    return { ...r, values: nextVals };
+  });
+
+  const nextDbs = project.databaseSources.map((item) => {
+    if (item.id !== db.id) return item;
+    return {
+      ...item,
+      columns: remainingCols,
+      rows: remainingRows,
+      sampleRecord: buildSampleRecordFromTable(remainingCols, remainingRows),
+    };
+  });
+
+  // Rewrite references across DMN & BPMN from oldPath (and any legacy alias path) -> newPath
+  const oldPathsToReplace = Array.from(
+    new Set([oldPath, existingAlias?.name?.trim() || ''].filter(Boolean))
+  ).sort((a, b) => b.length - a.length);
+
+  let updatedRefCount = 0;
+  const replaceOnePath = (p: string): { nextPath: string; changed: boolean } => {
+    const clean = p.trim();
+    if (!clean) return { nextPath: p, changed: false };
+    for (const op of oldPathsToReplace) {
+      if (clean === op) {
+        updatedRefCount++;
+        return { nextPath: newPath, changed: true };
+      }
+      if (clean.startsWith(`${op}.`)) {
+        updatedRefCount++;
+        return { nextPath: `${newPath}${clean.slice(op.length)}`, changed: true };
+      }
+    }
+    return { nextPath: p, changed: false };
+  };
+
+  const replaceInExpr = (expr: string | undefined): string | undefined => {
+    if (!expr || oldPathsToReplace.length === 0) return expr;
+    let next = expr;
+    for (const op of oldPathsToReplace) {
+      if (containsPathOrChildToken(next, op)) {
+        const replaced = replacePathOrChildToken(next, op, newPath);
+        if (replaced !== next) {
+          updatedRefCount++;
+          next = replaced;
+        }
+      }
+    }
+    return next;
+  };
+
+  const { drds, activeDrdId } = ensureDmnDrds(project.dmnModel);
+  const defaultDrdId = activeDrdId || drds[0]?.id || 'drd_main';
+  const decisionsUsingNewPathByDrd = new Map<string, string[]>();
+
+  const nextDecisions = project.dmnModel.decisions.map((dec) => {
+    const decDrdId = dec.drdId || defaultDrdId;
+    let usesNewPath = false;
+
+    const nextInputs = dec.inputs.map((inp) => {
+      if (inp.inputMode === 'expression') {
+        const nextExpr = replaceInExpr(inp.inputExpression);
+        if (nextExpr !== inp.inputExpression) usesNewPath = true;
+        return nextExpr !== inp.inputExpression
+          ? { ...inp, inputExpression: nextExpr }
+          : inp;
+      }
+      const res = replaceOnePath(inp.schemaPath);
+      if (!res.changed) return inp;
+      usesNewPath = true;
+      return {
+        ...inp,
+        schemaPath: res.nextPath,
+        sourceKind: 'process' as const,
+        inputVariable:
+          inp.inputVariable === cleanColName ? resolvedVarName : inp.inputVariable,
+      };
+    });
+
+    const nextOutputs = dec.outputs.map((out) => {
+      const res = replaceOnePath(out.schemaPath);
+      return res.changed
+        ? {
+            ...out,
+            schemaPath: res.nextPath,
+            name: out.name === cleanColName ? resolvedVarName : out.name,
+          }
+        : out;
+    });
+
+    let nextExprText = dec.expressionText;
+    if (dec.decisionKind === 'literalExpression' && dec.expressionText) {
+      const replaced = replaceInExpr(dec.expressionText);
+      if (replaced !== dec.expressionText) {
+        usesNewPath = true;
+        nextExprText = replaced;
+      }
+    }
+
+    const nextResultVar = dec.resultVariable
+      ? replaceOnePath(dec.resultVariable).nextPath
+      : dec.resultVariable;
+
+    if (usesNewPath) {
+      const arr = decisionsUsingNewPathByDrd.get(decDrdId) || [];
+      arr.push(dec.id);
+      decisionsUsingNewPathByDrd.set(decDrdId, arr);
+    }
+
+    return {
+      ...dec,
+      resultVariable: nextResultVar,
+      expressionText: nextExprText,
+      inputs: nextInputs,
+      outputs: nextOutputs,
+    };
+  });
+
+  // Update DRD KnowledgeSources (remove oldPath; prune empty DB KnowledgeSources if table no longer used) & wire InputData
+  const oldPathSet = new Set(oldPathsToReplace);
+  const removedKsIds = new Set<string>();
+  const remainingTablePrefix = db.tableName.trim() ? `${db.tableName.trim()}.` : '';
+  const remainingColNames = new Set(
+    remainingCols.map((c) => c.name.trim()).filter(Boolean)
+  );
+
+  const nextKnowledgeSources = project.dmnModel.knowledgeSources
+    .map((ks) => {
+      if (ks.sourceType !== 'database' || ks.databaseSourceId !== db.id) return ks;
+      const ksDrdId = ks.drdId || defaultDrdId;
+      const filteredPaths = ks.referencedPaths.filter((p) => !oldPathSet.has(p));
+
+      // Check if any decision in this DRD connected to this KS still uses any remaining column of `db`
+      const stillReferencedByDecision = nextDecisions.some((dec) => {
+        if ((dec.drdId || defaultDrdId) !== ksDrdId) return false;
+        const usesRemainingCol =
+          dec.inputs.some(
+            (inp) =>
+              (remainingTablePrefix &&
+                inp.schemaPath.startsWith(remainingTablePrefix) &&
+                remainingColNames.has(
+                  inp.schemaPath.slice(remainingTablePrefix.length)
+                )) ||
+              (inp.inputMode === 'expression' &&
+                Array.from(remainingColNames).some((cn) =>
+                  containsPathOrChildToken(
+                    inp.inputExpression,
+                    `${db.tableName.trim()}.${cn}`
+                  )
+                ))
+          ) ||
+          (dec.decisionKind === 'literalExpression' &&
+            Array.from(remainingColNames).some((cn) =>
+              containsPathOrChildToken(
+                dec.expressionText,
+                `${db.tableName.trim()}.${cn}`
+              )
+            ));
+        return usesRemainingCol;
+      });
+
+      if (filteredPaths.length === 0 && !stillReferencedByDecision) {
+        removedKsIds.add(ks.id);
+        return null;
+      }
+      return filteredPaths.length !== ks.referencedPaths.length
+        ? { ...ks, referencedPaths: filteredPaths }
+        : ks;
+    })
+    .filter((ks): ks is NonNullable<typeof ks> => Boolean(ks));
+
+  let nextRequirements = project.dmnModel.requirements.filter(
+    (r) => !(r.kind === 'authorityRequirement' && removedKsIds.has(r.sourceId))
+  );
+  const nextInputData: DmnInputData[] = project.dmnModel.inputData.map((inp) => ({
+    ...inp,
+    variablePaths: [...inp.variablePaths],
+  }));
+
+  for (const [drdId, decisionIds] of decisionsUsingNewPathByDrd.entries()) {
+    // Check if an InputData node on this DRD already contains newPath or is connected to one of these decisions
+    let targetInputNode = nextInputData.find(
+      (inp) =>
+        (inp.drdId || defaultDrdId) === drdId &&
+        inp.variablePaths.includes(newPath)
+    );
+    if (!targetInputNode) {
+      targetInputNode = nextInputData.find(
+        (inp) =>
+          (inp.drdId || defaultDrdId) === drdId &&
+          nextRequirements.some(
+            (r) =>
+              r.kind === 'requiredInput' &&
+              r.sourceId === inp.id &&
+              decisionIds.includes(r.targetDecisionId)
+          )
+      );
+    }
+    if (!targetInputNode) {
+      const firstDec = nextDecisions.find((d) => d.id === decisionIds[0]);
+      const siblingKeys = nextInputData.map((i) => i.key);
+      targetInputNode = {
+        id: makeLocalId('inp'),
+        key: generatePrefixedId('InputData', friendlyName, siblingKeys),
+        name: friendlyName,
+        drdId,
+        variablePaths: [newPath],
+        x: firstDec ? Math.max(40, firstDec.x - 40) : 140,
+        y: firstDec ? firstDec.y + 165 : 300,
+      };
+      nextInputData.push(targetInputNode);
+    } else if (!targetInputNode.variablePaths.includes(newPath)) {
+      targetInputNode.variablePaths.push(newPath);
+    }
+
+    for (const decId of decisionIds) {
+      const hasEdge = nextRequirements.some(
+        (r) =>
+          r.kind === 'requiredInput' &&
+          r.sourceId === targetInputNode!.id &&
+          r.targetDecisionId === decId
+      );
+      if (!hasEdge) {
+        nextRequirements.push({
+          id: makeLocalId('req'),
+          kind: 'requiredInput',
+          drdId,
+          sourceId: targetInputNode.id,
+          targetDecisionId: decId,
+        });
+      }
+    }
+  }
+
+  // Rewrite BPMN references
+  const nextProcesses = project.processes.map((proc) => ({
+    ...proc,
+    nodes: proc.nodes.map((node) => ({
+      ...node,
+      resultVariable: node.resultVariable
+        ? replaceOnePath(node.resultVariable).nextPath
+        : node.resultVariable,
+      formFields: node.formFields?.map((ff) => ({
+        ...ff,
+        schemaPath: replaceOnePath(ff.schemaPath).nextPath,
+      })),
+      inputMappings: node.inputMappings.map((m) => {
+        const res = replaceOnePath(m.schemaPath);
+        const nextExpr = replaceInExpr(m.expression) || m.expression;
+        return {
+          ...m,
+          schemaPath: res.nextPath,
+          expression: nextExpr,
+          localName:
+            res.changed && m.localName === cleanColName
+              ? resolvedVarName
+              : m.localName,
+        };
+      }),
+      outputMappings: node.outputMappings.map((m) => {
+        const res = replaceOnePath(m.schemaPath);
+        const nextExpr = replaceInExpr(m.expression) || m.expression;
+        return {
+          ...m,
+          schemaPath: res.nextPath,
+          expression: nextExpr,
+          localName:
+            res.changed && m.localName === cleanColName
+              ? resolvedVarName
+              : m.localName,
+        };
+      }),
+    })),
+    edges: proc.edges.map((edge) => ({
+      ...edge,
+      conditionExpression: edge.conditionExpression
+        ? replaceInExpr(edge.conditionExpression)
+        : edge.conditionExpression,
+    })),
+  }));
+
+  return {
+    project: {
+      ...project,
+      schema: {
+        ...project.schema,
+        fields: nextFields,
+      },
+      databaseSources: nextDbs,
+      dmnModel: {
+        ...project.dmnModel,
+        drds,
+        activeDrdId,
+        decisions: nextDecisions,
+        inputData: nextInputData,
+        knowledgeSources: nextKnowledgeSources,
+        requirements: nextRequirements,
+      },
+      processes: nextProcesses,
+    },
+    variableName: resolvedVarName,
+    variablePath: newPath,
+    friendlyName,
+    sourceTableName: db.name || db.tableName,
+    updatedRefCount,
+  };
+}
+
+/**
+ * Reorders a column within the same DatabaseSource OR moves a column (with its sample row values)
+ * from `sourceDbId` to `targetDbId`, rewriting all DMN/BPMN references and DRD KnowledgeSources.
+ * `targetIndex` is the 0-based index in the destination table's columns (after removing `columnId` if same table).
+ */
+export function moveDatabaseColumn(
+  project: WorkspaceProject,
+  sourceDbId: string,
+  columnId: string,
+  targetDbId: string,
+  targetIndex?: number
+): MoveDatabaseColumnResult | null {
+  const sourceDb = project.databaseSources.find((d) => d.id === sourceDbId);
+  const targetDb = project.databaseSources.find((d) => d.id === targetDbId);
+  if (!sourceDb || !targetDb) return null;
+
+  const { columns: srcCols, rows: srcRows } = deriveDatabaseTableData(sourceDb);
+  const srcColIdx = srcCols.findIndex((c) => c.id === columnId);
+  if (srcColIdx < 0) return null;
+  const movingCol = srcCols[srcColIdx];
+
+  // Reorder within the same table
+  if (sourceDbId === targetDbId) {
+    const remaining = srcCols.filter((c) => c.id !== columnId);
+    const clampedIdx =
+      targetIndex === undefined
+        ? remaining.length
+        : Math.max(0, Math.min(targetIndex, remaining.length));
+    if (clampedIdx === srcColIdx) return null;
+    const reorderedCols = [
+      ...remaining.slice(0, clampedIdx),
+      movingCol,
+      ...remaining.slice(clampedIdx),
+    ];
+    const nextDbs = project.databaseSources.map((d) =>
+      d.id === sourceDb.id
+        ? {
+            ...d,
+            columns: reorderedCols,
+            rows: srcRows,
+            sampleRecord: buildSampleRecordFromTable(reorderedCols, srcRows),
+          }
+        : d
+    );
+    return {
+      project: { ...project, databaseSources: nextDbs },
+      columnName: movingCol.friendlyName?.trim() || movingCol.name || 'field',
+      sourceTableName: sourceDb.name || sourceDb.tableName,
+      targetTableName: targetDb.name || targetDb.tableName,
+      reordered: true,
+      updatedRefCount: 0,
+    };
+  }
+
+  // Cross-table move: guard against empty blank placeholder columns
+  const cleanSrcColName = movingCol.name.trim();
+  if (!cleanSrcColName && !(movingCol.friendlyName || '').trim()) return null;
+
+  const makeLocalId = (prefix: string) =>
+    `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
+
+  const { columns: tgtColsRaw, rows: tgtRowsRaw } = deriveDatabaseTableData(targetDb);
+  const cleanedTgtCols = tgtColsRaw
+    .filter((c) => c.name.trim().length > 0 || (c.friendlyName || '').trim().length > 0)
+    .map((c) => ({ ...c }));
+  const emptyTgtColIds = new Set(
+    tgtColsRaw
+      .filter((c) => !c.name.trim() && !(c.friendlyName || '').trim())
+      .map((c) => c.id)
+  );
+
+  // Resolve unique column name inside targetDb
+  let resolvedColName = cleanSrcColName;
+  if (resolvedColName) {
+    const takenLower = new Set(
+      cleanedTgtCols.map((c) => c.name.trim().toLowerCase()).filter(Boolean)
+    );
+    if (takenLower.has(resolvedColName.toLowerCase())) {
+      let suffix = 2;
+      while (takenLower.has(`${resolvedColName}_${suffix}`.toLowerCase())) {
+        suffix += 1;
+      }
+      resolvedColName = `${resolvedColName}_${suffix}`;
+    }
+  }
+
+  const tgtColIdTaken = new Set(cleanedTgtCols.map((c) => c.id));
+  const nextColId = tgtColIdTaken.has(movingCol.id)
+    ? makeLocalId('dbc')
+    : movingCol.id;
+
+  let firstSampleVal: string | number | boolean | undefined = movingCol.sampleValue;
+  if (firstSampleVal === undefined || firstSampleVal === '') {
+    for (const r of srcRows) {
+      const val = r.values[columnId];
+      if (val !== undefined && val !== '') {
+        firstSampleVal = val;
+        break;
+      }
+    }
+  }
+
+  const insertedCol: DatabaseColumn = {
+    ...movingCol,
+    id: nextColId,
+    name: resolvedColName,
+    ...(firstSampleVal !== undefined && firstSampleVal !== ''
+      ? { sampleValue: firstSampleVal }
+      : {}),
+  };
+
+  const insertAt =
+    targetIndex === undefined
+      ? cleanedTgtCols.length
+      : Math.max(0, Math.min(targetIndex, cleanedTgtCols.length));
+  const nextTgtCols = [
+    ...cleanedTgtCols.slice(0, insertAt),
+    insertedCol,
+    ...cleanedTgtCols.slice(insertAt),
+  ];
+
+  const baseTgtRows =
+    tgtRowsRaw.length > 0
+      ? tgtRowsRaw
+      : [{ id: makeLocalId('dbr'), values: {} }];
+  const nextTgtRows: DatabaseSampleRow[] = baseTgtRows.map((r, rowIdx) => {
+    const nextVals = { ...r.values };
+    for (const eid of emptyTgtColIds) {
+      delete nextVals[eid];
+    }
+    const srcCellVal = srcRows[rowIdx]?.values[columnId];
+    nextVals[nextColId] =
+      srcCellVal !== undefined && srcCellVal !== ''
+        ? srcCellVal
+        : firstSampleVal !== undefined
+        ? firstSampleVal
+        : '';
+    return { ...r, values: nextVals };
+  });
+
+  const nextSrcCols = srcCols
+    .filter(
+      (c) =>
+        c.id !== columnId &&
+        (c.name.trim().length > 0 || (c.friendlyName || '').trim().length > 0)
+    )
+    .map((c) => ({ ...c }));
+  const nextSrcRows: DatabaseSampleRow[] = srcRows.map((r) => {
+    const nextVals = { ...r.values };
+    delete nextVals[columnId];
+    return { ...r, values: nextVals };
+  });
+
+  const nextDbs = project.databaseSources.map((d) => {
+    if (d.id === sourceDb.id) {
+      return {
+        ...d,
+        columns: nextSrcCols,
+        rows: nextSrcRows,
+        sampleRecord: buildSampleRecordFromTable(nextSrcCols, nextSrcRows),
+      };
+    }
+    if (d.id === targetDb.id) {
+      return {
+        ...d,
+        columns: nextTgtCols,
+        rows: nextTgtRows,
+        sampleRecord: buildSampleRecordFromTable(nextTgtCols, nextTgtRows),
+      };
+    }
+    return d;
+  });
+
+  const oldPath =
+    sourceDb.tableName.trim() && cleanSrcColName
+      ? `${sourceDb.tableName.trim()}.${cleanSrcColName}`
+      : '';
+  const newPath =
+    targetDb.tableName.trim() && resolvedColName
+      ? `${targetDb.tableName.trim()}.${resolvedColName}`
+      : '';
+
+  let updatedRefCount = 0;
+
+  if (!oldPath || !newPath || oldPath === newPath) {
+    return {
+      project: { ...project, databaseSources: nextDbs },
+      columnName: movingCol.friendlyName?.trim() || resolvedColName || cleanSrcColName || 'field',
+      sourceTableName: sourceDb.name || sourceDb.tableName,
+      targetTableName: targetDb.name || targetDb.tableName,
+      reordered: false,
+      updatedRefCount: 0,
+    };
+  }
+
+  const remapPath = (p: string): { nextPath: string; changed: boolean } => {
+    const clean = p.trim();
+    if (clean === oldPath) {
+      updatedRefCount++;
+      return { nextPath: newPath, changed: true };
+    }
+    if (clean.startsWith(`${oldPath}.`)) {
+      updatedRefCount++;
+      return { nextPath: `${newPath}${clean.slice(oldPath.length)}`, changed: true };
+    }
+    return { nextPath: p, changed: false };
+  };
+
+  const remapExpr = (expr: string | undefined): string | undefined => {
+    if (!expr || !containsPathOrChildToken(expr, oldPath)) return expr;
+    const replaced = replacePathOrChildToken(expr, oldPath, newPath);
+    if (replaced !== expr) updatedRefCount++;
+    return replaced;
+  };
+
+  // Update legacy schema aliases if any
+  const updateLegacySchemaRefs = (fields: SchemaField[]): SchemaField[] =>
+    fields.map((f) => ({
+      ...f,
+      ...(f.sourceKind === 'database' &&
+      f.sourceRef === sourceDb.id &&
+      (f.dbColumn || f.name) === cleanSrcColName
+        ? { sourceRef: targetDb.id, dbColumn: resolvedColName }
+        : {}),
+      children: f.children ? updateLegacySchemaRefs(f.children) : undefined,
+    }));
+
+  const { drds, activeDrdId } = ensureDmnDrds(project.dmnModel);
+  const defaultDrdId = activeDrdId || drds[0]?.id || 'drd_main';
+  const targetDbUsageByDrd: { drdId: string; decisionId: string }[] = [];
+
+  const nextDecisions = project.dmnModel.decisions.map((dec) => {
+    const decDrdId = dec.drdId || defaultDrdId;
+    let usesTargetCol = false;
+
+    const nextInputs = dec.inputs.map((inp) => {
+      if (inp.inputMode === 'expression') {
+        const nextExpr = remapExpr(inp.inputExpression);
+        if (nextExpr !== inp.inputExpression) usesTargetCol = true;
+        return nextExpr !== inp.inputExpression
+          ? { ...inp, inputExpression: nextExpr }
+          : inp;
+      }
+      const res = remapPath(inp.schemaPath);
+      if (!res.changed) return inp;
+      usesTargetCol = true;
+      return {
+        ...inp,
+        schemaPath: res.nextPath,
+        sourceKind: 'database' as const,
+        inputVariable:
+          inp.inputVariable === cleanSrcColName ? resolvedColName : inp.inputVariable,
+      };
+    });
+
+    const nextOutputs = dec.outputs.map((out) => {
+      const res = remapPath(out.schemaPath);
+      return res.changed
+        ? {
+            ...out,
+            schemaPath: res.nextPath,
+            name: out.name === cleanSrcColName ? resolvedColName : out.name,
+          }
+        : out;
+    });
+
+    let nextExprText = dec.expressionText;
+    if (dec.decisionKind === 'literalExpression' && dec.expressionText) {
+      const replaced = remapExpr(dec.expressionText);
+      if (replaced !== dec.expressionText) {
+        usesTargetCol = true;
+        nextExprText = replaced;
+      }
+    }
+
+    const nextResultVar = dec.resultVariable
+      ? remapPath(dec.resultVariable).nextPath
+      : dec.resultVariable;
+
+    if (usesTargetCol) {
+      targetDbUsageByDrd.push({ drdId: decDrdId, decisionId: dec.id });
+    }
+
+    return {
+      ...dec,
+      resultVariable: nextResultVar,
+      expressionText: nextExprText,
+      inputs: nextInputs,
+      outputs: nextOutputs,
+    };
+  });
+
+  // Update DRD KnowledgeSources from sourceDb -> targetDb
+  const removedSrcKsIds = new Set<string>();
+  const srcTablePrefix = sourceDb.tableName.trim() ? `${sourceDb.tableName.trim()}.` : '';
+  const remainingSrcColNames = new Set(
+    nextSrcCols.map((c) => c.name.trim()).filter(Boolean)
+  );
+
+  let nextKnowledgeSources: DmnKnowledgeSource[] = project.dmnModel.knowledgeSources
+    .map((ks) => {
+      if (ks.sourceType !== 'database' || ks.databaseSourceId !== sourceDb.id) return ks;
+      const ksDrdId = ks.drdId || defaultDrdId;
+      const filteredPaths = ks.referencedPaths.filter((p) => p !== oldPath);
+      const stillUsedOnDrd = nextDecisions.some((dec) => {
+        if ((dec.drdId || defaultDrdId) !== ksDrdId) return false;
+        return (
+          dec.inputs.some(
+            (inp) =>
+              (srcTablePrefix &&
+                inp.schemaPath.startsWith(srcTablePrefix) &&
+                remainingSrcColNames.has(inp.schemaPath.slice(srcTablePrefix.length))) ||
+              (inp.inputMode === 'expression' &&
+                Array.from(remainingSrcColNames).some((cn) =>
+                  containsPathOrChildToken(
+                    inp.inputExpression,
+                    `${sourceDb.tableName.trim()}.${cn}`
+                  )
+                ))
+          ) ||
+          (dec.decisionKind === 'literalExpression' &&
+            Array.from(remainingSrcColNames).some((cn) =>
+              containsPathOrChildToken(
+                dec.expressionText,
+                `${sourceDb.tableName.trim()}.${cn}`
+              )
+            ))
+        );
+      });
+
+      if (filteredPaths.length === 0 && !stillUsedOnDrd) {
+        removedSrcKsIds.add(ks.id);
+        return null;
+      }
+      return filteredPaths.length !== ks.referencedPaths.length
+        ? { ...ks, referencedPaths: filteredPaths }
+        : ks;
+    })
+    .filter((ks): ks is NonNullable<typeof ks> => Boolean(ks));
+
+  let nextRequirements = project.dmnModel.requirements.filter(
+    (r) => !(r.kind === 'authorityRequirement' && removedSrcKsIds.has(r.sourceId))
+  );
+
+  for (const usage of targetDbUsageByDrd) {
+    let ks = nextKnowledgeSources.find(
+      (k) =>
+        (k.drdId || defaultDrdId) === usage.drdId &&
+        k.sourceType === 'database' &&
+        k.databaseSourceId === targetDb.id
+    );
+    if (!ks) {
+      const dec = nextDecisions.find((d) => d.id === usage.decisionId);
+      const siblingKeys = nextKnowledgeSources.map((k) => k.key);
+      ks = {
+        id: makeLocalId('ks'),
+        key: generatePrefixedId(
+          'KnowledgeSource',
+          targetDb.name || targetDb.tableName,
+          siblingKeys
+        ),
+        name: targetDb.name || targetDb.tableName,
+        drdId: usage.drdId,
+        sourceType: 'database',
+        databaseSourceId: targetDb.id,
+        referencedPaths: [newPath],
+        x: dec ? Math.max(40, dec.x + 120) : 160,
+        y: dec ? dec.y + 180 : 320,
+      };
+      nextKnowledgeSources.push(ks);
+    } else if (!ks.referencedPaths.includes(newPath)) {
+      ks = { ...ks, referencedPaths: [...ks.referencedPaths, newPath] };
+      nextKnowledgeSources = nextKnowledgeSources.map((k) =>
+        k.id === ks!.id ? ks! : k
+      );
+    }
+
+    const hasEdge = nextRequirements.some(
+      (r) =>
+        r.kind === 'authorityRequirement' &&
+        r.sourceId === ks!.id &&
+        r.targetDecisionId === usage.decisionId
+    );
+    if (!hasEdge) {
+      nextRequirements.push({
+        id: makeLocalId('req'),
+        kind: 'authorityRequirement',
+        drdId: usage.drdId,
+        sourceId: ks.id,
+        targetDecisionId: usage.decisionId,
+      });
+    }
+  }
+
+  const nextProcesses = project.processes.map((proc) => ({
+    ...proc,
+    nodes: proc.nodes.map((node) => ({
+      ...node,
+      resultVariable: node.resultVariable
+        ? remapPath(node.resultVariable).nextPath
+        : node.resultVariable,
+      formFields: node.formFields?.map((ff) => ({
+        ...ff,
+        schemaPath: remapPath(ff.schemaPath).nextPath,
+      })),
+      inputMappings: node.inputMappings.map((m) => {
+        const res = remapPath(m.schemaPath);
+        const nextExpr = remapExpr(m.expression) || m.expression;
+        return {
+          ...m,
+          schemaPath: res.nextPath,
+          expression: nextExpr,
+          localName:
+            res.changed && m.localName === cleanSrcColName
+              ? resolvedColName
+              : m.localName,
+        };
+      }),
+      outputMappings: node.outputMappings.map((m) => {
+        const res = remapPath(m.schemaPath);
+        const nextExpr = remapExpr(m.expression) || m.expression;
+        return {
+          ...m,
+          schemaPath: res.nextPath,
+          expression: nextExpr,
+          localName:
+            res.changed && m.localName === cleanSrcColName
+              ? resolvedColName
+              : m.localName,
+        };
+      }),
+    })),
+    edges: proc.edges.map((edge) => ({
+      ...edge,
+      conditionExpression: edge.conditionExpression
+        ? remapExpr(edge.conditionExpression)
+        : edge.conditionExpression,
+    })),
+  }));
+
+  return {
+    project: {
+      ...project,
+      schema: {
+        ...project.schema,
+        fields: updateLegacySchemaRefs(project.schema.fields),
+      },
+      databaseSources: nextDbs,
+      dmnModel: {
+        ...project.dmnModel,
+        drds,
+        activeDrdId,
+        decisions: nextDecisions,
+        knowledgeSources: nextKnowledgeSources,
+        requirements: nextRequirements,
+      },
+      processes: nextProcesses,
+    },
+    columnName: movingCol.friendlyName?.trim() || resolvedColName || cleanSrcColName || 'field',
+    sourceTableName: sourceDb.name || sourceDb.tableName,
+    targetTableName: targetDb.name || targetDb.tableName,
+    reordered: false,
+    updatedRefCount,
+  };
+}
+
 
 

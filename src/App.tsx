@@ -25,7 +25,6 @@ import {
 } from './data/templates';
 import {
   defaultBpmnNodeSize,
-  importCamundaFiles,
   ImportedFilesSummary,
 } from './engine/camundaXml';
 import {
@@ -42,6 +41,7 @@ import {
   getBpmnNodeIdPrefix,
 } from './engine/idGenerator';
 import {
+  createProjectFromImportedFiles,
   ImportConflictPolicy,
   ImportConflictResolution,
   mergeImportedFilesIntoProject,
@@ -55,7 +55,9 @@ import {
 } from './engine/projectStorage';
 import { UploadedModelFile } from './engine/zipUpload';
 import {
+  convertDatabaseColumnToVariable,
   convertObjectSubtreeToDatabaseTables,
+  moveDatabaseColumn,
   normalizeSingleOutputDmnSchemas,
   replaceReferences,
   syncLinkedDecisionName,
@@ -421,9 +423,17 @@ export default function App() {
   );
 
   const handleImportFromLauncher = useCallback(
-    (files: { name: string; content: string }[], workspaceName: string) => {
+    (
+      files: { name: string; content: string }[],
+      workspaceName: string,
+      resolutions?: Record<string, ImportConflictResolution>
+    ) => {
       runImportWithLogoAnimation(() => {
-        const { project, summary } = importCamundaFiles(files, workspaceName);
+        const { project, summary } = createProjectFromImportedFiles(
+          files,
+          workspaceName,
+          resolutions
+        );
         handleOpenProject(project, summary);
       });
     },
@@ -1676,11 +1686,55 @@ export default function App() {
                 setActiveMode('bpmn');
               }}
               onRequestReferenceCheck={handleRequestReferenceCheck}
-              onConvertToDatabaseTables={(fieldId) => {
-                const preview = convertObjectSubtreeToDatabaseTables(activeProject, fieldId);
+              onConvertToDatabaseTables={(fieldId, targetDbId) => {
+                const preview = convertObjectSubtreeToDatabaseTables(
+                  activeProject,
+                  fieldId,
+                  targetDbId
+                );
                 if (!preview) return null;
                 commitProjectUpdate((prev) => {
-                  const res = convertObjectSubtreeToDatabaseTables(prev, fieldId);
+                  const res = convertObjectSubtreeToDatabaseTables(prev, fieldId, targetDbId);
+                  return res ? res.project : prev;
+                });
+                return preview;
+              }}
+              onConvertDbColumnToVariable={(dbSourceId, columnId, targetParentFieldId) => {
+                const preview = convertDatabaseColumnToVariable(
+                  activeProject,
+                  dbSourceId,
+                  columnId,
+                  targetParentFieldId
+                );
+                if (!preview) return null;
+                commitProjectUpdate((prev) => {
+                  const res = convertDatabaseColumnToVariable(
+                    prev,
+                    dbSourceId,
+                    columnId,
+                    targetParentFieldId
+                  );
+                  return res ? res.project : prev;
+                });
+                return preview;
+              }}
+              onMoveDatabaseColumn={(sourceDbId, columnId, targetDbId, targetIndex) => {
+                const preview = moveDatabaseColumn(
+                  activeProject,
+                  sourceDbId,
+                  columnId,
+                  targetDbId,
+                  targetIndex
+                );
+                if (!preview) return null;
+                commitProjectUpdate((prev) => {
+                  const res = moveDatabaseColumn(
+                    prev,
+                    sourceDbId,
+                    columnId,
+                    targetDbId,
+                    targetIndex
+                  );
                   return res ? res.project : prev;
                 });
                 return preview;

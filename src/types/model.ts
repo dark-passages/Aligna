@@ -299,6 +299,7 @@ export type DmnRequirementKind =
 
 export interface DmnRequirementEdge {
   id: string;
+  key?: string;
   kind: DmnRequirementKind;
   drdId?: string;
   /** Upstream node id (Decision, InputData, KnowledgeSource, or BKM) */

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Database,
@@ -9,14 +9,24 @@ import {
   Layers,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
-import { ImportedFilesSummary, importCamundaFiles } from '../engine/camundaXml';
+import { ImportedFilesSummary } from '../engine/camundaXml';
 import alignaLogo from '../assets/images/aligna_smart_girl_logo_1796035693223.jpg';
+import {
+  createProjectFromImportedFiles,
+  detectImportConflicts,
+  DuplicateIdStrategy,
+  ImportConflict,
+  ImportConflictResolution,
+  validateConflictResolutions,
+} from '../engine/mergeImport';
 import { BrowserStorageEstimate, formatByteSize } from '../engine/projectStorage';
 import { sortByAlpha } from '../engine/sortUtils';
 import { readUploadedModelFiles } from '../engine/zipUpload';
 import { WorkspaceProject } from '../types/model';
 import { APP_DISPLAY_NAME } from '../version';
+import { ImportConflictList } from './ImportConflictList';
 
 interface LaunchHubProps {
   savedProjects: WorkspaceProject[];
@@ -24,7 +34,11 @@ interface LaunchHubProps {
   storageEstimate?: BrowserStorageEstimate | null;
   hideHeaderLogo?: boolean;
   onOpenProject: (project: WorkspaceProject, importSummary?: ImportedFilesSummary) => void;
-  onImportFiles?: (files: { name: string; content: string }[], workspaceName: string) => void;
+  onImportFiles?: (
+    files: { name: string; content: string }[],
+    workspaceName: string,
+    resolutions?: Record<string, ImportConflictResolution>
+  ) => void;
   onCreateBlank: (name: string) => void;
   onOpenDemo: (demoKey: 'loan' | 'claim') => void;
   onDeleteProject: (projectId: string) => void;
@@ -47,6 +61,93 @@ export function LaunchHub({
   const [blankName, setBlankName] = useState('New Empty Workflow');
   const [importError, setImportError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
+  const [resolutions, setResolutions] = useState<
+    Record<string, ImportConflictResolution>
+  >({});
+
+  const conflicts: ImportConflict[] = useMemo(() => {
+    if (queuedFiles.length === 0) return [];
+    return detectImportConflicts(null, queuedFiles);
+  }, [queuedFiles]);
+
+  const getEffectiveResolution = (c: ImportConflict): ImportConflictResolution => {
+    const stored = resolutions[c.conflictKey];
+    if (stored) {
+      if (stored.strategy === 'overwrite' && !c.allowOverwrite) {
+        return { strategy: 'rename_new', newId: c.suggestedNewId };
+      }
+      return stored;
+    }
+    return { strategy: 'rename_new', newId: c.suggestedNewId };
+  };
+
+  const validationErrors = useMemo(() => {
+    if (!conflictModalOpen || conflicts.length === 0) return {};
+    return validateConflictResolutions(
+      null,
+      queuedFiles,
+      conflicts,
+      getEffectiveResolution
+    );
+  }, [conflictModalOpen, queuedFiles, conflicts, resolutions]);
+
+  const hasValidationErrors = Object.keys(validationErrors).length > 0;
+
+  const setConflictStrategy = (c: ImportConflict, strategy: DuplicateIdStrategy) => {
+    const safeStrategy: DuplicateIdStrategy =
+      strategy === 'overwrite' && !c.allowOverwrite ? 'rename_new' : strategy;
+    setResolutions((prev) => {
+      const existing = prev[c.conflictKey];
+      let newId = existing?.newId;
+      if (safeStrategy === 'rename_existing') {
+        newId =
+          existing?.strategy === 'rename_existing' && existing.newId
+            ? existing.newId
+            : c.suggestedExistingId;
+      } else if (safeStrategy === 'rename_new') {
+        newId =
+          existing?.strategy === 'rename_new' && existing.newId
+            ? existing.newId
+            : c.suggestedNewId;
+      } else {
+        newId = undefined;
+      }
+      return {
+        ...prev,
+        [c.conflictKey]: { strategy: safeStrategy, ...(newId !== undefined ? { newId } : {}) },
+      };
+    });
+  };
+
+  const setConflictNewId = (c: ImportConflict, newId: string) => {
+    const clean = newId.replace(/\s+/g, '_');
+    setResolutions((prev) => {
+      const cur = prev[c.conflictKey] || getEffectiveResolution(c);
+      return {
+        ...prev,
+        [c.conflictKey]: { ...cur, newId: clean },
+      };
+    });
+  };
+
+  const applyStrategyToAllConflicts = (strategy: DuplicateIdStrategy) => {
+    const next: Record<string, ImportConflictResolution> = {};
+    for (const c of conflicts) {
+      if (strategy === 'rename_existing') {
+        next[c.conflictKey] = { strategy, newId: c.suggestedExistingId };
+      } else if (strategy === 'rename_new') {
+        next[c.conflictKey] = { strategy, newId: c.suggestedNewId };
+      } else if (strategy === 'skip') {
+        next[c.conflictKey] = { strategy: 'skip' };
+      } else {
+        next[c.conflictKey] = c.allowOverwrite
+          ? { strategy: 'overwrite' }
+          : { strategy: 'rename_new', newId: c.suggestedNewId };
+      }
+    }
+    setResolutions(next);
+  };
 
   const handleFilesSelected = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -63,6 +164,8 @@ export function LaunchHub({
     }
 
     if (loaded.length > 0) {
+      setResolutions({});
+      setConflictModalOpen(false);
       setQueuedFiles((prev) => {
         const byName = new Map(prev.map((p) => [p.name, p]));
         for (const item of loaded) byName.set(item.name, item);
@@ -71,18 +174,40 @@ export function LaunchHub({
     }
   };
 
+  const finishLaunchImport = (finalResolutions?: Record<string, ImportConflictResolution>) => {
+    const targetName = importName.trim() || 'Imported Workspace';
+    setConflictModalOpen(false);
+    if (onImportFiles) {
+      onImportFiles(queuedFiles, targetName, finalResolutions);
+      return;
+    }
+    const { project, summary } = createProjectFromImportedFiles(
+      queuedFiles,
+      targetName,
+      finalResolutions
+    );
+    onOpenProject(project, summary);
+  };
+
   const handleImportLaunch = () => {
     if (queuedFiles.length === 0) {
       setImportError('Select at least one .bpmn or .dmn file to open.');
       return;
     }
-    const targetName = importName.trim() || 'Imported Workspace';
-    if (onImportFiles) {
-      onImportFiles(queuedFiles, targetName);
+    if (conflicts.length > 0) {
+      setConflictModalOpen(true);
       return;
     }
-    const { project, summary } = importCamundaFiles(queuedFiles, targetName);
-    onOpenProject(project, summary);
+    finishLaunchImport();
+  };
+
+  const handleConfirmLaunchConflicts = () => {
+    if (hasValidationErrors) return;
+    const finalResolutions: Record<string, ImportConflictResolution> = {};
+    for (const c of conflicts) {
+      finalResolutions[c.conflictKey] = getEffectiveResolution(c);
+    }
+    finishLaunchImport(finalResolutions);
   };
 
   return (
@@ -175,7 +300,11 @@ export function LaunchHub({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setQueuedFiles([])}
+                      onClick={() => {
+                        setQueuedFiles([]);
+                        setResolutions({});
+                        setConflictModalOpen(false);
+                      }}
                       className="text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
                     >
                       Clear all
@@ -190,9 +319,13 @@ export function LaunchHub({
                         <span className="font-mono text-slate-800 truncate">{f.name}</span>
                         <button
                           type="button"
-                          onClick={() =>
-                            setQueuedFiles((prev) => prev.filter((item) => item.name !== f.name))
-                          }
+                          onClick={() => {
+                            setResolutions({});
+                            setConflictModalOpen(false);
+                            setQueuedFiles((prev) =>
+                              prev.filter((item) => item.name !== f.name)
+                            );
+                          }}
                           className="text-slate-400 hover:text-red-600 cursor-pointer ml-2"
                           aria-label={`Remove ${f.name}`}
                         >
@@ -213,6 +346,12 @@ export function LaunchHub({
                       className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                     />
                   </div>
+
+                  {conflicts.length > 0 && (
+                    <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                      {conflicts.length} duplicate ID{conflicts.length === 1 ? '' : 's'} detected across the selected files. You will be asked to choose versions or unique IDs before opening.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -231,10 +370,69 @@ export function LaunchHub({
                   : 'bg-slate-100 text-slate-400 cursor-not-allowed'
               }`}
             >
-              <span>Import &amp; Open Workspace</span>
+              <span>
+                {conflicts.length > 0
+                  ? 'Review Duplicate IDs & Open'
+                  : 'Import & Open Workspace'}
+              </span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {conflictModalOpen && conflicts.length > 0 && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+              <div className="bg-white border border-slate-200 rounded-lg max-w-4xl w-[95vw] max-h-[90vh] flex flex-col p-6 space-y-4 shadow-xl">
+                <div className="flex items-start justify-between gap-4 shrink-0">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      Resolve Duplicate IDs Before Opening &ldquo;{importName.trim() || 'Imported Workspace'}&rdquo;
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-1">
+                      Duplicate IDs were found inside or across the imported files. Choose which version to keep if they represent the same object, or rename IDs so every BPMN, DRD, DMN, Expression, and connection ID is unique.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setConflictModalOpen(false)}
+                    className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                    aria-label="Close duplicate ID modal"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+                  <ImportConflictList
+                    conflicts={conflicts}
+                    getResolution={getEffectiveResolution}
+                    validationErrors={validationErrors}
+                    onSetStrategy={setConflictStrategy}
+                    onSetNewId={setConflictNewId}
+                    onApplyAll={applyStrategyToAllConflicts}
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setConflictModalOpen(false)}
+                    className="px-4 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    disabled={hasValidationErrors}
+                    onClick={handleConfirmLaunchConflicts}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed rounded-md flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Open Workspace</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Column 2 (4 cols): Pre-Configured Demo Projects */}
           <div className="lg:col-span-4 bg-white border border-slate-200 rounded-lg p-6 flex flex-col justify-between">

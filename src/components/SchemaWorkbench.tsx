@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -8,6 +9,7 @@ import {
   ChevronsUpDown,
   Copy,
   Database,
+  GripVertical,
   HelpCircle,
   Layers,
   Lock,
@@ -21,7 +23,9 @@ import {
 import { generateMeaningfulId, generateSnakeId } from '../engine/idGenerator';
 import {
   analyzeVariableUsages,
+  ConvertDbColumnToVariableResult,
   ConvertToDatabaseTablesResult,
+  MoveDatabaseColumnResult,
   ReferenceTargetKind,
   UsageNavigationTarget,
   VariableUsageEntry,
@@ -96,7 +100,21 @@ interface SchemaWorkbenchProps {
     elementId?: string | null
   ) => void;
   onRequestReferenceCheck?: (req: RenameReferenceRequest) => void;
-  onConvertToDatabaseTables?: (fieldId: string) => ConvertToDatabaseTablesResult | null;
+  onConvertToDatabaseTables?: (
+    fieldId: string,
+    targetDbId?: string
+  ) => ConvertToDatabaseTablesResult | null;
+  onConvertDbColumnToVariable?: (
+    dbSourceId: string,
+    columnId: string,
+    targetParentFieldId?: string
+  ) => ConvertDbColumnToVariableResult | null;
+  onMoveDatabaseColumn?: (
+    sourceDbId: string,
+    columnId: string,
+    targetDbId: string,
+    targetIndex?: number
+  ) => MoveDatabaseColumnResult | null;
 }
 
 const FIELD_TYPES: SchemaFieldType[] = [
@@ -156,6 +174,8 @@ export function SchemaWorkbench({
   onOpenProcess,
   onRequestReferenceCheck,
   onConvertToDatabaseTables,
+  onConvertDbColumnToVariable,
+  onMoveDatabaseColumn,
 }: SchemaWorkbenchProps) {
   const [internalSubTab, setInternalSubTab] = useState<'variables' | 'databases'>('variables');
   const subTab = activeSubTab ?? internalSubTab;
@@ -170,12 +190,58 @@ export function SchemaWorkbench({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [enumDrafts, setEnumDrafts] = useState<Record<string, string>>({});
   const [activeEditGroup, setActiveEditGroup] = useState<string | null>(null);
-  const [conversionNotice, setConversionNotice] = useState<{
-    targetPath: string;
-    createdNames: string[];
-    updatedNames: string[];
-    updatedRefCount: number;
-  } | null>(null);
+  const [schemaNotice, setSchemaNotice] = useState<
+    | {
+        kind: 'toDatabase';
+        targetPath: string;
+        targetColumnPath?: string;
+        createdNames: string[];
+        updatedNames: string[];
+        updatedRefCount: number;
+      }
+    | {
+        kind: 'toVariable';
+        variablePath: string;
+        friendlyName: string;
+        sourceTableName: string;
+        updatedRefCount: number;
+      }
+    | {
+        kind: 'moveColumn';
+        columnName: string;
+        sourceTableName: string;
+        targetTableName: string;
+        reordered: boolean;
+        updatedRefCount: number;
+      }
+    | null
+  >(null);
+  const [convertMenuFieldId, setConvertMenuFieldId] = useState<string | null>(null);
+  const [showVarToolbox, setShowVarToolbox] = useState(true);
+  const [dragPayload, setDragPayloadState] = useState<
+    | {
+        kind: 'variable';
+        fieldId: string;
+        label: string;
+        path: string;
+        isContainer: boolean;
+      }
+    | {
+        kind: 'dbColumn';
+        dbId: string;
+        columnId: string;
+        colName: string;
+        label: string;
+      }
+    | null
+  >(null);
+  const dragPayloadRef = useRef<typeof dragPayload>(null);
+  const setDragPayload = (next: typeof dragPayload) => {
+    dragPayloadRef.current = next;
+    setDragPayloadState(next);
+    if (!next) setDropTargetKey(null);
+  };
+  const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
   const [usageModalTarget, setUsageModalTarget] = useState<{
     title: string;
     path: string;
@@ -253,6 +319,58 @@ export function SchemaWorkbench({
     setJsonText(schemaToJsonSchema(schema));
     setJsonError(null);
   }, [schema]);
+
+  // Close variable->DB picker popover on outside click or Escape
+  useEffect(() => {
+    if (!convertMenuFieldId) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('[data-convert-menu]')) return;
+      setConvertMenuFieldId(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setConvertMenuFieldId(null);
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [convertMenuFieldId]);
+
+  const draggableVariables = useMemo(() => {
+    const items: {
+      id: string;
+      label: string;
+      path: string;
+      type: SchemaFieldType;
+      isContainer: boolean;
+    }[] = [];
+    const walk = (fields: SchemaField[], prefix: string) => {
+      for (const f of fields) {
+        if (isGeneratedOutputObject(f)) continue;
+        const fullPath = prefix ? `${prefix}.${f.name.trim()}` : f.name.trim();
+        if (!fullPath) continue;
+        const isContainer =
+          f.type === 'object' ||
+          (f.type === 'array' &&
+            (f.itemType === 'object' || Boolean(f.children && f.children.length > 0)));
+        items.push({
+          id: f.id,
+          label: f.friendlyName?.trim() || f.name,
+          path: fullPath,
+          type: f.type,
+          isContainer,
+        });
+        if (f.children && f.children.length > 0) {
+          walk(f.children, fullPath);
+        }
+      }
+    };
+    walk(schema.fields, '');
+    return items;
+  }, [schema.fields]);
 
   const handleJsonChange = (nextText: string) => {
     setJsonText(nextText);
@@ -373,14 +491,55 @@ export function SchemaWorkbench({
     });
   };
 
-  const handleConvertToDbTables = (fieldId: string) => {
+  const handleConvertToDbTables = (fieldId: string, targetDbId?: string) => {
+    setConvertMenuFieldId(null);
     if (!onConvertToDatabaseTables) return;
-    const res = onConvertToDatabaseTables(fieldId);
+    const res = onConvertToDatabaseTables(fieldId, targetDbId);
     if (res && (res.createdTables.length > 0 || res.updatedTables.length > 0)) {
-      setConversionNotice({
+      setSchemaNotice({
+        kind: 'toDatabase',
         targetPath: res.targetPath,
+        targetColumnPath: res.targetColumnPath,
         createdNames: res.createdTables.map((t) => t.tableName),
         updatedNames: res.updatedTables.map((t) => t.tableName),
+        updatedRefCount: res.updatedRefCount,
+      });
+    }
+  };
+
+  const handleConvertDbColumnToVariable = (
+    dbSourceId: string,
+    columnId: string,
+    targetParentFieldId?: string
+  ) => {
+    if (!onConvertDbColumnToVariable) return;
+    const res = onConvertDbColumnToVariable(dbSourceId, columnId, targetParentFieldId);
+    if (res) {
+      setSchemaNotice({
+        kind: 'toVariable',
+        variablePath: res.variablePath,
+        friendlyName: res.friendlyName,
+        sourceTableName: res.sourceTableName,
+        updatedRefCount: res.updatedRefCount,
+      });
+    }
+  };
+
+  const handleMoveDatabaseColumn = (
+    sourceDbId: string,
+    columnId: string,
+    targetDbId: string,
+    targetIndex?: number
+  ) => {
+    if (!onMoveDatabaseColumn) return;
+    const res = onMoveDatabaseColumn(sourceDbId, columnId, targetDbId, targetIndex);
+    if (res) {
+      setSchemaNotice({
+        kind: 'moveColumn',
+        columnName: res.columnName,
+        sourceTableName: res.sourceTableName,
+        targetTableName: res.targetTableName,
+        reordered: res.reordered,
         updatedRefCount: res.updatedRefCount,
       });
     }
@@ -821,7 +980,34 @@ export function SchemaWorkbench({
                 <tr className={`${rowBgClass} transition-colors align-top`}>
                   {/* Friendly Name */}
                   <td className="p-2">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1">
+                      {!isGeneratedObj &&
+                      !(effectiveRootAncestor && isGeneratedOutputObject(effectiveRootAncestor)) &&
+                      field.name.trim() &&
+                      onConvertToDatabaseTables ? (
+                        <span
+                          draggable
+                          onDragStart={(e) => {
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData('text/plain', `var:${field.id}`);
+                            setDragPayload({
+                              kind: 'variable',
+                              fieldId: field.id,
+                              label: field.friendlyName?.trim() || field.name,
+                              path: fullPath,
+                              isContainer: hasSubGrid,
+                            });
+                          }}
+                          onDragEnd={() => setDragPayload(null)}
+                          title={`Drag "${fullPath}" onto a Database Table to convert`}
+                          aria-label={`Drag ${field.friendlyName || field.name} to a database table`}
+                          className="p-0.5 text-slate-300 hover:text-emerald-700 cursor-grab active:cursor-grabbing shrink-0 rounded hover:bg-emerald-50"
+                        >
+                          <GripVertical className="w-3.5 h-3.5" />
+                        </span>
+                      ) : (
+                        <span className="w-4 shrink-0" />
+                      )}
                       {hasSubGrid ? (
                         <button
                           type="button"
@@ -1629,23 +1815,94 @@ export function SchemaWorkbench({
                           </span>
                         )}
                       </button>
-                      {(hasSubGrid || depth > 0) && !isGeneratedObj && onConvertToDatabaseTables && (
-                        <button
-                          type="button"
-                          onClick={() => handleConvertToDbTables(field.id)}
-                          className="p-1 text-emerald-700 hover:text-emerald-900 hover:bg-emerald-50 rounded cursor-pointer"
-                          title={
-                            hasSubGrid
-                              ? `Convert "${fullPath}" and its nested objects to linked Database Tables (merges into existing tables when present)`
-                              : `Map "${fullPath}" to existing or new linked Database Tables (adds column to "${
-                                  parentPath.split('.').pop() || 'table'
-                                }")`
-                          }
-                          aria-label={`Convert ${field.name} to database tables`}
-                        >
-                          <Database className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                      {!isGeneratedObj &&
+                        !(effectiveRootAncestor && isGeneratedOutputObject(effectiveRootAncestor)) &&
+                        onConvertToDatabaseTables && (
+                          <div className="relative" data-convert-menu="true">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConvertMenuFieldId((prev) =>
+                                  prev === field.id ? null : field.id
+                                )
+                              }
+                              className={`p-1 rounded cursor-pointer transition-colors ${
+                                convertMenuFieldId === field.id
+                                  ? 'text-emerald-900 bg-emerald-100'
+                                  : 'text-emerald-700 hover:text-emerald-900 hover:bg-emerald-50'
+                              }`}
+                              title={
+                                hasSubGrid
+                                  ? `Convert "${fullPath}" to Database Table(s) or move into an existing table`
+                                  : `Convert "${fullPath}" into a Database Field`
+                              }
+                              aria-label={`Convert ${field.name} to database field or table`}
+                              aria-expanded={convertMenuFieldId === field.id}
+                            >
+                              <Database className="w-3.5 h-3.5" />
+                            </button>
+                            {convertMenuFieldId === field.id && (
+                              <div className="absolute right-0 top-full mt-1 z-40 w-64 bg-white border border-slate-200 rounded-lg shadow-lg p-1.5 text-left space-y-1">
+                                <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 border-b border-slate-100">
+                                  Convert &ldquo;{field.friendlyName || field.name}&rdquo; to DB
+                                </div>
+                                {(hasSubGrid || depth > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConvertToDbTables(field.id)}
+                                    className="w-full px-2 py-1.5 text-[11px] font-medium text-emerald-900 bg-emerald-50/70 hover:bg-emerald-100 rounded flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <Database className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                                    <span className="truncate">
+                                      {hasSubGrid
+                                        ? 'Linked DB Table(s) (auto)'
+                                        : `Map into "${
+                                            parentPath.split('.').pop() || 'table'
+                                          }"`}
+                                    </span>
+                                  </button>
+                                )}
+                                {databaseSources.length > 0 && (
+                                  <div className="pt-0.5">
+                                    <div className="px-2 py-0.5 text-[10px] font-medium text-slate-400">
+                                      {hasSubGrid
+                                        ? 'Or attach subtree to table:'
+                                        : 'Add as field to table:'}
+                                    </div>
+                                    <div className="max-h-40 overflow-y-auto space-y-0.5">
+                                      {sortByAlpha(
+                                        databaseSources,
+                                        (d) => d.name || d.tableName
+                                      ).map((db) => (
+                                        <button
+                                          key={db.id}
+                                          type="button"
+                                          onClick={() => handleConvertToDbTables(field.id, db.id)}
+                                          className="w-full px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100 rounded flex items-center justify-between gap-2 cursor-pointer"
+                                        >
+                                          <span className="truncate font-medium">
+                                            {db.name || db.tableName}
+                                          </span>
+                                          <span className="text-[10px] font-mono text-slate-400 shrink-0 truncate max-w-[95px]">
+                                            {db.tableName}
+                                          </span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleConvertToDbTables(field.id, '__new__')}
+                                  className="w-full px-2 py-1.5 text-[11px] font-medium text-blue-700 hover:bg-blue-50 border-t border-slate-100 rounded-b flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                                  <span>New Database Table</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       {isContainer && !isGeneratedObj && (
                         <button
                           type="button"
@@ -1779,8 +2036,28 @@ export function SchemaWorkbench({
             <button
               type="button"
               onClick={() => setSubTab('variables')}
+              onDragOver={(e) => {
+                if (dragPayloadRef.current?.kind === 'dbColumn' && onConvertDbColumnToVariable) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dropTargetKey !== 'tab:vars') setDropTargetKey('tab:vars');
+                }
+              }}
+              onDragLeave={() => {
+                if (dropTargetKey === 'tab:vars') setDropTargetKey(null);
+              }}
+              onDrop={(e) => {
+                const p = dragPayloadRef.current;
+                if (p?.kind === 'dbColumn' && onConvertDbColumnToVariable) {
+                  e.preventDefault();
+                  setDragPayload(null);
+                  handleConvertDbColumnToVariable(p.dbId, p.columnId);
+                }
+              }}
               className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                subTab === 'variables'
+                dropTargetKey === 'tab:vars'
+                  ? 'bg-blue-600 text-white ring-2 ring-blue-300 shadow-sm'
+                  : subTab === 'variables'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -1791,8 +2068,28 @@ export function SchemaWorkbench({
             <button
               type="button"
               onClick={() => setSubTab('databases')}
+              onDragOver={(e) => {
+                if (dragPayloadRef.current?.kind === 'variable' && onConvertToDatabaseTables) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dropTargetKey !== 'tab:dbs') setDropTargetKey('tab:dbs');
+                }
+              }}
+              onDragLeave={() => {
+                if (dropTargetKey === 'tab:dbs') setDropTargetKey(null);
+              }}
+              onDrop={(e) => {
+                const p = dragPayloadRef.current;
+                if (p?.kind === 'variable' && onConvertToDatabaseTables) {
+                  e.preventDefault();
+                  setDragPayload(null);
+                  handleConvertToDbTables(p.fieldId, p.isContainer ? undefined : '__new__');
+                }
+              }}
               className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                subTab === 'databases'
+                dropTargetKey === 'tab:dbs'
+                  ? 'bg-emerald-600 text-white ring-2 ring-emerald-300 shadow-sm'
+                  : subTab === 'databases'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -1876,78 +2173,204 @@ export function SchemaWorkbench({
         </div>
 
         <div className="flex-1 overflow-auto">
-          {subTab === 'variables' ? (
-            <>
-              {conversionNotice && (
-                <div className="mx-4 mt-3 mb-1 px-3.5 py-2.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Database className="w-4 h-4 text-amber-700 shrink-0" />
-                    <span>
-                      {conversionNotice.createdNames.length > 0 &&
-                      conversionNotice.updatedNames.length > 0 ? (
+          {schemaNotice && (
+            <div className="mx-4 mt-3 mb-1 px-3.5 py-2.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+              <div className="flex items-center gap-2 min-w-0">
+                <Database className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>
+                  {schemaNotice.kind === 'toDatabase' ? (
+                    <>
+                      {schemaNotice.createdNames.length > 0 &&
+                      schemaNotice.updatedNames.length > 0 ? (
                         <>
-                          Mapped <strong className="font-mono">{conversionNotice.targetPath}</strong>
-                          : created <strong>{conversionNotice.createdNames.length}</strong>{' '}
-                          {conversionNotice.createdNames.length === 1 ? 'table' : 'tables'} (
+                          Mapped <strong className="font-mono">{schemaNotice.targetPath}</strong>
+                          : created <strong>{schemaNotice.createdNames.length}</strong>{' '}
+                          {schemaNotice.createdNames.length === 1 ? 'table' : 'tables'} (
                           <span className="font-mono">
-                            {conversionNotice.createdNames.join(', ')}
+                            {schemaNotice.createdNames.join(', ')}
                           </span>
-                          ) and updated <strong>{conversionNotice.updatedNames.length}</strong>{' '}
+                          ) and updated <strong>{schemaNotice.updatedNames.length}</strong>{' '}
                           existing{' '}
-                          {conversionNotice.updatedNames.length === 1 ? 'table' : 'tables'} (
+                          {schemaNotice.updatedNames.length === 1 ? 'table' : 'tables'} (
                           <span className="font-mono">
-                            {conversionNotice.updatedNames.join(', ')}
+                            {schemaNotice.updatedNames.join(', ')}
                           </span>
                           )
                         </>
-                      ) : conversionNotice.updatedNames.length > 0 ? (
+                      ) : schemaNotice.updatedNames.length > 0 ? (
                         <>
-                          Added <strong className="font-mono">{conversionNotice.targetPath}</strong>{' '}
-                          to existing database{' '}
-                          {conversionNotice.updatedNames.length === 1 ? 'table' : 'tables'} (
-                          <span className="font-mono">
-                            {conversionNotice.updatedNames.join(', ')}
-                          </span>
-                          )
+                          Converted{' '}
+                          <strong className="font-mono">{schemaNotice.targetPath}</strong> into{' '}
+                          {schemaNotice.targetColumnPath ? (
+                            <strong className="font-mono">{schemaNotice.targetColumnPath}</strong>
+                          ) : (
+                            <>
+                              existing database{' '}
+                              {schemaNotice.updatedNames.length === 1 ? 'table' : 'tables'} (
+                              <span className="font-mono">
+                                {schemaNotice.updatedNames.join(', ')}
+                              </span>
+                              )
+                            </>
+                          )}
                         </>
                       ) : (
                         <>
                           Converted{' '}
-                          <strong className="font-mono">{conversionNotice.targetPath}</strong> into{' '}
-                          <strong>{conversionNotice.createdNames.length}</strong> linked database{' '}
-                          {conversionNotice.createdNames.length === 1 ? 'table' : 'tables'} (
+                          <strong className="font-mono">{schemaNotice.targetPath}</strong> into{' '}
+                          <strong>{schemaNotice.createdNames.length}</strong> database{' '}
+                          {schemaNotice.createdNames.length === 1 ? 'table' : 'tables'} (
                           <span className="font-mono">
-                            {conversionNotice.createdNames.join(', ')}
+                            {schemaNotice.createdNames.join(', ')}
                           </span>
                           )
                         </>
                       )}
-                      {conversionNotice.updatedRefCount > 0
-                        ? ` and updated ${conversionNotice.updatedRefCount} reference(s)`
-                        : ''}
-                      .
+                    </>
+                  ) : schemaNotice.kind === 'toVariable' ? (
+                    <>
+                      Converted database field{' '}
+                      <strong className="font-mono">{schemaNotice.sourceTableName}</strong> into{' '}
+                      process variable{' '}
+                      <strong className="font-mono">{schemaNotice.variablePath}</strong>
+                    </>
+                  ) : schemaNotice.reordered ? (
+                    <>
+                      Reordered column{' '}
+                      <strong className="font-mono">{schemaNotice.columnName}</strong> in{' '}
+                      <strong className="font-mono">{schemaNotice.targetTableName}</strong>
+                    </>
+                  ) : (
+                    <>
+                      Moved column{' '}
+                      <strong className="font-mono">{schemaNotice.columnName}</strong> from{' '}
+                      <strong className="font-mono">{schemaNotice.sourceTableName}</strong> to{' '}
+                      <strong className="font-mono">{schemaNotice.targetTableName}</strong>
+                    </>
+                  )}
+                  {schemaNotice.updatedRefCount > 0
+                    ? ` and updated ${schemaNotice.updatedRefCount} reference(s)`
+                    : ''}
+                  .
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {subTab === 'variables' && schemaNotice.kind === 'toDatabase' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSchemaNotice(null);
+                      setSubTab('databases');
+                    }}
+                    className="px-2.5 py-1 text-[11px] font-medium text-amber-900 bg-white hover:bg-amber-100 border border-amber-300 rounded cursor-pointer inline-flex items-center gap-1"
+                  >
+                    <span>View Database Sources</span>
+                    <ArrowUpRight className="w-3 h-3" />
+                  </button>
+                )}
+                {subTab === 'databases' && schemaNotice.kind === 'toVariable' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSchemaNotice(null);
+                      setSubTab('variables');
+                    }}
+                    className="px-2.5 py-1 text-[11px] font-medium text-amber-900 bg-white hover:bg-amber-100 border border-amber-300 rounded cursor-pointer inline-flex items-center gap-1"
+                  >
+                    <span>View Variables</span>
+                    <ArrowUpRight className="w-3 h-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSchemaNotice(null)}
+                  aria-label="Dismiss notice"
+                  className="p-1 text-amber-700 hover:text-amber-950 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {subTab === 'variables' ? (
+            <>
+              {dragPayload?.kind === 'variable' && onConvertToDatabaseTables && (
+                <div className="sticky top-0 z-30 mx-4 mt-3 mb-2 px-3.5 py-2.5 bg-emerald-50/95 backdrop-blur-xs border-2 border-dashed border-emerald-400 rounded-lg space-y-2 shadow-xs">
+                  <div className="text-[11px] font-semibold text-emerald-900 flex items-center gap-1.5">
+                    <Database className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                    <span>
+                      Drop <span className="font-mono">{dragPayload.path}</span> onto a Database
+                      Table to convert:
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConversionNotice(null);
-                        setSubTab('databases');
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {sortByAlpha(databaseSources, (d) => d.name || d.tableName).map((db) => {
+                      const k = `db:${db.id}`;
+                      const isOver = dropTargetKey === k;
+                      return (
+                        <div
+                          key={db.id}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dropTargetKey !== k) setDropTargetKey(k);
+                          }}
+                          onDragLeave={() => {
+                            if (dropTargetKey === k) setDropTargetKey(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            const payload = dragPayloadRef.current;
+                            setDragPayload(null);
+                            if (payload?.kind === 'variable') {
+                              handleConvertToDbTables(payload.fieldId, db.id);
+                            }
+                          }}
+                          className={`px-2.5 py-1.5 rounded-md border text-[11px] font-medium transition-all flex items-center gap-1.5 ${
+                            isOver
+                              ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm scale-[1.02]'
+                              : 'bg-white text-emerald-900 border-emerald-300 hover:border-emerald-500'
+                          }`}
+                        >
+                          <Database className="w-3 h-3 shrink-0" />
+                          <span>{db.name || db.tableName}</span>
+                          <span
+                            className={`text-[10px] font-mono ${
+                              isOver ? 'text-emerald-100' : 'text-slate-400'
+                            }`}
+                          >
+                            {db.tableName}
+                          </span>
+                        </div>
+                      );
+                    })}
+                    <div
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dropTargetKey !== 'db:__new__') setDropTargetKey('db:__new__');
                       }}
-                      className="px-2.5 py-1 text-[11px] font-medium text-amber-900 bg-white hover:bg-amber-100 border border-amber-300 rounded cursor-pointer inline-flex items-center gap-1"
+                      onDragLeave={() => {
+                        if (dropTargetKey === 'db:__new__') setDropTargetKey(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const payload = dragPayloadRef.current;
+                        setDragPayload(null);
+                        if (payload?.kind === 'variable') {
+                          handleConvertToDbTables(payload.fieldId, '__new__');
+                        }
+                      }}
+                      className={`px-2.5 py-1.5 rounded-md border border-dashed text-[11px] font-semibold transition-all flex items-center gap-1 ${
+                        dropTargetKey === 'db:__new__'
+                          ? 'bg-blue-600 text-white border-blue-700 shadow-sm scale-[1.02]'
+                          : 'bg-white text-blue-700 border-blue-300'
+                      }`}
                     >
-                      <span>View Database Sources</span>
-                      <ArrowUpRight className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConversionNotice(null)}
-                      aria-label="Dismiss conversion notice"
-                      className="p-1 text-amber-700 hover:text-amber-950 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+                      <Plus className="w-3 h-3 shrink-0" />
+                      <span>New Database Table</span>
+                    </div>
                   </div>
                 </div>
               )}
@@ -2010,8 +2433,150 @@ export function SchemaWorkbench({
                     }
                   }}
                 >
+                  {dragPayload?.kind === 'dbColumn' && onConvertDbColumnToVariable ? (
+                    <div
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dropTargetKey !== 'vars:tray') setDropTargetKey('vars:tray');
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetKey === 'vars:tray') setDropTargetKey(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const payload = dragPayloadRef.current;
+                        setDragPayload(null);
+                        if (payload?.kind === 'dbColumn') {
+                          handleConvertDbColumnToVariable(payload.dbId, payload.columnId);
+                        }
+                      }}
+                      className={`p-3.5 rounded-lg border-2 border-dashed transition-all flex items-center justify-center gap-2 text-xs font-semibold ${
+                        dropTargetKey === 'vars:tray'
+                          ? 'bg-blue-100 border-blue-600 text-blue-950 ring-2 ring-blue-300'
+                          : 'bg-blue-50/80 border-blue-400 text-blue-900'
+                      }`}
+                    >
+                      <Layers className="w-4 h-4 text-blue-700 shrink-0" />
+                      <span>
+                        Drop <span className="font-mono">{dragPayload.colName || dragPayload.label}</span>{' '}
+                        here to convert into a Process Variable
+                      </span>
+                    </div>
+                  ) : (
+                    draggableVariables.length > 0 &&
+                    onConvertToDatabaseTables && (
+                      <div className="border border-slate-200 rounded-lg bg-slate-50/80">
+                        <div className="px-3 py-2 flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setShowVarToolbox((prev) => !prev)}
+                            className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 cursor-pointer"
+                          >
+                            {showVarToolbox ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                            )}
+                            <Layers className="w-3.5 h-3.5 text-blue-600" />
+                            <span>Process Variables ({draggableVariables.length})</span>
+                          </button>
+                          <span className="text-[11px] text-slate-500 truncate">
+                            Drag variables into a table below, or drag column handles between tables
+                          </span>
+                        </div>
+                        {showVarToolbox && (
+                          <div className="px-3 pb-2.5 pt-1 border-t border-slate-200/70 flex flex-wrap items-center gap-1.5">
+                            {sortByAlpha(draggableVariables, (v) => v.label).map((v) => (
+                              <div
+                                key={v.id}
+                                draggable
+                                onDragStart={(e) => {
+                                  e.dataTransfer.effectAllowed = 'move';
+                                  e.dataTransfer.setData('text/plain', `var:${v.id}`);
+                                  setDragPayload({
+                                    kind: 'variable',
+                                    fieldId: v.id,
+                                    label: v.label,
+                                    path: v.path,
+                                    isContainer: v.isContainer,
+                                  });
+                                }}
+                                onDragEnd={() => setDragPayload(null)}
+                                title={`Drag "${v.path}" (${v.type}) onto any Database Table below`}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:border-emerald-400 hover:bg-emerald-50/40 text-[11px] text-slate-800 shadow-2xs cursor-grab active:cursor-grabbing transition-colors"
+                              >
+                                <GripVertical className="w-3 h-3 text-slate-400 shrink-0" />
+                                <span className="font-medium truncate max-w-[140px]">{v.label}</span>
+                                <span className="text-[10px] font-mono text-slate-400 truncate max-w-[120px]">
+                                  {v.path}
+                                </span>
+                                <span className="text-[9px] uppercase px-1 py-0.2 bg-slate-100 text-slate-500 rounded">
+                                  {v.type}
+                                </span>
+                              </div>
+                            ))}
+                            {dragPayload?.kind === 'variable' && (
+                              <div
+                                onDragOver={(e) => {
+                                  e.preventDefault();
+                                  e.dataTransfer.dropEffect = 'move';
+                                  if (dropTargetKey !== 'db:__new__') {
+                                    setDropTargetKey('db:__new__');
+                                  }
+                                }}
+                                onDragLeave={() => {
+                                  if (dropTargetKey === 'db:__new__') setDropTargetKey(null);
+                                }}
+                                onDrop={(e) => {
+                                  e.preventDefault();
+                                  const payload = dragPayloadRef.current;
+                                  setDragPayload(null);
+                                  if (payload?.kind === 'variable') {
+                                    handleConvertToDbTables(payload.fieldId, '__new__');
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border border-dashed text-[11px] font-semibold transition-all ${
+                                  dropTargetKey === 'db:__new__'
+                                    ? 'bg-blue-600 text-white border-blue-700'
+                                    : 'bg-blue-50 text-blue-700 border-blue-300'
+                                }`}
+                              >
+                                <Plus className="w-3 h-3" />
+                                <span>Drop for New Table</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  )}
                   {databaseSources.length === 0 ? (
-                    <div className="p-8 text-center border border-dashed border-slate-200 rounded-lg">
+                    <div
+                      onDragOver={(e) => {
+                        if (dragPayloadRef.current?.kind === 'variable' && onConvertToDatabaseTables) {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dropTargetKey !== 'db:__new__') setDropTargetKey('db:__new__');
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetKey === 'db:__new__') setDropTargetKey(null);
+                      }}
+                      onDrop={(e) => {
+                        const payload = dragPayloadRef.current;
+                        if (payload?.kind === 'variable' && onConvertToDatabaseTables) {
+                          e.preventDefault();
+                          setDragPayload(null);
+                          handleConvertToDbTables(payload.fieldId, '__new__');
+                        }
+                      }}
+                      className={`p-8 text-center border border-dashed rounded-lg transition-colors ${
+                        dropTargetKey === 'db:__new__'
+                          ? 'border-emerald-500 bg-emerald-50/40 ring-2 ring-emerald-300'
+                          : 'border-slate-200'
+                      }`}
+                    >
                       <Database className="w-6 h-6 text-slate-300 mx-auto mb-2" />
                       <p className="text-sm font-medium text-slate-800">No Database Sources configured</p>
                       <p className="text-xs text-slate-500 mt-1 mb-4">
@@ -2037,11 +2602,64 @@ export function SchemaWorkbench({
                             dbSourceId: db.id,
                           })
                         : null;
+                      const dbCardDropKey = `db:${db.id}`;
+                      const isCardDropTarget = dropTargetKey === dbCardDropKey;
                       return (
                       <div
                         key={db.id}
-                        className="border border-slate-200 rounded-lg p-4 space-y-3 bg-white"
+                        onDragOver={(e) => {
+                          const p = dragPayloadRef.current;
+                          if (!p) return;
+                          const canAccept =
+                            (p.kind === 'variable' && Boolean(onConvertToDatabaseTables)) ||
+                            (p.kind === 'dbColumn' &&
+                              p.dbId !== db.id &&
+                              Boolean(onMoveDatabaseColumn));
+                          if (!canAccept) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dropTargetKey !== dbCardDropKey) {
+                            setDropTargetKey(dbCardDropKey);
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            if (dropTargetKey === dbCardDropKey) setDropTargetKey(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          const p = dragPayloadRef.current;
+                          if (!p) return;
+                          if (p.kind === 'variable' && onConvertToDatabaseTables) {
+                            e.preventDefault();
+                            setDragPayload(null);
+                            handleConvertToDbTables(p.fieldId, db.id);
+                          } else if (
+                            p.kind === 'dbColumn' &&
+                            p.dbId !== db.id &&
+                            onMoveDatabaseColumn
+                          ) {
+                            e.preventDefault();
+                            setDragPayload(null);
+                            handleMoveDatabaseColumn(p.dbId, p.columnId, db.id);
+                          }
+                        }}
+                        className={`border rounded-lg p-4 space-y-3 transition-all ${
+                          isCardDropTarget
+                            ? 'border-emerald-500 ring-2 ring-emerald-400/60 bg-emerald-50/20'
+                            : 'border-slate-200 bg-white'
+                        }`}
                       >
+                        {isCardDropTarget && dragPayload && (
+                          <div className="px-3 py-1.5 rounded bg-emerald-100 border border-emerald-300 text-[11px] font-semibold text-emerald-900 flex items-center gap-1.5">
+                            <Database className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            <span>
+                              {dragPayload.kind === 'variable'
+                                ? `Drop to convert "${dragPayload.path}" into ${db.name || db.tableName}`
+                                : `Drop to move field "${dragPayload.colName || dragPayload.label}" into ${db.name || db.tableName}`}
+                            </span>
+                          </div>
+                        )}
                         <div className="flex items-center justify-between gap-2">
                       <input
                         type="text"
@@ -2368,39 +2986,180 @@ export function SchemaWorkbench({
                                           includeChildPaths: false,
                                         })
                                       : null;
-                                    const colWriter = colUsage?.primaryWriter;
-                                    return (
-                                      <th
-                                        key={col.id}
-                                        className="min-w-[195px] p-0 text-left align-top border-r border-slate-200 bg-slate-50"
-                                      >
-                                        <div className="flex items-stretch h-full">
-                                          <div className="flex-1 min-w-0 p-2 space-y-1.5">
-                                            <div className="flex items-center gap-1">
-                                              <input
-                                                type="text"
-                                                value={col.friendlyName || ''}
-                                                onChange={(e) =>
-                                                  updateDatabaseTable(
-                                                    db.id,
-                                                    ({ columns: cols, rows: curRows }) => ({
-                                                      columns: cols.map((c) =>
-                                                        c.id === col.id
-                                                          ? { ...c, friendlyName: e.target.value }
-                                                          : c
-                                                      ),
-                                                      rows: curRows,
-                                                    })
-                                                  )
-                                                }
-                                                placeholder="Friendly Name"
-                                                aria-label="Database column friendly name"
-                                                className="flex-1 min-w-0 px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
-                                              />
-                                              <button
-                                                type="button"
-                                                disabled={!colPath}
-                                                onClick={() => {
+                                     const colWriter = colUsage?.primaryWriter;
+                                     const isNamedCol = Boolean(
+                                       col.name.trim() || col.friendlyName?.trim()
+                                     );
+                                     const colBeforeKey = `col:${db.id}:${col.id}:before`;
+                                     const colAfterKey = `col:${db.id}:${col.id}:after`;
+                                     const isColBefore = dropTargetKey === colBeforeKey;
+                                     const isColAfter = dropTargetKey === colAfterKey;
+                                     return (
+                                       <th
+                                         key={col.id}
+                                         onDragOver={(e) => {
+                                           const p = dragPayloadRef.current;
+                                           if (!p || p.kind !== 'dbColumn' || p.columnId === col.id) {
+                                             return;
+                                           }
+                                           if (!onMoveDatabaseColumn) return;
+                                           e.preventDefault();
+                                           e.stopPropagation();
+                                           e.dataTransfer.dropEffect = 'move';
+                                           const rect = e.currentTarget.getBoundingClientRect();
+                                           const side =
+                                             e.clientX < rect.left + rect.width / 2
+                                               ? 'before'
+                                               : 'after';
+                                           const nextKey = `col:${db.id}:${col.id}:${side}`;
+                                           if (dropTargetKey !== nextKey) {
+                                             setDropTargetKey(nextKey);
+                                           }
+                                         }}
+                                         onDragLeave={(e) => {
+                                           if (
+                                             !e.currentTarget.contains(
+                                               e.relatedTarget as Node | null
+                                             )
+                                           ) {
+                                             if (
+                                               dropTargetKey === colBeforeKey ||
+                                               dropTargetKey === colAfterKey
+                                             ) {
+                                               setDropTargetKey(null);
+                                             }
+                                           }
+                                         }}
+                                         onDrop={(e) => {
+                                           const p = dragPayloadRef.current;
+                                           if (!p || p.kind !== 'dbColumn' || p.columnId === col.id) {
+                                             return;
+                                           }
+                                           if (!onMoveDatabaseColumn) return;
+                                           e.preventDefault();
+                                           e.stopPropagation();
+                                           const rect = e.currentTarget.getBoundingClientRect();
+                                           const side =
+                                             e.clientX < rect.left + rect.width / 2
+                                               ? 'before'
+                                               : 'after';
+                                           const rawSlot = side === 'before' ? colIdx : colIdx + 1;
+                                           let finalIdx = rawSlot;
+                                           if (p.dbId === db.id) {
+                                             const srcIdx = columns.findIndex(
+                                               (c) => c.id === p.columnId
+                                             );
+                                             if (srcIdx >= 0 && srcIdx < rawSlot) {
+                                               finalIdx = rawSlot - 1;
+                                             }
+                                             setDragPayload(null);
+                                             if (srcIdx !== finalIdx) {
+                                               handleMoveDatabaseColumn(
+                                                 p.dbId,
+                                                 p.columnId,
+                                                 db.id,
+                                                 finalIdx
+                                               );
+                                             }
+                                             return;
+                                           }
+                                           setDragPayload(null);
+                                           handleMoveDatabaseColumn(
+                                             p.dbId,
+                                             p.columnId,
+                                             db.id,
+                                             finalIdx
+                                           );
+                                         }}
+                                         className={`min-w-[205px] p-0 text-left align-top border-r border-slate-200 bg-slate-50 transition-colors ${
+                                           isColBefore
+                                             ? 'border-l-4 border-l-blue-600 bg-blue-50/40'
+                                             : ''
+                                         } ${
+                                           isColAfter
+                                             ? 'border-r-4 border-r-blue-600 bg-blue-50/40'
+                                             : ''
+                                         }`}
+                                       >
+                                         <div className="flex items-stretch h-full">
+                                           <div className="flex-1 min-w-0 p-2 space-y-1.5">
+                                             <div className="flex items-center gap-1">
+                                               {isNamedCol &&
+                                                 (onMoveDatabaseColumn ||
+                                                   onConvertDbColumnToVariable) && (
+                                                   <span
+                                                     draggable
+                                                     onDragStart={(e) => {
+                                                       e.dataTransfer.effectAllowed = 'move';
+                                                       e.dataTransfer.setData(
+                                                         'text/plain',
+                                                         `dbcol:${db.id}:${col.id}`
+                                                       );
+                                                       setDragPayload({
+                                                         kind: 'dbColumn',
+                                                         dbId: db.id,
+                                                         columnId: col.id,
+                                                         colName: col.name.trim(),
+                                                         label:
+                                                           col.friendlyName?.trim() ||
+                                                           col.name.trim() ||
+                                                           `column ${colIdx + 1}`,
+                                                       });
+                                                     }}
+                                                     onDragEnd={() => setDragPayload(null)}
+                                                     title="Drag column to reorder, move to another table, or convert to Process Variable"
+                                                     aria-label={`Drag column ${col.name || colIdx + 1}`}
+                                                     className="p-0.5 text-slate-300 hover:text-blue-700 cursor-grab active:cursor-grabbing shrink-0 rounded hover:bg-blue-50"
+                                                   >
+                                                     <GripVertical className="w-3.5 h-3.5" />
+                                                   </span>
+                                                 )}
+                                               <input
+                                                 type="text"
+                                                 value={col.friendlyName || ''}
+                                                 onChange={(e) =>
+                                                   updateDatabaseTable(
+                                                     db.id,
+                                                     ({ columns: cols, rows: curRows }) => ({
+                                                       columns: cols.map((c) =>
+                                                         c.id === col.id
+                                                           ? { ...c, friendlyName: e.target.value }
+                                                           : c
+                                                       ),
+                                                       rows: curRows,
+                                                     })
+                                                   )
+                                                 }
+                                                 placeholder="Friendly Name"
+                                                 aria-label="Database column friendly name"
+                                                 className="flex-1 min-w-0 px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                               />
+                                               {onConvertDbColumnToVariable && (
+                                                 <button
+                                                   type="button"
+                                                   disabled={!isNamedCol}
+                                                   onClick={() =>
+                                                     handleConvertDbColumnToVariable(db.id, col.id)
+                                                   }
+                                                   title={
+                                                     isNamedCol
+                                                       ? `Convert "${
+                                                           col.friendlyName || col.name
+                                                         }" into a Process Variable`
+                                                       : 'Enter a column name to convert to a variable'
+                                                   }
+                                                   aria-label={`Convert column ${
+                                                     col.name || colIdx + 1
+                                                   } to process variable`}
+                                                   className="p-1 text-blue-700 hover:text-blue-900 hover:bg-blue-50 rounded cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent shrink-0"
+                                                 >
+                                                   <ArrowLeftRight className="w-3.5 h-3.5" />
+                                                 </button>
+                                               )}
+                                               <button
+                                                 type="button"
+                                                 disabled={!colPath}
+                                                 onClick={() => {
                                                   if (!colPath) return;
                                                   setUsageFilter('');
                                                   setUsageModalTarget({

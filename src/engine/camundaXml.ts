@@ -1229,6 +1229,17 @@ export function buildDrdDmnModels(dmnModel: DmnModel): DrdExportSlice[] {
   });
 }
 
+export function getDmnRequirementXmlId(edge: DmnRequirementEdge): string {
+  if (edge.key?.trim()) return edge.key.trim();
+  if (edge.kind === 'authorityRequirement') return `ar_${edge.id}`;
+  if (edge.kind === 'knowledgeRequirement') return `kr_${edge.id}`;
+  return `ir_${edge.id}`;
+}
+
+export function getDmnAssociationXmlId(assoc: { id: string; key?: string }): string {
+  return assoc.key?.trim() || `Association_${assoc.id}`;
+}
+
 export function exportDmnXml(
   dmnModel: DmnModel,
   engineProfile: EngineTargetProfile = 'operaton',
@@ -1265,11 +1276,7 @@ export function exportDmnXml(
   const dsById = new Map((dmnModel.decisionServices || []).map((s) => [s.id, s]));
   const annById = new Map((dmnModel.textAnnotations || []).map((a) => [a.id, a]));
 
-  const reqXmlId = (edge: DmnRequirementEdge) => {
-    if (edge.kind === 'authorityRequirement') return `ar_${edge.id}`;
-    if (edge.kind === 'knowledgeRequirement') return `kr_${edge.id}`;
-    return `ir_${edge.id}`;
-  };
+  const reqXmlId = (edge: DmnRequirementEdge) => getDmnRequirementXmlId(edge);
 
   const resolveKeyById = (id: string): string | undefined =>
     decById.get(id)?.decisionKey ||
@@ -1817,10 +1824,42 @@ export interface ImportedFilesSummary {
   warnings: string[];
 }
 
-export function importCamundaFiles(
+export interface ParsedDrdSlotMeta {
+  slotKey: string;
+  xmlId: string;
+  name: string;
+  sourceFileName: string;
+}
+
+export interface ParsedImportBundle {
+  project: WorkspaceProject;
+  summary: ImportedFilesSummary;
+  drdSlots: ParsedDrdSlotMeta[];
+  processSourceFiles: Map<string, string>;
+  usedFallbackProcess: boolean;
+  usedFallbackDecision: boolean;
+}
+
+function makeUniqueImportedId(base: string, used: Set<string>): string {
+  const clean = base.trim() || 'id';
+  if (!used.has(clean)) {
+    used.add(clean);
+    return clean;
+  }
+  let suffix = 2;
+  while (used.has(`${clean}_${suffix}`)) {
+    suffix += 1;
+  }
+  const unique = `${clean}_${suffix}`;
+  used.add(unique);
+  return unique;
+}
+
+function importCamundaFilesCore(
   files: { name: string; content: string }[],
-  projectName = 'Imported Operaton Workspace'
-): { project: WorkspaceProject; summary: ImportedFilesSummary } {
+  projectName = 'Imported Operaton Workspace',
+  preserveRawDuplicates = false
+): ParsedImportBundle {
   const parser = new DOMParser();
   const xmlSerializer = new XMLSerializer();
   const warnings: string[] = [];
@@ -1861,7 +1900,9 @@ export function importCamundaFiles(
   const dmnAssociations: NonNullable<DmnModel['associations']> = [];
   const requirements: DmnRequirementEdge[] = [];
   const importedDrds: { id: string; name: string }[] = [];
+  const drdSlots: ParsedDrdSlotMeta[] = [];
   const processes: BpmnProcess[] = [];
+  const processSourceFiles = new Map<string, string>();
 
   let companionData: OperatonCompanionData | null = null;
   let resolvedProjectName = projectName;
@@ -2179,8 +2220,9 @@ export function importCamundaFiles(
     let fileDefaultDrdId: string | undefined;
     if (diagrams.length > 0) {
       diagrams.forEach((diag, diagIdx) => {
-        const rawDrdId = diag.getAttribute('id') || `drd_${importedDrds.length + 1}`;
-        const drdId = allocateImportedDrdId(rawDrdId);
+        const rawDrdId = diag.getAttribute('id')?.trim() || `drd_${drdSlots.length + 1}`;
+        const slotKey = `__drd_slot_${drdSlots.length}`;
+        const drdId = preserveRawDuplicates ? slotKey : allocateImportedDrdId(rawDrdId);
         fileDrdIdMap.set(rawDrdId, drdId);
         if (!fileDefaultDrdId) fileDefaultDrdId = drdId;
         const drdName =
@@ -2188,6 +2230,12 @@ export function importCamundaFiles(
           (diagrams.length > 1
             ? `${fileBaseName} (${diagIdx + 1})`
             : fileBaseName);
+        drdSlots.push({
+          slotKey: drdId,
+          xmlId: rawDrdId,
+          name: drdName,
+          sourceFileName: file.name,
+        });
         importedDrds.push({ id: drdId, name: drdName });
 
         for (const shape of getElementsByLocalName(diag, 'DMNShape')) {
@@ -2223,13 +2271,25 @@ export function importCamundaFiles(
       });
     } else {
       const compDrd0 = companionData?.dmnMetadata?.drds?.[0];
-      const preferredNoDiagId =
-        compDrd0?.id && !usedImportedDrdIds.has(compDrd0.id) ? compDrd0.id : 'drd_main';
-      const fallbackDrdId = allocateImportedDrdId(preferredNoDiagId);
+      const rawDrdId = compDrd0?.id?.trim() || 'drd_main';
+      const slotKey = `__drd_slot_${drdSlots.length}`;
+      const fallbackDrdId = preserveRawDuplicates
+        ? slotKey
+        : allocateImportedDrdId(
+            compDrd0?.id && !usedImportedDrdIds.has(compDrd0.id) ? compDrd0.id : 'drd_main'
+          );
       fileDefaultDrdId = fallbackDrdId;
+      const drdName =
+        compDrd0?.name && rawDrdId === compDrd0.id ? compDrd0.name : fileBaseName;
+      drdSlots.push({
+        slotKey: fallbackDrdId,
+        xmlId: rawDrdId,
+        name: drdName,
+        sourceFileName: file.name,
+      });
       importedDrds.push({
         id: fallbackDrdId,
-        name: compDrd0?.name && preferredNoDiagId === compDrd0.id ? compDrd0.name : fileBaseName,
+        name: drdName,
       });
       for (const shape of getElementsByLocalName(doc, 'DMNShape')) {
         const ref = extractDmnRef(shape.getAttribute('dmnElementRef'));
@@ -2262,7 +2322,7 @@ export function importCamundaFiles(
     const resolveMetaDrdId = (metaDrdId?: string): string | undefined => {
       if (!metaDrdId) return undefined;
       if (fileDrdIdMap.has(metaDrdId)) return fileDrdIdMap.get(metaDrdId);
-      if (!usedImportedDrdIds.has(metaDrdId)) return metaDrdId;
+      if (!preserveRawDuplicates && !usedImportedDrdIds.has(metaDrdId)) return metaDrdId;
       return undefined;
     };
 
@@ -2844,6 +2904,7 @@ export function importCamundaFiles(
 
     requirements.push({
       id: `req_${Math.random().toString(36).slice(2, 8)}`,
+      ...(link.reqId ? { key: link.reqId } : {}),
       kind: link.kind,
       drdId,
       sourceId: srcId,
@@ -4008,8 +4069,10 @@ export function importCamundaFiles(
         file.name.replace(/\.bpmn$/i, '') ||
         parsedProcs[0].processKey;
 
+      const collabProcId = `proc_${Math.random().toString(36).slice(2, 8)}`;
+      processSourceFiles.set(collabProcId, file.name);
       processes.push({
-        id: `proc_${Math.random().toString(36).slice(2, 8)}`,
+        id: collabProcId,
         processKey: parsedProcs[0].processKey,
         name: resolvedCollabProcessName,
         isExecutable: parsedProcs.some((p) => p.isExecutable),
@@ -4112,8 +4175,10 @@ export function importCamundaFiles(
           });
         }
 
+        const singleProcId = `proc_${Math.random().toString(36).slice(2, 8)}`;
+        processSourceFiles.set(singleProcId, file.name);
         processes.push({
-          id: `proc_${Math.random().toString(36).slice(2, 8)}`,
+          id: singleProcId,
           processKey: pp.processKey,
           name: pp.processName,
           isExecutable: pp.isExecutable,
@@ -4134,8 +4199,12 @@ export function importCamundaFiles(
     }
   }
 
+  let usedFallbackProcess = false;
+  let usedFallbackDecision = false;
+
   // Fallback blank process or decision if user imported only DMN or only BPMN
   if (processes.length === 0) {
+    usedFallbackProcess = true;
     processes.push({
       id: 'proc_default',
       processKey: 'main_process',
@@ -4168,6 +4237,7 @@ export function importCamundaFiles(
   }
 
   if (decisions.length === 0) {
+    usedFallbackDecision = true;
     decisions.push(
       ensureDecisionMinimumStructure({
         id: 'dec_default',
@@ -4187,14 +4257,35 @@ export function importCamundaFiles(
   const companionDrds = companionData?.dmnMetadata?.drds || [];
   const mergedDrds = [...importedDrds];
   for (const cd of companionDrds) {
-    if (!mergedDrds.some((d) => d.id === cd.id)) {
+    const alreadyExists = preserveRawDuplicates
+      ? drdSlots.some((s) => s.xmlId === cd.id)
+      : mergedDrds.some((d) => d.id === cd.id);
+    if (!alreadyExists) {
       mergedDrds.push(cd);
+      if (preserveRawDuplicates) {
+        drdSlots.push({
+          slotKey: cd.id,
+          xmlId: cd.id,
+          name: cd.name,
+          sourceFileName: 'environment-data.json',
+        });
+      }
     }
   }
   const finalDrds =
     mergedDrds.length > 0
       ? mergedDrds
       : [{ id: 'drd_main', name: `${resolvedProjectName} DRD` }];
+  if (preserveRawDuplicates && drdSlots.length === 0 && finalDrds.length > 0) {
+    for (const d of finalDrds) {
+      drdSlots.push({
+        slotKey: d.id,
+        xmlId: d.id,
+        name: d.name,
+        sourceFileName: files.find((f) => f.name.toLowerCase().endsWith('.dmn'))?.name || resolvedProjectName,
+      });
+    }
+  }
 
   const resolvedEngineProfile: EngineTargetProfile =
     companionData?.project?.engineProfile || detectedProfile || 'operaton';
@@ -4273,5 +4364,229 @@ export function importCamundaFiles(
       inferredVariablesCount,
       warnings,
     },
+    drdSlots,
+    processSourceFiles,
+    usedFallbackProcess,
+    usedFallbackDecision,
+  };
+}
+
+export function ensureImportedProjectIdsUnique(project: WorkspaceProject): WorkspaceProject {
+  const usedProcKeys = new Set<string>();
+  const usedProcIds = new Set<string>();
+  const usedBpmnElementIds = new Set<string>();
+  const renamedProcKeys = new Map<string, string>();
+
+  const dedupedProcesses = project.processes.map((proc) => {
+    const nextProcId = makeUniqueImportedId(proc.id, usedProcIds);
+    const nextProcKey = makeUniqueImportedId(proc.processKey, usedProcKeys);
+    if (nextProcKey !== proc.processKey && !renamedProcKeys.has(proc.processKey)) {
+      renamedProcKeys.set(proc.processKey, nextProcKey);
+    }
+
+    const renamedNodesMap = new Map<string, string>();
+    const nextNodes = proc.nodes.map((node) => {
+      const nextElId = makeUniqueImportedId(node.elementId, usedBpmnElementIds);
+      if (nextElId !== node.elementId) {
+        renamedNodesMap.set(node.elementId, nextElId);
+      }
+      return nextElId !== node.elementId ? { ...node, elementId: nextElId } : node;
+    });
+    const fixedNodes =
+      renamedNodesMap.size > 0
+        ? nextNodes.map((n) =>
+            n.attachedToElementId && renamedNodesMap.has(n.attachedToElementId)
+              ? { ...n, attachedToElementId: renamedNodesMap.get(n.attachedToElementId) }
+              : n
+          )
+        : nextNodes;
+
+    const nextPools = proc.pools?.map((pool) => ({
+      ...pool,
+      elementId: makeUniqueImportedId(pool.elementId, usedBpmnElementIds),
+      processRef: pool.processRef === proc.processKey ? nextProcKey : pool.processRef,
+      lanes: pool.lanes.map((lane) => ({
+        ...lane,
+        elementId: makeUniqueImportedId(lane.elementId, usedBpmnElementIds),
+      })),
+    }));
+
+    const nextAnns = proc.textAnnotations?.map((ann) => ({
+      ...ann,
+      elementId: makeUniqueImportedId(ann.elementId, usedBpmnElementIds),
+    }));
+
+    const nextEdges = proc.edges.map((edge) => ({
+      ...edge,
+      elementId: makeUniqueImportedId(edge.elementId, usedBpmnElementIds),
+    }));
+
+    const nextAssocs = proc.associations?.map((assoc) => ({
+      ...assoc,
+      elementId: makeUniqueImportedId(assoc.elementId, usedBpmnElementIds),
+    }));
+
+    return {
+      ...proc,
+      id: nextProcId,
+      processKey: nextProcKey,
+      nodes: fixedNodes,
+      edges: nextEdges,
+      ...(nextPools ? { pools: nextPools } : {}),
+      ...(nextAnns ? { textAnnotations: nextAnns } : {}),
+      ...(nextAssocs ? { associations: nextAssocs } : {}),
+    };
+  });
+
+  const finalProcesses =
+    renamedProcKeys.size > 0
+      ? dedupedProcesses.map((proc) => ({
+          ...proc,
+          nodes: proc.nodes.map((n) =>
+            n.calledElement && renamedProcKeys.has(n.calledElement)
+              ? { ...n, calledElement: renamedProcKeys.get(n.calledElement) }
+              : n
+          ),
+        }))
+      : dedupedProcesses;
+
+  const usedDrdIds = new Set<string>();
+  const drdMap = new Map<string, string>();
+  const finalDrds = (project.dmnModel.drds || []).map((drd) => {
+    const uniqueDrdId = makeUniqueImportedId(drd.id, usedDrdIds);
+    if (!drdMap.has(drd.id)) drdMap.set(drd.id, uniqueDrdId);
+    return uniqueDrdId !== drd.id ? { ...drd, id: uniqueDrdId } : drd;
+  });
+
+  const usedDmnKeys = new Set<string>();
+  const usedDecisionKeys = new Set<string>();
+  const usedTableColIds = new Set<string>();
+  const usedTableRuleIds = new Set<string>();
+
+  const nextDecisions = project.dmnModel.decisions.map((dec) => {
+    const nextDecKey = makeUniqueImportedId(dec.decisionKey, usedDmnKeys);
+    usedDecisionKeys.add(nextDecKey);
+
+    const colIdMap = new Map<string, string>();
+    const nextInputs = dec.inputs.map((inp) => {
+      const nextId = makeUniqueImportedId(inp.id, usedTableColIds);
+      if (nextId !== inp.id) colIdMap.set(inp.id, nextId);
+      return nextId !== inp.id ? { ...inp, id: nextId } : inp;
+    });
+    const nextOutputs = dec.outputs.map((out) => {
+      const nextId = makeUniqueImportedId(out.id, usedTableColIds);
+      if (nextId !== out.id) colIdMap.set(out.id, nextId);
+      return nextId !== out.id ? { ...out, id: nextId } : out;
+    });
+    const nextRules = dec.rules.map((rule) => {
+      const nextRuleId = makeUniqueImportedId(rule.id, usedTableRuleIds);
+      if (colIdMap.size === 0 && nextRuleId === rule.id) return rule;
+      const nextInEntries: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rule.inputEntries)) {
+        nextInEntries[colIdMap.get(k) || k] = v;
+      }
+      const nextOutEntries: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rule.outputEntries)) {
+        nextOutEntries[colIdMap.get(k) || k] = v;
+      }
+      return {
+        ...rule,
+        id: nextRuleId,
+        inputEntries: nextInEntries,
+        outputEntries: nextOutEntries,
+      };
+    });
+
+    return {
+      ...dec,
+      decisionKey: nextDecKey,
+      drdId: dec.drdId ? drdMap.get(dec.drdId) || dec.drdId : dec.drdId,
+      inputs: nextInputs,
+      outputs: nextOutputs,
+      rules: nextRules,
+    };
+  });
+
+  const nextInputData = project.dmnModel.inputData.map((inp) => ({
+    ...inp,
+    key: makeUniqueImportedId(inp.key, usedDmnKeys),
+    drdId: inp.drdId ? drdMap.get(inp.drdId) || inp.drdId : inp.drdId,
+  }));
+  const nextKs = project.dmnModel.knowledgeSources.map((ks) => ({
+    ...ks,
+    key: makeUniqueImportedId(ks.key, usedDmnKeys),
+    drdId: ks.drdId ? drdMap.get(ks.drdId) || ks.drdId : ks.drdId,
+  }));
+  const nextBkms = project.dmnModel.businessKnowledgeModels?.map((b) => ({
+    ...b,
+    key: makeUniqueImportedId(b.key, usedDmnKeys),
+    drdId: b.drdId ? drdMap.get(b.drdId) || b.drdId : b.drdId,
+  }));
+  const nextDs = project.dmnModel.decisionServices?.map((s) => ({
+    ...s,
+    key: makeUniqueImportedId(s.key, usedDmnKeys),
+    drdId: s.drdId ? drdMap.get(s.drdId) || s.drdId : s.drdId,
+  }));
+  const nextDmnAnns = project.dmnModel.textAnnotations?.map((a) => ({
+    ...a,
+    key: makeUniqueImportedId(a.key, usedDmnKeys),
+    drdId: a.drdId ? drdMap.get(a.drdId) || a.drdId : a.drdId,
+  }));
+  const nextReqs = project.dmnModel.requirements.map((r) => {
+    const rawKey = getDmnRequirementXmlId(r);
+    const nextKey = makeUniqueImportedId(rawKey, usedDmnKeys);
+    return {
+      ...r,
+      ...(r.key || nextKey !== rawKey ? { key: nextKey } : {}),
+      drdId: r.drdId ? drdMap.get(r.drdId) || r.drdId : r.drdId,
+    };
+  });
+  const nextDmnAssocs = project.dmnModel.associations?.map((a) => {
+    const rawKey = getDmnAssociationXmlId(a);
+    const nextKey = makeUniqueImportedId(rawKey, usedDmnKeys);
+    return {
+      ...a,
+      ...(a.key || nextKey !== rawKey ? { key: nextKey } : {}),
+      drdId: a.drdId ? drdMap.get(a.drdId) || a.drdId : a.drdId,
+    };
+  });
+
+  return {
+    ...project,
+    processes: finalProcesses,
+    activeProcessId: finalProcesses[0]?.id || project.activeProcessId,
+    dmnModel: {
+      ...project.dmnModel,
+      drds: finalDrds,
+      activeDrdId: project.dmnModel.activeDrdId
+        ? drdMap.get(project.dmnModel.activeDrdId) || project.dmnModel.activeDrdId
+        : finalDrds[0]?.id,
+      decisions: nextDecisions,
+      inputData: nextInputData,
+      knowledgeSources: nextKs,
+      businessKnowledgeModels: nextBkms,
+      decisionServices: nextDs,
+      textAnnotations: nextDmnAnns,
+      requirements: nextReqs,
+      associations: nextDmnAssocs,
+    },
+  };
+}
+
+export function parseCamundaFilesForMerge(
+  files: { name: string; content: string }[],
+  projectName = 'Imported Operaton Workspace'
+): ParsedImportBundle {
+  return importCamundaFilesCore(files, projectName, true);
+}
+
+export function importCamundaFiles(
+  files: { name: string; content: string }[],
+  projectName = 'Imported Operaton Workspace'
+): { project: WorkspaceProject; summary: ImportedFilesSummary } {
+  const { project, summary } = importCamundaFilesCore(files, projectName, false);
+  return {
+    project: ensureImportedProjectIdsUnique(project),
+    summary,
   };
 }
