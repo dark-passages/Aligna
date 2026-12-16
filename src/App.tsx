@@ -58,6 +58,7 @@ import {
   convertDatabaseColumnToVariable,
   convertObjectSubtreeToDatabaseTables,
   moveDatabaseColumn,
+  moveVariableToContainer,
   normalizeSingleOutputDmnSchemas,
   replaceReferences,
   syncLinkedDecisionName,
@@ -1734,6 +1735,23 @@ export default function App() {
                     columnId,
                     targetDbId,
                     targetIndex
+                  );
+                  return res ? res.project : prev;
+                });
+                return preview;
+              }}
+              onMoveVariableToContainer={(sourceFieldId, targetParentFieldId) => {
+                const preview = moveVariableToContainer(
+                  activeProject,
+                  sourceFieldId,
+                  targetParentFieldId
+                );
+                if (!preview) return null;
+                commitProjectUpdate((prev) => {
+                  const res = moveVariableToContainer(
+                    prev,
+                    sourceFieldId,
+                    targetParentFieldId
                   );
                   return res ? res.project : prev;
                 });

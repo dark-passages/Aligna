@@ -26,6 +26,7 @@ import {
   ConvertDbColumnToVariableResult,
   ConvertToDatabaseTablesResult,
   MoveDatabaseColumnResult,
+  MoveVariableToContainerResult,
   ReferenceTargetKind,
   UsageNavigationTarget,
   VariableUsageEntry,
@@ -115,6 +116,10 @@ interface SchemaWorkbenchProps {
     targetDbId: string,
     targetIndex?: number
   ) => MoveDatabaseColumnResult | null;
+  onMoveVariableToContainer?: (
+    sourceFieldId: string,
+    targetParentFieldId: string | null
+  ) => MoveVariableToContainerResult | null;
 }
 
 const FIELD_TYPES: SchemaFieldType[] = [
@@ -138,6 +143,16 @@ const DB_COLUMN_TYPES: DatabaseColumnType[] = [
 
 function makeId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function collectFieldSubtreeIds(field: SchemaField): string[] {
+  const ids = [field.id];
+  if (field.children) {
+    for (const child of field.children) {
+      ids.push(...collectFieldSubtreeIds(child));
+    }
+  }
+  return ids;
 }
 
 function resolveUsageEntryKind(
@@ -176,6 +191,7 @@ export function SchemaWorkbench({
   onConvertToDatabaseTables,
   onConvertDbColumnToVariable,
   onMoveDatabaseColumn,
+  onMoveVariableToContainer,
 }: SchemaWorkbenchProps) {
   const [internalSubTab, setInternalSubTab] = useState<'variables' | 'databases'>('variables');
   const subTab = activeSubTab ?? internalSubTab;
@@ -214,6 +230,15 @@ export function SchemaWorkbench({
         reordered: boolean;
         updatedRefCount: number;
       }
+    | {
+        kind: 'moveVariable';
+        variableLabel: string;
+        oldPath: string;
+        newPath: string;
+        targetContainerLabel: string;
+        movedToRoot: boolean;
+        updatedRefCount: number;
+      }
     | null
   >(null);
   const [convertMenuFieldId, setConvertMenuFieldId] = useState<string | null>(null);
@@ -225,6 +250,8 @@ export function SchemaWorkbench({
         label: string;
         path: string;
         isContainer: boolean;
+        parentId: string | null;
+        descendantIds: string[];
       }
     | {
         kind: 'dbColumn';
@@ -346,8 +373,10 @@ export function SchemaWorkbench({
       path: string;
       type: SchemaFieldType;
       isContainer: boolean;
+      parentId: string | null;
+      descendantIds: string[];
     }[] = [];
-    const walk = (fields: SchemaField[], prefix: string) => {
+    const walk = (fields: SchemaField[], prefix: string, parentId: string | null) => {
       for (const f of fields) {
         if (isGeneratedOutputObject(f)) continue;
         const fullPath = prefix ? `${prefix}.${f.name.trim()}` : f.name.trim();
@@ -362,13 +391,15 @@ export function SchemaWorkbench({
           path: fullPath,
           type: f.type,
           isContainer,
+          parentId,
+          descendantIds: collectFieldSubtreeIds(f),
         });
         if (f.children && f.children.length > 0) {
-          walk(f.children, fullPath);
+          walk(f.children, fullPath, f.id);
         }
       }
     };
-    walk(schema.fields, '');
+    walk(schema.fields, '', null);
     return items;
   }, [schema.fields]);
 
@@ -540,6 +571,32 @@ export function SchemaWorkbench({
         sourceTableName: res.sourceTableName,
         targetTableName: res.targetTableName,
         reordered: res.reordered,
+        updatedRefCount: res.updatedRefCount,
+      });
+    }
+  };
+
+  const handleMoveVariableToContainer = (
+    sourceFieldId: string,
+    targetParentFieldId: string | null
+  ) => {
+    if (!onMoveVariableToContainer) return;
+    const res = onMoveVariableToContainer(sourceFieldId, targetParentFieldId);
+    if (res) {
+      if (targetParentFieldId) {
+        setCollapsedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(targetParentFieldId);
+          return next;
+        });
+      }
+      setSchemaNotice({
+        kind: 'moveVariable',
+        variableLabel: res.variableLabel,
+        oldPath: res.oldPath,
+        newPath: res.newPath,
+        targetContainerLabel: res.targetContainerLabel,
+        movedToRoot: res.movedToRoot,
         updatedRefCount: res.updatedRefCount,
       });
     }
@@ -821,7 +878,8 @@ export function SchemaWorkbench({
     parentPath: string,
     depth: number,
     parentMatchedDirectly = false,
-    rootAncestorField?: SchemaField
+    rootAncestorField?: SchemaField,
+    parentFieldId: string | null = null
   ): React.ReactNode => {
     const visibleFields =
       normalizedQuery && !parentMatchedDirectly
@@ -975,16 +1033,62 @@ export function SchemaWorkbench({
               });
             };
 
+            const isVarGenerated =
+              isGeneratedObj ||
+              Boolean(
+                effectiveRootAncestor && isGeneratedOutputObject(effectiveRootAncestor)
+              );
+            const isValidObjectDropTarget =
+              dragPayload?.kind === 'variable' &&
+              Boolean(onMoveVariableToContainer) &&
+              !isVarGenerated &&
+              (field.type === 'object' || hasSubGrid) &&
+              !dragPayload.descendantIds.includes(field.id) &&
+              dragPayload.parentId !== field.id;
+            const varObjDropKey = `varObj:${field.id}`;
+            const isHoveredVarTarget =
+              isValidObjectDropTarget && dropTargetKey === varObjDropKey;
+
             return (
               <React.Fragment key={field.id}>
-                <tr className={`${rowBgClass} transition-colors align-top`}>
+                <tr
+                  onDragOver={(e) => {
+                    const p = dragPayloadRef.current;
+                    if (!p || p.kind !== 'variable' || !isValidObjectDropTarget) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dropTargetKey !== varObjDropKey) {
+                      setDropTargetKey(varObjDropKey);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      if (dropTargetKey === varObjDropKey) setDropTargetKey(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    const p = dragPayloadRef.current;
+                    if (!p || p.kind !== 'variable' || !isValidObjectDropTarget) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDragPayload(null);
+                    handleMoveVariableToContainer(p.fieldId, field.id);
+                  }}
+                  className={`${
+                    isHoveredVarTarget
+                      ? 'bg-blue-50/95 outline-2 -outline-offset-2 outline-blue-500'
+                      : isValidObjectDropTarget
+                      ? `${rowBgClass} outline-1 -outline-offset-1 outline-dashed outline-blue-300/80`
+                      : rowBgClass
+                  } transition-colors align-top`}
+                >
                   {/* Friendly Name */}
                   <td className="p-2">
                     <div className="flex items-center gap-1">
-                      {!isGeneratedObj &&
-                      !(effectiveRootAncestor && isGeneratedOutputObject(effectiveRootAncestor)) &&
+                      {!isVarGenerated &&
                       field.name.trim() &&
-                      onConvertToDatabaseTables ? (
+                      (onConvertToDatabaseTables || onMoveVariableToContainer) ? (
                         <span
                           draggable
                           onDragStart={(e) => {
@@ -996,12 +1100,14 @@ export function SchemaWorkbench({
                               label: field.friendlyName?.trim() || field.name,
                               path: fullPath,
                               isContainer: hasSubGrid,
+                              parentId: parentFieldId,
+                              descendantIds: collectFieldSubtreeIds(field),
                             });
                           }}
                           onDragEnd={() => setDragPayload(null)}
-                          title={`Drag "${fullPath}" onto a Database Table to convert`}
-                          aria-label={`Drag ${field.friendlyName || field.name} to a database table`}
-                          className="p-0.5 text-slate-300 hover:text-emerald-700 cursor-grab active:cursor-grabbing shrink-0 rounded hover:bg-emerald-50"
+                          title={`Drag "${fullPath}" into an Object variable to nest it, or onto a Database Table to convert`}
+                          aria-label={`Drag ${field.friendlyName || field.name} to another object or database table`}
+                          className="p-0.5 text-slate-300 hover:text-blue-700 cursor-grab active:cursor-grabbing shrink-0 rounded hover:bg-blue-50"
                         >
                           <GripVertical className="w-3.5 h-3.5" />
                         </span>
@@ -1107,6 +1213,22 @@ export function SchemaWorkbench({
                         className="w-full px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
                       />
                     </div>
+                    {isValidObjectDropTarget && (
+                      <div
+                        className={`mt-1 ml-5 px-2 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 ${
+                          isHoveredVarTarget
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-blue-50 text-blue-700 border border-dashed border-blue-300'
+                        }`}
+                      >
+                        <Layers className="w-3 h-3 shrink-0" />
+                        <span>
+                          {isHoveredVarTarget
+                            ? `Drop to nest inside "${field.friendlyName || field.name}"`
+                            : 'Drop variable here'}
+                        </span>
+                      </div>
+                    )}
                   </td>
 
                   {/* Variable Name + Auto-Gen */}
@@ -1942,23 +2064,67 @@ export function SchemaWorkbench({
                   <tr className={depth === 0 ? 'bg-slate-200/75' : 'bg-slate-300/75'}>
                     <td colSpan={colCount} className="py-2.5 pl-7 pr-3 border-l-4 border-slate-400/80">
                       <div
-                        className={`rounded-md overflow-hidden shadow-xs border ${
-                          depth === 0
+                        onDragOver={(e) => {
+                          const p = dragPayloadRef.current;
+                          if (!p || p.kind !== 'variable' || !isValidObjectDropTarget) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dropTargetKey !== varObjDropKey) {
+                            setDropTargetKey(varObjDropKey);
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            if (dropTargetKey === varObjDropKey) setDropTargetKey(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          const p = dragPayloadRef.current;
+                          if (!p || p.kind !== 'variable' || !isValidObjectDropTarget) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDragPayload(null);
+                          handleMoveVariableToContainer(p.fieldId, field.id);
+                        }}
+                        className={`rounded-md overflow-hidden shadow-xs border transition-all ${
+                          isHoveredVarTarget
+                            ? 'border-blue-500 ring-2 ring-blue-300/80 bg-blue-50/40'
+                            : isValidObjectDropTarget
+                            ? 'border-dashed border-blue-400 bg-slate-100'
+                            : depth === 0
                             ? 'border-slate-300 bg-slate-100'
                             : 'border-slate-400/80 bg-slate-200/80'
                         }`}
                       >
                         <div
                           className={`px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-[11px] ${
-                            depth === 0
+                            isHoveredVarTarget
+                              ? 'bg-blue-100/90 border-blue-300 text-blue-950'
+                              : depth === 0
                               ? 'bg-slate-200/90 border-slate-300 text-slate-800'
                               : 'bg-slate-300/90 border-slate-400/70 text-slate-900'
                           }`}
                         >
-                          <span className="font-semibold">
-                            {field.type === 'array'
-                              ? `Array Item Properties (${fullPath}[])`
-                              : `Nested Properties (${fullPath})`}
+                          <span className="font-semibold flex items-center gap-2">
+                            <span>
+                              {field.type === 'array'
+                                ? `Array Item Properties (${fullPath}[])`
+                                : `Nested Properties (${fullPath})`}
+                            </span>
+                            {isValidObjectDropTarget && dragPayload && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                  isHoveredVarTarget
+                                    ? 'bg-blue-600 text-white'
+                                    : 'bg-blue-50 text-blue-700 border border-dashed border-blue-300'
+                                }`}
+                              >
+                                {isHoveredVarTarget
+                                  ? `Drop to nest "${dragPayload.path}" here`
+                                  : 'Drop variable here'}
+                              </span>
+                            )}
                           </span>
                           {!isGeneratedObj && (
                             <div className="flex flex-wrap items-center gap-2">
@@ -2013,7 +2179,8 @@ export function SchemaWorkbench({
                           fullPath,
                           depth + 1,
                           parentMatchedDirectly || (matchedDirectly && !childMatchesSearch),
-                          effectiveRootAncestor
+                          effectiveRootAncestor,
+                          field.id
                         )}
                       </div>
                     </td>
@@ -2234,6 +2401,20 @@ export function SchemaWorkbench({
                       process variable{' '}
                       <strong className="font-mono">{schemaNotice.variablePath}</strong>
                     </>
+                  ) : schemaNotice.kind === 'moveVariable' ? (
+                    schemaNotice.movedToRoot ? (
+                      <>
+                        Moved <strong className="font-mono">{schemaNotice.oldPath}</strong> to{' '}
+                        <strong>Top-Level Variables</strong> as{' '}
+                        <strong className="font-mono">{schemaNotice.newPath}</strong>
+                      </>
+                    ) : (
+                      <>
+                        Moved <strong className="font-mono">{schemaNotice.oldPath}</strong> into{' '}
+                        <strong>{schemaNotice.targetContainerLabel}</strong> as{' '}
+                        <strong className="font-mono">{schemaNotice.newPath}</strong>
+                      </>
+                    )
                   ) : schemaNotice.reordered ? (
                     <>
                       Reordered column{' '}
@@ -2295,85 +2476,121 @@ export function SchemaWorkbench({
 
           {subTab === 'variables' ? (
             <>
-              {dragPayload?.kind === 'variable' && onConvertToDatabaseTables && (
-                <div className="sticky top-0 z-30 mx-4 mt-3 mb-2 px-3.5 py-2.5 bg-emerald-50/95 backdrop-blur-xs border-2 border-dashed border-emerald-400 rounded-lg space-y-2 shadow-xs">
-                  <div className="text-[11px] font-semibold text-emerald-900 flex items-center gap-1.5">
-                    <Database className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                    <span>
-                      Drop <span className="font-mono">{dragPayload.path}</span> onto a Database
-                      Table to convert:
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {sortByAlpha(databaseSources, (d) => d.name || d.tableName).map((db) => {
-                      const k = `db:${db.id}`;
-                      const isOver = dropTargetKey === k;
-                      return (
+              {dragPayload?.kind === 'variable' &&
+                (onConvertToDatabaseTables || onMoveVariableToContainer) && (
+                  <div className="sticky top-0 z-30 mx-4 mt-3 mb-2 px-3.5 py-2.5 bg-slate-50/95 backdrop-blur-xs border-2 border-dashed border-blue-300 rounded-lg space-y-2 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-semibold text-slate-800 flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <span>
+                          Dragging <span className="font-mono">{dragPayload.path}</span> — drop
+                          onto any highlighted <strong>Object</strong> row below to nest it
+                          {onConvertToDatabaseTables ? ', or drop onto a Database Table:' : ''}
+                        </span>
+                      </span>
+                      {dragPayload.parentId !== null && onMoveVariableToContainer && (
                         <div
-                          key={db.id}
                           onDragOver={(e) => {
                             e.preventDefault();
                             e.dataTransfer.dropEffect = 'move';
-                            if (dropTargetKey !== k) setDropTargetKey(k);
+                            if (dropTargetKey !== 'varRoot:__root__') {
+                              setDropTargetKey('varRoot:__root__');
+                            }
                           }}
                           onDragLeave={() => {
-                            if (dropTargetKey === k) setDropTargetKey(null);
+                            if (dropTargetKey === 'varRoot:__root__') setDropTargetKey(null);
                           }}
                           onDrop={(e) => {
                             e.preventDefault();
                             const payload = dragPayloadRef.current;
                             setDragPayload(null);
                             if (payload?.kind === 'variable') {
-                              handleConvertToDbTables(payload.fieldId, db.id);
+                              handleMoveVariableToContainer(payload.fieldId, null);
                             }
                           }}
-                          className={`px-2.5 py-1.5 rounded-md border text-[11px] font-medium transition-all flex items-center gap-1.5 ${
-                            isOver
-                              ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm scale-[1.02]'
-                              : 'bg-white text-emerald-900 border-emerald-300 hover:border-emerald-500'
+                          className={`px-2.5 py-1 rounded-md border border-dashed text-[11px] font-semibold transition-all flex items-center gap-1 ${
+                            dropTargetKey === 'varRoot:__root__'
+                              ? 'bg-blue-600 text-white border-blue-700 shadow-sm scale-[1.02]'
+                              : 'bg-blue-50 text-blue-800 border-blue-400'
                           }`}
                         >
-                          <Database className="w-3 h-3 shrink-0" />
-                          <span>{db.name || db.tableName}</span>
-                          <span
-                            className={`text-[10px] font-mono ${
-                              isOver ? 'text-emerald-100' : 'text-slate-400'
-                            }`}
-                          >
-                            {db.tableName}
-                          </span>
+                          <Layers className="w-3 h-3 shrink-0" />
+                          <span>Move to Top-Level Variables</span>
                         </div>
-                      );
-                    })}
-                    <div
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        e.dataTransfer.dropEffect = 'move';
-                        if (dropTargetKey !== 'db:__new__') setDropTargetKey('db:__new__');
-                      }}
-                      onDragLeave={() => {
-                        if (dropTargetKey === 'db:__new__') setDropTargetKey(null);
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        const payload = dragPayloadRef.current;
-                        setDragPayload(null);
-                        if (payload?.kind === 'variable') {
-                          handleConvertToDbTables(payload.fieldId, '__new__');
-                        }
-                      }}
-                      className={`px-2.5 py-1.5 rounded-md border border-dashed text-[11px] font-semibold transition-all flex items-center gap-1 ${
-                        dropTargetKey === 'db:__new__'
-                          ? 'bg-blue-600 text-white border-blue-700 shadow-sm scale-[1.02]'
-                          : 'bg-white text-blue-700 border-blue-300'
-                      }`}
-                    >
-                      <Plus className="w-3 h-3 shrink-0" />
-                      <span>New Database Table</span>
+                      )}
                     </div>
+                    {onConvertToDatabaseTables && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {sortByAlpha(databaseSources, (d) => d.name || d.tableName).map((db) => {
+                          const k = `db:${db.id}`;
+                          const isOver = dropTargetKey === k;
+                          return (
+                            <div
+                              key={db.id}
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                if (dropTargetKey !== k) setDropTargetKey(k);
+                              }}
+                              onDragLeave={() => {
+                                if (dropTargetKey === k) setDropTargetKey(null);
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                const payload = dragPayloadRef.current;
+                                setDragPayload(null);
+                                if (payload?.kind === 'variable') {
+                                  handleConvertToDbTables(payload.fieldId, db.id);
+                                }
+                              }}
+                              className={`px-2.5 py-1.5 rounded-md border text-[11px] font-medium transition-all flex items-center gap-1.5 ${
+                                isOver
+                                  ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm scale-[1.02]'
+                                  : 'bg-white text-emerald-900 border-emerald-300 hover:border-emerald-500'
+                              }`}
+                            >
+                              <Database className="w-3 h-3 shrink-0" />
+                              <span>{db.name || db.tableName}</span>
+                              <span
+                                className={`text-[10px] font-mono ${
+                                  isOver ? 'text-emerald-100' : 'text-slate-400'
+                                }`}
+                              >
+                                {db.tableName}
+                              </span>
+                            </div>
+                          );
+                        })}
+                        <div
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dropTargetKey !== 'db:__new__') setDropTargetKey('db:__new__');
+                          }}
+                          onDragLeave={() => {
+                            if (dropTargetKey === 'db:__new__') setDropTargetKey(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            const payload = dragPayloadRef.current;
+                            setDragPayload(null);
+                            if (payload?.kind === 'variable') {
+                              handleConvertToDbTables(payload.fieldId, '__new__');
+                            }
+                          }}
+                          className={`px-2.5 py-1.5 rounded-md border border-dashed text-[11px] font-semibold transition-all flex items-center gap-1 ${
+                            dropTargetKey === 'db:__new__'
+                              ? 'bg-blue-600 text-white border-blue-700 shadow-sm scale-[1.02]'
+                              : 'bg-white text-blue-700 border-blue-300'
+                          }`}
+                        >
+                          <Plus className="w-3 h-3 shrink-0" />
+                          <span>New Database Table</span>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              )}
+                )}
               {schema.fields.length === 0 ? (
                 <div className="p-10 text-center">
                   <Sparkles className="w-6 h-6 text-slate-300 mx-auto mb-2" />
@@ -2500,6 +2717,8 @@ export function SchemaWorkbench({
                                     label: v.label,
                                     path: v.path,
                                     isContainer: v.isContainer,
+                                    parentId: v.parentId,
+                                    descendantIds: v.descendantIds,
                                   });
                                 }}
                                 onDragEnd={() => setDragPayload(null)}

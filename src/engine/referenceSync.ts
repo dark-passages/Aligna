@@ -1213,6 +1213,16 @@ export interface MoveDatabaseColumnResult {
   updatedRefCount: number;
 }
 
+export interface MoveVariableToContainerResult {
+  project: WorkspaceProject;
+  variableLabel: string;
+  oldPath: string;
+  newPath: string;
+  targetContainerLabel: string;
+  movedToRoot: boolean;
+  updatedRefCount: number;
+}
+
 /**
  * Converts a variable or nested object/array SchemaField subtree into linked DatabaseSource tables
  * (or directly into an explicit target DatabaseSource table via `targetDbId`, or `'__new__'` for a new table),
@@ -3013,6 +3023,259 @@ export function moveDatabaseColumn(
     updatedRefCount,
   };
 }
+
+/**
+ * Moves a SchemaField variable (scalar, enum, object, or array) into a target container
+ * variable (`type === 'object'` or object-array), or back to top-level when `targetParentFieldId`
+ * is `null`, deduplicating sibling names and rewriting all DMN, DRD, and BPMN references.
+ */
+export function moveVariableToContainer(
+  project: WorkspaceProject,
+  sourceFieldId: string,
+  targetParentFieldId: string | null
+): MoveVariableToContainerResult | null {
+  interface FoundNodeCtx {
+    field: SchemaField;
+    path: string;
+    parent: SchemaField | null;
+    ancestors: SchemaField[];
+  }
+
+  const findCtx = (
+    fields: SchemaField[],
+    prefix: string,
+    parent: SchemaField | null,
+    ancestors: SchemaField[]
+  ): FoundNodeCtx | null => {
+    for (const f of fields) {
+      const cleanName = f.name.trim();
+      const fp = prefix ? (cleanName ? `${prefix}.${cleanName}` : prefix) : cleanName;
+      if (f.id === sourceFieldId) {
+        return { field: f, path: fp, parent, ancestors };
+      }
+      if (f.children && f.children.length > 0) {
+        const hit = findCtx(f.children, fp, f, [...ancestors, f]);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  const findCtxById = (
+    fields: SchemaField[],
+    id: string,
+    prefix: string,
+    parent: SchemaField | null,
+    ancestors: SchemaField[]
+  ): FoundNodeCtx | null => {
+    for (const f of fields) {
+      const cleanName = f.name.trim();
+      const fp = prefix ? (cleanName ? `${prefix}.${cleanName}` : prefix) : cleanName;
+      if (f.id === id) {
+        return { field: f, path: fp, parent, ancestors };
+      }
+      if (f.children && f.children.length > 0) {
+        const hit = findCtxById(f.children, id, fp, f, [...ancestors, f]);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  const sourceCtx = findCtx(project.schema.fields, '', null, []);
+  if (!sourceCtx) return null;
+  if (
+    isGeneratedOutputObject(sourceCtx.field) ||
+    sourceCtx.ancestors.some((a) => isGeneratedOutputObject(a))
+  ) {
+    return null;
+  }
+
+  const collectIds = (f: SchemaField, out = new Set<string>()): Set<string> => {
+    out.add(f.id);
+    if (f.children) {
+      for (const c of f.children) collectIds(c, out);
+    }
+    return out;
+  };
+  const sourceSubtreeIds = collectIds(sourceCtx.field);
+
+  const normalizedTargetId =
+    !targetParentFieldId || targetParentFieldId === '__root__'
+      ? null
+      : targetParentFieldId;
+
+  let targetSiblings: SchemaField[];
+  let targetBasePath = '';
+  let targetContainerLabel = 'Top-Level Variables';
+  let movedToRoot = false;
+
+  if (normalizedTargetId === null) {
+    if (!sourceCtx.parent) return null;
+    targetSiblings = project.schema.fields;
+    movedToRoot = true;
+  } else {
+    if (sourceSubtreeIds.has(normalizedTargetId)) return null;
+    const targetCtx = findCtxById(project.schema.fields, normalizedTargetId, '', null, []);
+    if (!targetCtx) return null;
+    if (
+      isGeneratedOutputObject(targetCtx.field) ||
+      targetCtx.ancestors.some((a) => isGeneratedOutputObject(a))
+    ) {
+      return null;
+    }
+    const isValidContainer =
+      targetCtx.field.type === 'object' ||
+      (targetCtx.field.type === 'array' &&
+        (targetCtx.field.itemType === 'object' ||
+          Boolean(targetCtx.field.children && targetCtx.field.children.length > 0)));
+    if (!isValidContainer) return null;
+    if (sourceCtx.parent?.id === targetCtx.field.id) return null;
+
+    targetSiblings = targetCtx.field.children || [];
+    targetBasePath = targetCtx.path;
+    targetContainerLabel = targetCtx.field.friendlyName?.trim() || targetCtx.field.name;
+  }
+
+  const baseName = sourceCtx.field.name.trim() || 'property';
+  const takenLower = new Set(
+    targetSiblings
+      .filter((s) => s.id !== sourceCtx.field.id)
+      .map((s) => s.name.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  let resolvedName = baseName;
+  if (takenLower.has(resolvedName.toLowerCase())) {
+    let suffix = 2;
+    while (takenLower.has(`${baseName}_${suffix}`.toLowerCase())) {
+      suffix += 1;
+    }
+    resolvedName = `${baseName}_${suffix}`;
+  }
+
+  const oldPath = sourceCtx.path;
+  const newPath = targetBasePath ? `${targetBasePath}.${resolvedName}` : resolvedName;
+
+  const movedField: SchemaField = {
+    ...sourceCtx.field,
+    name: resolvedName,
+  };
+
+  const removeFromTree = (fields: SchemaField[]): SchemaField[] =>
+    fields
+      .filter((f) => f.id !== sourceCtx.field.id)
+      .map((f) => (f.children ? { ...f, children: removeFromTree(f.children) } : f));
+
+  const withoutSource = removeFromTree(project.schema.fields);
+  const nextFields =
+    normalizedTargetId === null
+      ? [...withoutSource, movedField]
+      : (() => {
+          const insertIntoParent = (fields: SchemaField[]): SchemaField[] =>
+            fields.map((f) => {
+              if (f.id === normalizedTargetId) {
+                return {
+                  ...f,
+                  ...(f.type === 'array' ? { itemType: 'object' as const } : {}),
+                  children: [...(f.children || []), movedField],
+                };
+              }
+              return f.children ? { ...f, children: insertIntoParent(f.children) } : f;
+            });
+          return insertIntoParent(withoutSource);
+        })();
+
+  const updatedRefCount = oldPath
+    ? analyzeVariableUsages(project, oldPath, {
+        mode: 'variable',
+        includeChildPaths: true,
+      }).totalUsages
+    : 0;
+
+  let nextProject: WorkspaceProject = {
+    ...project,
+    schema: {
+      ...project.schema,
+      fields: nextFields,
+    },
+  };
+
+  if (oldPath && newPath && oldPath !== newPath) {
+    nextProject = replaceReferences(nextProject, 'variablePath', oldPath, newPath);
+    nextProject = {
+      ...nextProject,
+      dmnModel: {
+        ...nextProject.dmnModel,
+        inputData: nextProject.dmnModel.inputData.map((inp) => ({
+          ...inp,
+          variablePaths: Array.from(new Set(inp.variablePaths)),
+        })),
+      },
+      processes: nextProject.processes.map((proc) => ({
+        ...proc,
+        nodes: proc.nodes.map((node) => ({
+          ...node,
+          ...(node.script && containsPathOrChildToken(node.script, oldPath)
+            ? { script: replacePathOrChildToken(node.script, oldPath, newPath) }
+            : {}),
+          ...(node.expression && containsPathOrChildToken(node.expression, oldPath)
+            ? { expression: replacePathOrChildToken(node.expression, oldPath, newPath) }
+            : {}),
+          ...(node.delegateExpression &&
+          containsPathOrChildToken(node.delegateExpression, oldPath)
+            ? {
+                delegateExpression: replacePathOrChildToken(
+                  node.delegateExpression,
+                  oldPath,
+                  newPath
+                ),
+              }
+            : {}),
+          ...(node.multiInstance
+            ? {
+                multiInstance: {
+                  ...node.multiInstance,
+                  ...(node.multiInstance.collection
+                    ? {
+                        collection: replacePathOrChildToken(
+                          replacePathOrChild(
+                            node.multiInstance.collection,
+                            oldPath,
+                            newPath
+                          ),
+                          oldPath,
+                          newPath
+                        ),
+                      }
+                    : {}),
+                  ...(node.multiInstance.completionCondition
+                    ? {
+                        completionCondition: replacePathOrChildToken(
+                          node.multiInstance.completionCondition,
+                          oldPath,
+                          newPath
+                        ),
+                      }
+                    : {}),
+                },
+              }
+            : {}),
+        })),
+      })),
+    };
+  }
+
+  return {
+    project: nextProject,
+    variableLabel: movedField.friendlyName?.trim() || resolvedName,
+    oldPath,
+    newPath,
+    targetContainerLabel,
+    movedToRoot,
+    updatedRefCount,
+  };
+}
+
 
 
 
